@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# 运行数据默认在 %APPDATA%\oh-my-listary；用 OML_DATA_DIR 指到仓库内时不要入库
+config.json
+state.json
+index.sqlite3
+index.sqlite3-wal
+index.sqlite3-shm
+
+# 本地代理的工作文件
+WORKLOG.md
+ROADMAP.md
+.agents/
+.opencode/
+.kimi-code/
+.zcode/
+
+# OS
+Thumbs.db
+.DS_Store
