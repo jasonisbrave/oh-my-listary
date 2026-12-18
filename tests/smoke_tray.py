@@ -1,4 +1,4 @@
-"""真机冒烟：托盘常驻、控制消息（切换/暂停/恢复/设置/退出）与高 DPI 定位观测。
+"""真机冒烟：托盘常驻、控制消息（切换/暂停/恢复/设置/退出）、面板前台焦点与高 DPI 定位观测。
 
 文件名不以 test_ 开头，不会被 unittest discover 收集；需显式运行：
     python tests/smoke_tray.py
@@ -186,6 +186,15 @@ def main() -> int:
         def visible():
             return visible_top_windows(proc.pid)
 
+        def panel_is_foreground(step: str) -> bool:
+            """面板显示后必须是前台窗口，否则按键会进到原来的窗口。"""
+            hwnd = visible()[0][0]
+            if wait_until(lambda: w.foreground_window() == hwnd, 2.0):
+                log(f"{step}：面板是前台窗口 hwnd={hwnd}")
+                return True
+            log(f"失败：{step}面板可见但不是前台窗口 fg={w.foreground_window()} panel={hwnd}")
+            return False
+
         def titles_containing(word: str):
             return [item for item in visible() if word in item[1]]
 
@@ -215,6 +224,8 @@ def main() -> int:
         width = panel_rect[2] - panel_rect[0]
         height = panel_rect[3] - panel_rect[1]
         log(f"面板尺寸(物理像素)={width}x{height}")
+        if not panel_is_foreground("切换唤出后"):
+            return 1
 
         # 3) 再切换 → 隐藏
         w.post_control_action(w.ACTION_TOGGLE)
@@ -241,6 +252,8 @@ def main() -> int:
             log(f"失败：恢复后双击左 Ctrl 未唤出面板 visible={visible()}")
             return 1
         log("恢复后双击左 Ctrl：面板可见")
+        if not panel_is_foreground("双击左 Ctrl 唤出后"):
+            return 1
         _drain_stderr()
 
         # 6) 切回隐藏，再打开设置 → 恰好一个标题含「设置」的可见窗口
@@ -277,7 +290,7 @@ def main() -> int:
         if leftover:
             log(f"失败：发现残留 python -m oml 进程 {leftover}")
             return 1
-        log("冒烟通过：切换/隐藏/暂停/恢复/设置/退出 全部符合预期，且无残留进程")
+        log("冒烟通过：切换/隐藏/面板前台/暂停/恢复/设置/退出 全部符合预期，且无残留进程")
         result = 0
         return result
     finally:

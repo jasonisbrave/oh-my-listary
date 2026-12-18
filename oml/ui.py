@@ -35,6 +35,7 @@ STATUS_FONT_PT = 9
 STATUS_HINT = "type to filter  |  up/down select  |  enter jump  |  ctrl+enter locate  |  esc close"
 GROUP_COLOR = "#8a8a96"
 FILE_SEARCH_DELAY_MS = 150
+FOCUS_RETRY_DELAYS_MS = (70, 180)
 FILE_ERROR_BOX_COOLDOWN = 3.0
 
 
@@ -55,6 +56,7 @@ class Palette:
         self.selection = 0
         self.visible = False
         self._shown_at = 0.0
+        self._focus_attempt = 0
         self._closing = False
         self._dpi = 96
         self._last_pos = (0, 0)
@@ -222,6 +224,27 @@ class Palette:
         self.visible = True
         self._shown_at = time.monotonic()
         self.entry.focus_set()
+        self._focus_attempt = 0
+        self._ensure_foreground()
+
+    def _ensure_foreground(self) -> None:
+        """双击 Ctrl 来自键盘钩子，系统不会像热键那样自动把前台交给我们。
+
+        面板只在屏幕上置顶、没被激活时，按键会全部进到原来的窗口。
+        窗口刚显示时可能还没准备好被激活，所以没切过去就稍后重试两次。
+        """
+        if not self.visible:
+            return
+        try:
+            ok = w.activate_window(w.top_level_hwnd(self.root.winfo_id()))
+        except Exception as exc:
+            self._report_pump_error(exc)
+            return
+        if ok or self._focus_attempt >= len(FOCUS_RETRY_DELAYS_MS):
+            return
+        delay = FOCUS_RETRY_DELAYS_MS[self._focus_attempt]
+        self._focus_attempt += 1
+        self.root.after(delay, self._ensure_foreground)
 
     def hide(self) -> None:
         self.visible = False

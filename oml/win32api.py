@@ -181,6 +181,7 @@ _bind(user32.ShowWindow, wintypes.BOOL, [wintypes.HWND, ctypes.c_int])
 _bind(user32.BringWindowToTop, wintypes.BOOL, [wintypes.HWND])
 _bind(user32.SetForegroundWindow, wintypes.BOOL, [wintypes.HWND])
 _bind(user32.GetForegroundWindow, wintypes.HWND, [])
+_bind(user32.GetAncestor, wintypes.HWND, [wintypes.HWND, wintypes.UINT])
 _bind(user32.GetWindowTextLengthW, ctypes.c_int, [wintypes.HWND])
 _bind(user32.GetWindowTextW, ctypes.c_int, [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int])
 _bind(user32.GetClassNameW, ctypes.c_int, [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int])
@@ -293,6 +294,8 @@ LLKHF_UP = 0x80
 PM_NOREMOVE = 0x0000
 VK_MENU = 0x12
 KEYEVENTF_KEYUP = 0x0002
+VK_F24 = 0x87
+GA_ROOT = 2
 
 
 def enum_top_level_windows() -> list[int]:
@@ -402,6 +405,33 @@ def force_foreground(hwnd: int) -> bool:
         for tid in attached:
             user32.AttachThreadInput(current_tid, tid, False)
     return result
+
+
+def top_level_hwnd(hwnd: int) -> int:
+    """取 hwnd 所属的顶层窗口句柄（Tk 的 winfo_id 返回的是外层框架的子窗口）。"""
+    return int(user32.GetAncestor(hwnd, GA_ROOT) or hwnd)
+
+
+def activate_window(hwnd: int) -> bool:
+    """把本进程的窗口切到前台，返回它现在是否真的是前台窗口。
+
+    先直接 SetForegroundWindow：热键路径和用户刚刚点过本窗口时系统会放行，
+    不产生任何输入。被前台锁拦住时按住再松开一个没有动作的键（F24），
+    系统会给最近合成过输入的进程放行；松开放在切换之后，
+    这一下落在我们自己刚到前台的窗口上，不会进到用户原来的窗口。
+    """
+    if foreground_window() == hwnd:
+        return True
+    user32.SetForegroundWindow(hwnd)
+    if foreground_window() == hwnd:
+        return True
+    user32.keybd_event(VK_F24, 0, 0, None)
+    try:
+        user32.BringWindowToTop(hwnd)
+        user32.SetForegroundWindow(hwnd)
+    finally:
+        user32.keybd_event(VK_F24, 0, KEYEVENTF_KEYUP, None)
+    return foreground_window() == hwnd
 
 
 def flash_window(hwnd: int, count: int = 5) -> bool:

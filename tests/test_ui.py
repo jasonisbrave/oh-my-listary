@@ -179,5 +179,73 @@ class FileErrorFeedbackTests(unittest.TestCase):
         self.assertEqual(palette.hidden, [])
 
 
+class EnsureForegroundTests(unittest.TestCase):
+    """面板显示后显式切前台：切不过去时按 70ms、180ms 各重试一次，之后放弃。"""
+
+    def _palette(self, activate_results, visible=True):
+        palette = object.__new__(Palette)
+        palette.root = _FakeRoot()
+        palette.root.winfo_id = lambda: 111
+        palette.visible = visible
+        palette._focus_attempt = 0
+        palette._on_error = None
+        self.results = list(activate_results)
+        self.activated = []
+        patches = [
+            mock.patch.object(ui.w, "top_level_hwnd", lambda hwnd: hwnd + 1000),
+            mock.patch.object(ui.w, "activate_window", side_effect=self._activate),
+        ]
+        for patcher in patches:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        return palette
+
+    def _activate(self, hwnd):
+        self.activated.append(hwnd)
+        return self.results.pop(0)
+
+    def _run_scheduled(self, palette):
+        delay, callback = palette.root.after_calls[-1]
+        callback()
+        return delay
+
+    def test_first_try_success_schedules_no_retry(self):
+        palette = self._palette([True])
+        palette._ensure_foreground()
+        self.assertEqual(self.activated, [1111])
+        self.assertEqual(palette.root.after_calls, [])
+
+    def test_failure_retries_twice_then_gives_up(self):
+        palette = self._palette([False, False, False, True])
+        palette._ensure_foreground()
+        self.assertEqual([delay for delay, _ in palette.root.after_calls], [70])
+        self.assertEqual(self._run_scheduled(palette), 70)
+        self.assertEqual([delay for delay, _ in palette.root.after_calls], [70, 180])
+        self.assertEqual(self._run_scheduled(palette), 180)
+        self.assertEqual(len(palette.root.after_calls), 2)
+        self.assertEqual(len(self.activated), 3)
+
+    def test_success_on_retry_stops_retrying(self):
+        palette = self._palette([False, True, True])
+        palette._ensure_foreground()
+        self._run_scheduled(palette)
+        self.assertEqual(len(palette.root.after_calls), 1)
+        self.assertEqual(len(self.activated), 2)
+
+    def test_hidden_palette_does_not_activate(self):
+        palette = self._palette([True], visible=False)
+        palette._ensure_foreground()
+        self.assertEqual(self.activated, [])
+
+    def test_activation_error_is_reported_without_retry(self):
+        errors = []
+        palette = self._palette([])
+        palette._on_error = errors.append
+        with mock.patch.object(ui.w, "activate_window", side_effect=OSError("切换前台失败")):
+            palette._ensure_foreground()
+        self.assertEqual(len(errors), 1)
+        self.assertEqual(palette.root.after_calls, [])
+
+
 if __name__ == "__main__":
     unittest.main()
