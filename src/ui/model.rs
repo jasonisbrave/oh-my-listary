@@ -1,8 +1,11 @@
 //! 面板状态模型（PALETTE lane 实现）。
 
 use crate::filesearch::{Backend, ScoredFile};
-use crate::search::Scored;
+use crate::search::{Scored, rank_windows};
 use crate::win::window::WindowItem;
+
+/// 翻页移动的条目数。
+pub const PAGE_SIZE: usize = 8;
 
 /// 面板列表条目。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,29 +37,98 @@ impl PaletteModel {
         Self::default()
     }
 
+    fn clamp_selection(&mut self) {
+        if self.entries.is_empty() {
+            self.selected = 0;
+        } else if self.selected >= self.entries.len() {
+            self.selected = self.entries.len() - 1;
+        }
+    }
+
     /// 查询或窗口列表变化时重建窗口条目；空查询可展示最近使用。
-    pub fn set_query(&mut self, _query: &str, _windows: &[WindowItem]) {}
+    pub fn set_query(&mut self, query: &str, windows: &[WindowItem]) {
+        self.query = query.to_string();
+
+        let mut entries: Vec<Entry> = Vec::new();
+        if query.trim().is_empty() {
+            let mut sorted: Vec<&WindowItem> = windows.iter().collect();
+            sorted.sort_by_key(|a| a.title.to_lowercase());
+            entries.extend(sorted.into_iter().map(|item| Entry::Window {
+                item: item.clone(),
+                scored: Scored::default(),
+            }));
+        } else {
+            entries.extend(rank_windows(query, windows, windows.len()).into_iter().map(
+                |(item, scored)| Entry::Window {
+                    item: item.clone(),
+                    scored,
+                },
+            ));
+        }
+        self.window_count = entries.len();
+
+        // 保留现有文件条目，排在窗口条目之后。
+        entries.extend(
+            self.entries
+                .drain(..)
+                .filter(|entry| matches!(entry, Entry::File { .. })),
+        );
+        self.entries = entries;
+        self.clamp_selection();
+    }
 
     /// 文件搜索结果到达时更新文件条目。
-    pub fn set_files(&mut self, _files: Option<Vec<ScoredFile>>) {}
+    pub fn set_files(&mut self, files: Option<Vec<ScoredFile>>) {
+        self.entries
+            .retain(|entry| !matches!(entry, Entry::File { .. }));
+        if let Some(files) = files {
+            self.entries
+                .extend(files.into_iter().map(|scored| Entry::File { scored }));
+        }
+        self.clamp_selection();
+    }
 
     /// 上下移动选中项。
-    pub fn move_selection(&mut self, _delta: i32) {}
+    pub fn move_selection(&mut self, delta: i32) {
+        if self.entries.is_empty() {
+            self.selected = 0;
+            return;
+        }
+        let last = self.entries.len() - 1;
+        let current = self.selected.min(last);
+        if delta < 0 {
+            self.selected = current.saturating_sub(delta.unsigned_abs() as usize);
+        } else {
+            self.selected = current.saturating_add(delta as usize).min(last);
+        }
+    }
 
     /// 直接选中指定索引（越界时忽略）。
-    pub fn select_index(&mut self, _index: usize) {}
+    pub fn select_index(&mut self, index: usize) {
+        if index < self.entries.len() {
+            self.selected = index;
+        }
+    }
 
     /// 选中第一项。
-    pub fn home(&mut self) {}
+    pub fn home(&mut self) {
+        self.selected = 0;
+    }
 
     /// 选中最后一项。
-    pub fn end(&mut self) {}
+    pub fn end(&mut self) {
+        self.selected = self.entries.len().saturating_sub(1);
+    }
 
     /// 上翻一页。
-    pub fn page_up(&mut self) {}
+    pub fn page_up(&mut self) {
+        self.move_selection(-(PAGE_SIZE as i32));
+    }
 
     /// 下翻一页。
-    pub fn page_down(&mut self) {}
+    pub fn page_down(&mut self) {
+        self.move_selection(PAGE_SIZE as i32);
+    }
 
     /// 当前选中条目；列表为空时返回 `None`。
     pub fn current(&self) -> Option<&Entry> {
