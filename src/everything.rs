@@ -4,6 +4,7 @@
 
 use std::ffi::c_void;
 use std::fmt;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
@@ -20,7 +21,8 @@ use windows::core::PCWSTR;
 use crate::filesearch::{Backend, FileHit, FileSearch};
 use crate::win::error::WinError;
 use crate::win::msg::{
-    StateCell, default_proc, dispatch, find_window_by_class, hwnd, register_class, set_state, wide,
+    StateCell, default_proc, dispatch, find_window_by_class, hwnd, register_class, set_state,
+    take_state, wide,
 };
 
 /// Everything 主窗口类名。
@@ -322,18 +324,11 @@ impl EverythingClient {
         };
         let cookie = self.next_cookie();
         let wait_ms = SEARCH_TIMEOUT_MS;
-        let state_ptr = Box::into_raw(Box::new(StateCell::new(ReplyState {
+        let cell = Rc::new(StateCell::new(ReplyState {
             cookie,
             ..Default::default()
-        })));
-        let source = match create_message_window(state_ptr) {
-            Ok(raw) => raw,
-            Err(err) => {
-                // SAFETY: 窗口未创建，没有任何对象持有 state_ptr，立即回收。
-                drop(unsafe { Box::from_raw(state_ptr) });
-                return Err(err);
-            }
-        };
+        }));
+        let source = create_message_window(Rc::clone(&cell))?;
 
         let payload =
             build_query_payload(source, cookie, query, max_results, QUERY_FLAGS_DEFAULT, 0);
@@ -356,14 +351,13 @@ impl EverythingClient {
                 "Everything 拒绝查询（可能被权限隔离或被 UIPI 拦截）".to_string(),
             ))
         } else {
-            // SAFETY: 查询窗口仍存在，state_ptr 有效；窗口回调只在这条线程上运行，且下面的读取
-            // 都是短借用，读取期间不调用任何 Win32 API。
-            let cell = unsafe { &*state_ptr };
+            // 查询窗口仍存在，状态单元有效；窗口回调只在这条线程上运行，且下面的读取都是短借用，
+            // 读取期间不调用任何 Win32 API。
+            let cell = cell.as_ref();
             if cell.with(|state| state.received) {
                 Ok(())
             } else {
-                // SAFETY: 同上。泵送期间 `until` 只在两次 DispatchMessageW 之间被调用，不会与
-                // 窗口回调的借用重叠。
+                // `until` 只在两次 DispatchMessageW 之间被调用，不会与窗口回调的借用重叠。
                 let delivered = pump_messages(|| cell.with(|state| state.received), wait_ms);
                 if delivered || cell.with(|state| state.received) {
                     Ok(())
@@ -374,9 +368,9 @@ impl EverythingClient {
         };
 
         destroy_window(source);
-        // SAFETY: 窗口已销毁并解除状态关联，state_ptr 的唯一所有权回到这里。
-        let state = unsafe { Box::from_raw(state_ptr) }.into_inner();
         outcome?;
+        // 窗口已销毁并放掉了它那一份句柄；状态单元由 Rc 共享，取出结果用 take_value。
+        let state = cell.take_value();
         if let Some(err) = state.parse_error {
             return Err(err);
         }
@@ -485,7 +479,7 @@ fn window_error(context: &str, err: &windows::core::Error) -> EverythingError {
     EverythingError::MalformedReply(format!("{context}（错误码 {code}）"))
 }
 
-fn create_message_window(state: *mut StateCell<ReplyState>) -> Result<isize, EverythingError> {
+fn create_message_window(state: Rc<StateCell<ReplyState>>) -> Result<isize, EverythingError> {
     let class_name = wide(REPLY_WINDOW_CLASS);
     let title = wide(REPLY_WINDOW_TITLE);
     // SAFETY: GetModuleHandleW(NULL) 只返回当前进程的模块句柄，无解引用。
@@ -522,12 +516,15 @@ fn create_message_window(state: *mut StateCell<ReplyState>) -> Result<isize, Eve
     }
     .map_err(|err| window_error("创建查询结果窗口失败", &err))?;
     let raw = window.0 as isize;
-    set_state(raw, state);
+    // SAFETY: `Rc::into_raw` 把一份强引用交给窗口用户数据；销毁窗口时用 `take_state` 取回并释放。
+    set_state(raw, Rc::into_raw(state).cast_mut());
     Ok(raw)
 }
 
 fn destroy_window(raw: isize) {
-    set_state::<StateCell<ReplyState>>(raw, std::ptr::null_mut());
+    // 窗口只在这条线程上使用；先取走并释放窗口持有的那份状态句柄，再销毁窗口（销毁期间到达的
+    // 消息因状态已取走而回落 DefWindowProcW）。
+    drop(take_state::<ReplyState>(raw));
     // SAFETY: raw 由本模块创建，且窗口状态已解除关联。
     if let Err(err) = unsafe { DestroyWindow(hwnd(raw)) } {
         crate::logging::warn(&format!("销毁查询结果窗口失败：{}", err.message()));

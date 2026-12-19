@@ -182,13 +182,13 @@ impl WinError { pub fn from_hresult(HRESULT) -> Self; pub fn last() -> Self /* G
 pub fn check_bool(BOOL) -> Result<(), WinError>; pub fn check_hresult(HRESULT) -> Result<(), WinError>; pub fn check_ptr<T>(*mut T) -> Result<*mut T, WinError>;
 pub struct OwnedHandle; pub struct OwnedGdiObject; pub struct OwnedIcon; pub struct OwnedMenu;  // CloseHandle / DeleteObject / DestroyIcon / DestroyMenu；new(isize) -> Result<Self, WinError>（空句柄报错），raw()，is_valid()，into_raw()，close(&mut self) -> Result<(), WinError>（可重复，Drop 调用）；只实现 Send
 pub fn catch_panic<T>(default: T, f: impl FnOnce() -> T) -> T;   // 所有 extern "system" 回调的统一 panic 隔离：记日志后返回 default
-pub struct StateCell<T>;  // 窗口状态的单元：new(T)，with(&self, f: FnOnce(&mut T) -> R) -> R（短借用；外层借用未释放时 panic，由 dispatch 捕获），try_with(..) -> Option<R>，is_borrowed()，dropped_messages()，into_inner()
-pub fn install_state<T>(hwnd: isize, value: T) -> *mut StateCell<T>;  // 装箱并写入 GWLP_USERDATA
-pub fn state_cell<T>(hwnd: isize) -> Option<&'static StateCell<T>>;  // 只在 take_state 之前有效
-pub fn take_state<T>(hwnd: isize) -> Option<Box<StateCell<T>>;  // 清空 GWLP_USERDATA 并取回所有权（WM_NCDESTROY 或主循环结束后调用）
-pub fn dispatch<T>(hwnd: isize, msg: u32, wparam: usize, lparam: isize, handler: impl FnOnce(&StateCell<T>, u32, usize, isize) -> isize) -> isize;  // 状态未安装、已取走、外层借用未释放（回调重入：记警告、dropped_messages 加一）或 panic 时回落 DefWindowProcW
-pub fn set_state<T>(hwnd: isize, state: *mut T); pub fn state_ptr<T>(hwnd: isize) -> *mut T; pub fn default_proc(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize;
-// 窗口状态所有权规则（不变量 16）：处理器拆成「短借用取值 → 释放后调用 Win32 → 短借用写回」。持有 StateCell 借用期间不得调用任何可能同步重入窗口过程的 API：ShowWindow、SetWindowPos、MoveWindow、SetFocus、SetForegroundWindow、SetWindowTextW、发给本线程窗口的 SendMessageW、GetWindowTextW（含 EnumWindows 回调里取标题）、TrackPopupMenu、DestroyWindow、MessageBox 等。不经过 dispatch 的回调（如 SetWindowSubclass 的子类化过程）用 try_with，拿不到借用时把消息交回 DefSubclassProc 并记警告。
+pub struct StateCell<T>;  // 窗口状态的单元：new(T)，with(&self, f: FnOnce(&mut T) -> R) -> R（短借用；外层借用未释放时 panic，由 dispatch 捕获），try_with(..) -> Option<R>，is_borrowed()，dropped_messages()，into_inner()，take_value() -> T（T: Default；状态单元经 Rc 共享、无法独占时用它取值）
+pub fn install_state<T>(hwnd: isize, value: T) -> Rc<StateCell<T>>;  // 状态单元由 Rc 托管：一份强引用写进 GWLP_USERDATA，另一份返回给调用方（可不留）
+pub fn state_cell<T: 'static>(hwnd: isize) -> Option<Rc<StateCell<T>>>;  // 每次调用克隆一份句柄；未安装或已被 take_state 取走时为 None
+pub fn take_state<T>(hwnd: isize) -> Option<Rc<StateCell<T>>>;  // 清空 GWLP_USERDATA 并取走窗口持有的那一份（WM_NCDESTROY 或主循环结束后调用）；此前已拿到的句柄不受影响，状态单元随最后一个句柄释放
+pub fn dispatch<T: 'static>(hwnd: isize, msg: u32, wparam: usize, lparam: isize, handler: impl FnOnce(&StateCell<T>, u32, usize, isize) -> isize) -> isize;  // 状态未安装、已取走、外层借用未释放（回调重入：记警告、dropped_messages 加一）或 panic 时回落 DefWindowProcW
+pub fn set_state<T>(hwnd: isize, state: *mut T); pub fn state_ptr<T>(hwnd: isize) -> *mut T; pub fn default_proc(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize;  // set_state 只给不使用 StateCell / dispatch 的窗口用：dispatch 把用户数据当成 Rc 句柄做引用计数，经它分发的窗口必须用 install_state 安装状态
+// 窗口状态所有权规则（不变量 16）：处理器拆成「短借用取值 → 释放后调用 Win32 → 短借用写回」。持有 StateCell 借用期间不得调用任何可能同步重入窗口过程的 API：ShowWindow、SetWindowPos、MoveWindow、SetFocus、SetForegroundWindow、SetWindowTextW、发给本线程窗口的 SendMessageW、GetWindowTextW（含 EnumWindows 回调里取标题）、TrackPopupMenu、DestroyWindow、MessageBox 等。不经过 dispatch 的回调（如 SetWindowSubclass 的子类化过程）用 try_with，拿不到借用时把消息交回 DefSubclassProc 并记警告。`tests/borrow_lint.rs` 对全部 `.with(..)` / `.try_with(..)` 作用域做静态检查；它只能发现直接写在作用域里的调用，经别的方法间接调到 Win32 的情况靠评审和 dropped_messages 计数兜底。
 pub fn register_class(&WNDCLASSEXW) -> Result<(), WinError> /* 已存在视为成功 */; pub fn register_window_message(&str) -> u32; pub fn post_message(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> bool; pub fn find_window_by_class(&str) -> Option<isize>; pub fn wide(&str) -> Vec<u16> /* 带 NUL */; pub fn hwnd(isize) -> HWND;
 
 // src/ui/mod.rs
@@ -197,7 +197,7 @@ pub struct Palette; // new(owner_hwnd, &Config, Arc<FileSearchWorker>) -> Result
 // src/app.rs
 pub fn run() -> i32;  // 启动与清理顺序见 §4：DPI → 日志 → 读配置 → 互斥量 → 控制窗口 → 热键线程（等就绪）→ 托盘（1s/2s/4s 重试）→ 文件线程 → 面板 → 消息循环 → 按序清理
 // 退出码：0 正常（含重复实例直接退出）、2 启动失败（控制窗口 / 热键线程 / 面板创建失败或主循环出错，失败原因弹 MessageBox 并记日志）、3 互斥量获取失败（非重复实例）、4 退出时热键线程未在 3 秒内结束。
-// 热键规则：配置文件里 `hotkey` 显式写成空白 = 不注册全局热键；缺失或类型不是字符串 = 默认值 ctrl+g；字符串原样保留（非法值不回落默认值，与 Python 一致），由应用层 parse_hotkey 解析，失败时记 error、不注册热键、双击 Ctrl 照常。`double_ctrl` 与热键都未启用时不起热键线程。
+// 热键规则：配置文件里 `hotkey` 显式写成空白 = 不注册全局热键（与 Python 不同：Python 把空白回落成 ctrl+g）；缺失或类型不是字符串 = 默认值 ctrl+g；字符串原样保留（非法值不回落默认值，与 Python 一致），由应用层 parse_hotkey 解析，失败时记 error、不注册热键、双击 Ctrl 照常。`double_ctrl` 与热键都未启用时不起热键线程。
 ```
 
 ## 6. 不变量（全部继承自 P0 复核，任何 pass 不得回退）

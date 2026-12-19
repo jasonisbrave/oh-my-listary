@@ -7,6 +7,7 @@ use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::rc::Rc;
 
 use crate::win::error::WinError;
 use windows::Win32::Foundation::{ERROR_CLASS_ALREADY_EXISTS, HWND, LPARAM, WPARAM};
@@ -48,7 +49,10 @@ pub fn hwnd(raw: isize) -> HWND {
     HWND(raw as *mut c_void)
 }
 
-/// 把裸指针存进 `GWLP_USERDATA`（正常情况下用 [`install_state`]，这里留给迁移期和特殊用途）。
+/// 把裸指针存进 `GWLP_USERDATA`。
+///
+/// 只给不使用 [`StateCell`] / [`dispatch`] 的窗口用。经 [`dispatch`] 分发的窗口必须用
+/// [`install_state`] 安装状态：`dispatch` 会把用户数据当成 `Rc` 句柄去加减引用计数，存别的东西是未定义行为。
 pub fn set_state<T>(hwnd: isize, state: *mut T) {
     unsafe { SetWindowLongPtrW(self::hwnd(hwnd), GWLP_USERDATA, state as isize) };
 }
@@ -91,9 +95,17 @@ impl<T> StateCell<T> {
         }
     }
 
-    /// 取回内部值（销毁时用）。
+    /// 取回内部值（独占状态单元时用；经 `Rc` 共享的状态单元用 [`Self::take_value`]）。
     pub fn into_inner(self) -> T {
         self.value.into_inner()
+    }
+
+    /// 取出内部值并留下 `T::default()`。状态单元由 `Rc` 共享、无法保证独占时用这个。
+    pub fn take_value(&self) -> T
+    where
+        T: Default,
+    {
+        std::mem::take(&mut *self.value.borrow_mut())
     }
 
     /// 短作用域的可变访问。`f` 返回之前必须结束借用：`f` 里面不要调用可能重入的 Win32 API。
@@ -120,41 +132,50 @@ impl<T> StateCell<T> {
     }
 }
 
-/// 把窗口状态装进窗口：装箱后把指针写进 `GWLP_USERDATA`，窗口过程用 [`dispatch`] 取回。
-/// 返回同一个指针；窗口销毁时用 [`take_state`] 取回并释放。
-pub fn install_state<T>(hwnd: isize, value: T) -> *mut StateCell<T> {
-    let cell = Box::into_raw(Box::new(StateCell::new(value)));
-    set_state(hwnd, cell);
-    cell
+/// 把窗口状态装进窗口：状态单元由 `Rc` 托管，裸指针写进 `GWLP_USERDATA`，窗口过程用 [`dispatch`] 取回。
+/// 返回一份共享句柄（调用方可以不留）；窗口销毁时用 [`take_state`] 取走窗口持有的那一份。
+pub fn install_state<T>(hwnd: isize, value: T) -> Rc<StateCell<T>> {
+    let cell = Rc::new(StateCell::new(value));
+    let caller = Rc::clone(&cell);
+    // SAFETY: `Rc::into_raw` 把一份强引用的所有权交给窗口用户数据；取回时用 `Rc::from_raw` 还原
+    // （见 `state_cell` / `take_state`），窗口与线程同寿命，且只在所属线程上访问。
+    set_state(hwnd, Rc::into_raw(cell).cast_mut());
+    caller
 }
 
-/// 取窗口的状态单元；未安装时返回 `None`。返回的引用只在 [`take_state`] 之前有效。
-pub fn state_cell<T: 'static>(hwnd: isize) -> Option<&'static StateCell<T>> {
+/// 取窗口状态单元的共享句柄；未安装（或已被 [`take_state`] 取走）时返回 `None`。
+///
+/// 状态被取走之后，已经拿到的句柄仍然有效（状态单元随最后一个句柄释放），所以嵌套调用里
+/// 取走状态，不会让外层手里的句柄悬空。
+pub fn state_cell<T: 'static>(hwnd: isize) -> Option<Rc<StateCell<T>>> {
     let ptr = state_ptr::<StateCell<T>>(hwnd);
     if ptr.is_null() {
         return None;
     }
-    // SAFETY: 非空指针来自 `install_state` 的 `Box::into_raw`；窗口过程与 `take_state` 都在窗口
-    // 所属线程上运行，取走之后 `GWLP_USERDATA` 被清空，不会再给出这个指针。
-    Some(unsafe { &*ptr })
+    // SAFETY: 非空指针来自 `install_state` 的 `Rc::into_raw`，窗口仍持有一份强引用；先为新的句柄
+    // 加一份强计数，再用 `Rc::from_raw` 把这份计数变成返回的句柄，窗口用户数据里的指针保持有效。
+    unsafe { Rc::increment_strong_count(ptr) };
+    Some(unsafe { Rc::from_raw(ptr) })
 }
 
-/// 取回窗口状态并清空 `GWLP_USERDATA`（在 `WM_NCDESTROY` 里调用，或在消息循环结束后调用）。
-pub fn take_state<T>(hwnd: isize) -> Option<Box<StateCell<T>>> {
+/// 取走窗口持有的状态句柄并清空 `GWLP_USERDATA`（在 `WM_NCDESTROY` 里调用，或在消息循环结束后调用）。
+/// 其他地方已经拿到的句柄不受影响；要取回内部值用 `Rc::try_unwrap(cell).ok()?.into_inner()`。
+pub fn take_state<T>(hwnd: isize) -> Option<Rc<StateCell<T>>> {
     let ptr = state_ptr::<StateCell<T>>(hwnd);
     if ptr.is_null() {
         return None;
     }
     set_state::<StateCell<T>>(hwnd, std::ptr::null_mut());
-    // SAFETY: 指针来自 `install_state` 的 `Box::into_raw`；清空 `GWLP_USERDATA` 之后这里是唯一持有者。
-    Some(unsafe { Box::from_raw(ptr) })
+    // SAFETY: 指针来自 `install_state` 的 `Rc::into_raw`；清空 `GWLP_USERDATA` 之后，窗口持有的
+    // 那份强引用由返回值接管。
+    Some(unsafe { Rc::from_raw(ptr) })
 }
 
 /// 窗口过程分发：把窗口的状态单元交给 `handler`。
 ///
-/// 状态尚未安装（窗口创建早期）、已经取走（销毁晚期）、外层借用未释放（回调重入）或 `handler`
-/// panic 时，回落 [`default_proc`]。`handler` 返回后不再访问状态，所以它可以在返回前用
-/// [`take_state`] 把状态取走。
+/// 状态尚未安装（窗口创建早期）、已经被取走（销毁晚期）、外层借用未释放（回调重入）或 `handler`
+/// panic 时，回落 [`default_proc`]。`handler` 可以在返回前用 [`take_state`] 把状态取走：分发层
+/// 手里的句柄会让状态单元存活到 `handler` 返回之后。
 pub fn dispatch<T: 'static>(
     hwnd: isize,
     msg: u32,
@@ -173,38 +194,8 @@ pub fn dispatch<T: 'static>(
             ));
             return default_proc(hwnd, msg, wparam, lparam);
         }
-        handler(cell, msg, wparam, lparam)
+        handler(&cell, msg, wparam, lparam)
     })) {
-        Ok(result) => result,
-        Err(payload) => {
-            crate::logging::error(&format!(
-                "窗口过程发生 panic（消息 0x{msg:X}）：{}",
-                panic_message(payload)
-            ));
-            default_proc(hwnd, msg, wparam, lparam)
-        }
-    }
-}
-
-/// 迁移期专用：旧版分发，把状态作为 `&mut T` 交给整个 `handler`。
-///
-/// **处理器在持有 `&mut T` 期间调用任何可能重入窗口过程的 Win32 API 都是未定义行为**，新代码
-/// 一律用 [`dispatch`]；尚未迁移的两个调用点（`ui/mod.rs`、`app.rs`）迁完后删除本函数。
-pub fn dispatch_legacy<T>(
-    hwnd: isize,
-    msg: u32,
-    wparam: usize,
-    lparam: isize,
-    handler: impl FnOnce(&mut T, u32, usize, isize) -> isize,
-) -> isize {
-    let ptr = state_ptr::<T>(hwnd);
-    if ptr.is_null() {
-        return default_proc(hwnd, msg, wparam, lparam);
-    }
-    // SAFETY: 指针由本窗口的创建代码通过 `set_state` 写入，只在窗口过程（同一线程）里访问；
-    // `handler` 结束后不再解引用。
-    let state = unsafe { &mut *ptr };
-    match catch_unwind(AssertUnwindSafe(|| handler(state, msg, wparam, lparam))) {
         Ok(result) => result,
         Err(payload) => {
             crate::logging::error(&format!(

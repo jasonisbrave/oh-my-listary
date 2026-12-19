@@ -335,7 +335,7 @@ fn run_instance(identity: &InstanceIdentity, config: &Config, hotkey: HotkeyOpti
     }
 
     let timed_out = match msg::state_cell::<ControlState>(control_hwnd) {
-        Some(cell) => cleanup_state(cell, control_hwnd),
+        Some(cell) => cleanup_state(&cell, control_hwnd),
         None => {
             logging::error("退出清理时控制窗口状态不可用，跳过资源清理");
             destroy_control_window(control_hwnd);

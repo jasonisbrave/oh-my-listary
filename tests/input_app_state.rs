@@ -67,7 +67,7 @@ fn dispatch_while_state_borrowed_drops_message_without_panic() {
     assert_eq!(cell.dropped_messages(), 1);
     let state = take_state::<u32>(raw).expect("应能取回测试状态");
     assert_eq!(state.dropped_messages(), 1);
-    assert_eq!(state.into_inner(), 1, "外层借用写入应保留");
+    state.with(|value| assert_eq!(*value, 1, "外层借用写入应保留"));
 
     // SAFETY: 只销毁本测试创建的窗口。
     unsafe { DestroyWindow(hwnd) }.expect("销毁测试窗口失败");

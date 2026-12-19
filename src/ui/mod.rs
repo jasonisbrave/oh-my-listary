@@ -920,7 +920,7 @@ unsafe extern "system" fn edit_subclass_proc(
             // SAFETY: 状态已取走时仍须把子类化消息交回原窗口过程。
             return unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }.0;
         };
-        handle_edit_subclass(cell, hwnd, msg, wparam, lparam)
+        handle_edit_subclass(&cell, hwnd, msg, wparam, lparam)
     }))
 }
 
@@ -1048,8 +1048,8 @@ impl Palette {
             return Err("子类化输入框失败".to_string());
         }
 
-        apply_edit_font(cell);
-        relayout(cell);
+        apply_edit_font(&cell);
+        relayout(&cell);
 
         Ok(Palette { hwnd: raw })
     }
@@ -1073,7 +1073,7 @@ impl Palette {
             state.topmost = config.topmost;
         });
         if need_theme {
-            install_theme(cell, dpi, &config.theme);
+            install_theme(&cell, dpi, &config.theme);
         }
 
         let edit_hwnd = cell.with(|state| state.edit_hwnd);
@@ -1124,14 +1124,14 @@ impl Palette {
         });
         // SAFETY: 显示本面板窗口；不销毁窗口。
         let _ = unsafe { ShowWindow(msg::hwnd(hwnd), SW_SHOW) };
-        set_focus_edit(cell);
-        ensure_foreground(cell);
+        set_focus_edit(&cell);
+        ensure_foreground(&cell);
     }
 
     /// 隐藏面板。
     pub fn hide(&mut self) {
         if let Some(cell) = msg::state_cell::<PaletteState>(self.hwnd) {
-            hide_cell(cell);
+            hide_cell(&cell);
         }
     }
 
@@ -1176,7 +1176,7 @@ impl Palette {
         if old_topmost != config.topmost {
             apply_topmost(self.hwnd, config.topmost);
         }
-        install_theme(cell, dpi, &config.theme);
+        install_theme(&cell, dpi, &config.theme);
         let (visible, query, old_worker) = cell.with(|state| {
             state.config = config.clone();
             let old_worker = std::mem::replace(&mut state.worker, worker);
@@ -1216,9 +1216,9 @@ impl Palette {
             if let Some((worker, seq, query, mode, max_results)) = submit {
                 worker.submit(seq, &query, &mode, max_results);
             }
-            reveal_and_layout(cell);
+            reveal_and_layout(&cell);
         } else {
-            invalidate_cell(cell);
+            invalidate_cell(&cell);
         }
     }
 
@@ -1243,7 +1243,7 @@ impl Palette {
             state.model.file_backend = backend;
             state.model.status = status;
         });
-        reveal_and_layout(cell);
+        reveal_and_layout(&cell);
     }
 
     /// 销毁窗口并释放状态。
@@ -1291,7 +1291,7 @@ impl Palette {
     #[doc(hidden)]
     pub fn debug_dropped_messages(&self) -> u64 {
         msg::state_cell::<PaletteState>(self.hwnd)
-            .map(StateCell::dropped_messages)
+            .map(|cell| cell.dropped_messages())
             .unwrap_or(0)
     }
 

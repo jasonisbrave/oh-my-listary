@@ -1,5 +1,7 @@
 //! `win::error` / `win::handle` / `win::msg` 的基础测试：不需要桌面交互，只需要能创建窗口。
 
+use std::rc::Rc;
+
 use oml::win::error::{WinError, check_bool};
 use oml::win::handle::{OwnedGdiObject, OwnedHandle, OwnedMenu};
 use oml::win::msg::StateCell;
@@ -147,12 +149,12 @@ fn test_window(state: TestState) -> (HWND, isize) {
         oml::win::msg::state_ptr::<TestState>(raw).is_null(),
         "新窗口没有状态"
     );
-    let ptr = install_state(raw, state);
+    install_state(raw, state);
+    let cell = state_cell::<TestState>(raw).unwrap();
     assert_eq!(
-        ptr as usize,
-        state_cell::<TestState>(raw)
-            .map(|cell| std::ptr::from_ref(cell) as usize)
-            .unwrap()
+        oml::win::msg::state_ptr::<StateCell<TestState>>(raw).cast_const(),
+        Rc::as_ptr(&cell),
+        "state_cell 返回的句柄就是窗口用户数据里的状态单元"
     );
     (hwnd, raw)
 }
@@ -188,8 +190,14 @@ fn dispatch_routes_state_and_contains_panic() {
     let state = take_state::<TestState>(raw).unwrap();
     assert!(state_cell::<TestState>(raw).is_none());
     assert!(take_state::<TestState>(raw).is_none(), "只能取回一次");
+    // 状态被取走之前拿到的句柄仍然有效（状态单元由 Rc 托管）。
+    assert_eq!(
+        cell.dropped_messages(),
+        0,
+        "已拿到的句柄在状态取走后仍然可用"
+    );
     destroy(hwnd);
-    assert_eq!(state.into_inner().seen, vec![WM_APP + 1, WM_APP + 2]);
+    state.with(|state| assert_eq!(state.seen.clone(), vec![WM_APP + 1, WM_APP + 2]));
 }
 
 #[test]
@@ -204,7 +212,7 @@ fn dispatch_handles_reentry_after_borrow_released() {
     );
     let state = take_state::<TestState>(raw).unwrap();
     assert_eq!(state.dropped_messages(), 0);
-    assert_eq!(state.into_inner().seen, vec![WM_APP + 3, WM_APP + 4]);
+    state.with(|state| assert_eq!(state.seen.clone(), vec![WM_APP + 3, WM_APP + 4]));
     destroy(hwnd);
 }
 
@@ -217,11 +225,13 @@ fn dispatch_reentry_with_borrow_held_falls_back_and_counts() {
     assert_eq!(result, 0, "内层 WM_APP+6 回落 DefWindowProcW，返回 0");
     let state = take_state::<TestState>(raw).unwrap();
     assert_eq!(state.dropped_messages(), 1, "被丢弃的重入消息要计数");
-    assert_eq!(
-        state.into_inner().seen,
-        vec![WM_APP + 5],
-        "被丢弃的消息不进处理器"
-    );
+    state.with(|state| {
+        assert_eq!(
+            state.seen.clone(),
+            vec![WM_APP + 5],
+            "被丢弃的消息不进处理器"
+        )
+    });
     destroy(hwnd);
 }
 
