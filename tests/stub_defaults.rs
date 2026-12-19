@@ -66,15 +66,19 @@ fn palette_model_starts_empty() {
 }
 
 #[test]
-fn layout_default_is_empty() {
+fn layout_computes_empty_state() {
     let empty_layout = Layout::default();
     assert!(empty_layout.rows.is_empty());
     assert_eq!(empty_layout.content_height, 0);
     assert_eq!(row_at(&empty_layout, 0, 0), None);
     let model = PaletteModel::default();
     let theme: Theme = default_value();
-    assert_eq!(layout(600, 400, &model, &theme), Layout::default());
-    assert_eq!(preferred_height(600, &model, &theme, 400), 0);
+    let computed = layout(600, 400, &model, &theme);
+    assert_eq!(computed.rows.len(), 1);
+    assert_eq!(computed.rows[0].rect.height(), 40);
+    assert_eq!(computed.content_height, 136);
+    assert_eq!(computed.max_first_row, 0);
+    assert_eq!(preferred_height(600, &model, &theme, 400), 136);
 }
 
 #[test]
