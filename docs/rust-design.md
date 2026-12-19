@@ -83,6 +83,15 @@ pub fn force_foreground(hwnd: isize) -> bool;  // 跳转目标窗口：移植 Py
 pub struct MonitorArea { pub work: Rect, pub dpi: u32 }
 pub fn monitor_at_mouse() -> MonitorArea;
 
+// src/win/dpi.rs
+pub fn enable_awareness() -> bool;          // 启动时、创建任何窗口之前调用一次：Per-Monitor-V2 → Per-Monitor → System；返回是否达到 Per-Monitor 或更高
+pub fn dpi_for_window(hwnd: isize) -> u32;  // 无效窗口回落 96
+pub fn dpi_for_monitor(hmonitor: isize) -> u32;  // 取不到时回落 96
+pub fn scale(value: i32, dpi: u32) -> i32;  // 96 DPI 为基准，四舍五入；所有尺寸换算只走这里
+
+// src/single_instance.rs
+pub struct InstanceLock;  // acquire(identity: &InstanceIdentity) -> Result<InstanceLock, WinError>；已有实例 → Err（ERROR_ALREADY_EXISTS）；被放弃的互斥量视为可获取；Drop 释放
+
 // src/search.rs
 pub fn normalize_text(text: &str) -> String;   // 去零宽字符 U+200B/200C/200D/2060/FEFF
 pub struct Scored { pub score: i32, pub title_hits: Vec<usize>, pub exe_hits: Vec<usize>, pub class_hits: Vec<usize> } // 命中字符下标（规范化后文本的 char 下标）
@@ -102,6 +111,11 @@ pub fn select_backend(mode: &str, everything_available: bool, builtin_available:
 pub fn open_file(hit: &FileHit) -> Result<(), String>;
 pub fn locate_file(hit: &FileHit) -> Result<(), String>;
 
+// src/everything.rs
+pub struct EverythingClient;  // new() -> Self；is_available(&self) -> bool（Everything 窗口存在且数据库已加载）；version(&self) -> Option<(u32, u32, u32)>；search(&self, query: &str, max_results: u32) -> Result<Vec<FileHit>, EverythingError>
+pub enum EverythingError { NotRunning, Timeout, MalformedReply(String) }  // Display 为中文
+// 查询协议逐行移植 oml/everything.py（WM_COPYDATA + 查询窗口收回复）；调用线程必须自己泵消息（FileSearchWorker 线程满足），EverythingClient 自带查询窗口与泵。
+
 // src/config.rs
 pub struct Config { /* 与 Python DEFAULTS 同名同义：hotkey, double_ctrl, double_ctrl_ms, max_results, width, font_size, show_process, topmost, theme, file_search{mode,max_results,builtin{roots,exclude_names,exclude_paths}} */ }
 impl Config { pub fn load() -> Config; pub fn save(&self) -> std::io::Result<()>; pub fn from_json_value(&Value) -> Config; pub fn to_json_value(&self) -> Value; }
@@ -120,6 +134,11 @@ pub struct DoubleCtrlDetector;  // new(window_ms), reset(), feed(vk, is_down, no
 pub struct HotkeyOptions { pub hotkey: Option<(u32, u32)>, pub double_ctrl: bool, pub double_ctrl_ms: u32 }
 pub struct HotkeyThread;         // start(options, notify_hwnd), wait_ready(timeout) -> Result<(), HotkeyError>（经 mpsc，不依赖主线程消息循环）, stop()（PostThreadMessageW(WM_QUIT) + join）
 pub enum HotkeyError { Timeout, RegistrationFailed(String), Stopped }
+
+// src/autostart.rs
+pub const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run"; pub const RUN_VALUE: &str = "OhMyListary";  // 只写 HKCU
+pub fn command_line() -> String;   // 常驻实例的启动命令行，各段带引号：当前 exe 同目录的 omlw.exe，不存在时用当前 exe
+pub fn is_enabled() -> Result<bool, String>; pub fn set_enabled(enabled: bool) -> Result<(), String>;
 
 // src/tray.rs
 pub struct Tray;  // new(notify_hwnd, tooltip, hicon) -> Result<Tray, String>; set_tooltip(text) -> bool; pick_menu(hwnd, items) -> Option<TrayCommand>; remove() -> bool
@@ -151,6 +170,16 @@ pub struct Painter;  // new(dpi), paint(hwnd, &PaletteModel, &Theme)（处理 WM
 pub fn init(dir: &std::path::Path) -> std::io::Result<()>;  // dir/oml.log，UTF-8，单文件 512 KiB，保留 3 个备份
 pub fn log_path() -> Option<std::path::PathBuf>;
 pub fn info(msg: &str); pub fn warn(msg: &str); pub fn error(msg: &str);  // 线程安全；init 之前或 init 失败之后静默丢弃，绝不 panic
+
+// src/win/error.rs、handle.rs、msg.rs（已实现；SYS 维护，其他 lane 只使用，不改签名）
+pub struct WinError { pub code: i32 }   // 统一按 HRESULT 存放（Win32 码在 FACILITY_WIN32，成功码归一为 E_FAIL）；Display =「系统消息（0x…）」
+impl WinError { pub fn from_hresult(HRESULT) -> Self; pub fn last() -> Self /* GetLastError */; pub fn from_win32(u32) -> Self; pub fn from_core(&windows::core::Error) -> Self; pub fn from_std(&std::io::Error) -> Self; pub fn win32_code(&self) -> Option<u32>; pub fn is_win32(&self, code: u32) -> bool }
+pub fn check_bool(BOOL) -> Result<(), WinError>; pub fn check_hresult(HRESULT) -> Result<(), WinError>; pub fn check_ptr<T>(*mut T) -> Result<*mut T, WinError>;
+pub struct OwnedHandle; pub struct OwnedGdiObject; pub struct OwnedIcon; pub struct OwnedMenu;  // CloseHandle / DeleteObject / DestroyIcon / DestroyMenu；new(isize) -> Result<Self, WinError>（空句柄报错），raw()，is_valid()，into_raw()，close(&mut self) -> Result<(), WinError>（可重复，Drop 调用）；只实现 Send
+pub fn catch_panic<T>(default: T, f: impl FnOnce() -> T) -> T;   // 所有 extern "system" 回调的统一 panic 隔离：记日志后返回 default
+pub fn dispatch<T>(hwnd: isize, msg: u32, wparam: usize, lparam: isize, handler: impl FnOnce(&mut T, u32, usize, isize) -> isize) -> isize;  // 状态指针在 GWLP_USERDATA；未设置或 panic 时回落 DefWindowProcW
+pub fn set_state<T>(hwnd: isize, state: *mut T); pub fn state_ptr<T>(hwnd: isize) -> *mut T; pub fn default_proc(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize;
+pub fn register_class(&WNDCLASSEXW) -> Result<(), WinError> /* 已存在视为成功 */; pub fn register_window_message(&str) -> u32; pub fn post_message(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> bool; pub fn find_window_by_class(&str) -> Option<isize>; pub fn wide(&str) -> Vec<u16> /* 带 NUL */; pub fn hwnd(isize) -> HWND;
 
 // src/ui/mod.rs
 pub struct Palette; // new(owner_hwnd, &Config, Arc<FileSearchWorker>) -> Result<Palette, String>; show(&mut self, &Config); hide(); toggle(&Config); is_visible(); apply_settings(&Config, Arc<FileSearchWorker>); on_file_results(&mut self, results: FileResults); destroy(self)
