@@ -52,7 +52,7 @@
 - 跨线程只传 POD、`Box` 裸指针或 `Arc`；HWND 一律用 `isize`，不跨 lane 暴露 `windows` crate 类型。
 - 不用 `SMTO_NOTIMEOUTIFNOTHUNG`；对外部进程发消息一律带超时且保证生效。
 
-**启动顺序（`app::run`）**：互斥量 → DPI 感知 → 日志 → 读配置 → **创建控制窗口**（登记 `TaskbarCreated`）→ 热键线程（`notify_hwnd` = 控制窗口，等就绪）→ 托盘（1s / 2s / 4s 重试）→ 文件搜索线程（目标 = 控制窗口）→ 面板（owner = 控制窗口）→ 消息循环。热键和文件结果都只认控制窗口，所以不依赖面板是否已创建。
+**启动顺序（`app::run`）**：DPI 感知 → 日志 → 读配置与热键解析 → 单实例互斥量 → **创建控制窗口**（登记 `TaskbarCreated`）→ 热键线程（`notify_hwnd` = 控制窗口，等就绪）→ 托盘（1s / 2s / 4s 重试）→ 文件搜索线程（目标 = 控制窗口）→ 面板（owner = 控制窗口）→ 消息循环。热键和文件结果都只认控制窗口，所以不依赖面板是否已创建。DPI 感知必须先于任何窗口创建；日志与配置先于互斥量，是为了让重复实例退出的那条 info 也能落盘（互斥量仍在最后释放，见下）。
 
 **清理顺序（正常退出与任一启动失败路径相同；每一步都容忍对象不存在）**：停并 join 钩子线程 → 停并 join 文件搜索线程 → 销毁面板 → 移除托盘图标 → 排空主线程队列里残留的 `WM_APP_FILE_RESULT` → 销毁控制窗口 → **最后释放互斥量**。控制窗口在所有工作线程退出前不得销毁。任一线程超时仍未退出：记日志、退出码非 0，不得按「清理完成」处理。
 
@@ -142,7 +142,8 @@ pub fn command_line() -> String;   // 常驻实例的启动命令行，各段带
 pub fn is_enabled() -> Result<bool, String>; pub fn set_enabled(enabled: bool) -> Result<(), String>;
 
 // src/tray.rs
-pub struct Tray;  // new(notify_hwnd, tooltip, hicon) -> Result<Tray, String>; set_tooltip(text) -> bool; pick_menu(hwnd, items) -> Option<TrayCommand>; remove() -> bool
+pub struct Tray;  // new(notify_hwnd, tooltip, hicon) -> Result<Tray, String>; set_tooltip(text) -> bool; pick_menu(hwnd, items) -> Option<TrayCommand>; re_add() -> bool; remove() -> bool
+// re_add：Explorer 重启（TaskbarCreated）后重新添加同一个图标（NIM_ADD，已存在也算成功，再设 v4 版本）；不要用「再 new 一个 Tray」的办法，旧对象 Drop 时会 NIM_DELETE 把新图标删掉。
 // tray.rs 备注：图标按 NOTIFYICON_VERSION_4 创建，`WM_APP_TRAY` 按 v4 语义解释——`lParam` 是事件（左键 `WM_LBUTTONUP` 0x0202，右键 `WM_CONTEXTMENU` 0x007B），屏幕坐标在 `wParam`（低字 x、高字 y）；
 // Python 版是 legacy 语义（`oml/main.py:316-322` 用 `lParam & 0xFFFF` 区分 `WM_LBUTTONUP` / `WM_RBUTTONUP` / `WM_CONTEXTMENU`），两版的右键事件值不同，控制窗口路由只认 v4 的事件值。
 pub struct TrayMenuItem { pub cmd: TrayCommand, pub label: String, pub checked: bool, pub default: bool }
@@ -188,7 +189,9 @@ pub fn register_class(&WNDCLASSEXW) -> Result<(), WinError> /* 已存在视为�
 pub struct Palette; // new(owner_hwnd, &Config, Arc<FileSearchWorker>) -> Result<Palette, String>; show(&mut self, &Config); hide(); toggle(&Config); is_visible(); apply_settings(&Config, Arc<FileSearchWorker>); on_file_results(&mut self, results: FileResults); destroy(self)
 
 // src/app.rs
-pub fn run() -> i32;  // 启动与清理顺序见 §4：互斥量 → DPI → 日志 → 读配置 → 控制窗口 → 热键线程（等就绪）→ 托盘（1s/2s/4s 重试）→ 文件线程 → 面板 → 消息循环 → 按序清理
+pub fn run() -> i32;  // 启动与清理顺序见 §4：DPI → 日志 → 读配置 → 互斥量 → 控制窗口 → 热键线程（等就绪）→ 托盘（1s/2s/4s 重试）→ 文件线程 → 面板 → 消息循环 → 按序清理
+// 退出码：0 正常（含重复实例直接退出）、2 启动失败（控制窗口 / 热键线程 / 面板创建失败或主循环出错，失败原因弹 MessageBox 并记日志）、3 互斥量获取失败（非重复实例）、4 退出时热键线程未在 3 秒内结束。
+// 热键规则：配置文件里 `hotkey` 显式写成空白 = 不注册全局热键；其余以 Config 规范化结果为准（非法值已回落默认值，与 Python 一致）。`double_ctrl` 与热键都未启用时不起热键线程。
 ```
 
 ## 6. 不变量（全部继承自 P0 复核，任何 pass 不得回退）

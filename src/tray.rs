@@ -1,6 +1,6 @@
 //! 系统托盘图标与右键菜单（SYS lane 实现）。
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::mem::size_of;
 
@@ -54,6 +54,8 @@ pub struct TrayMenuItem {
 pub struct Tray {
     notify_hwnd: isize,
     uid: u32,
+    hicon_raw: isize,
+    tooltip: RefCell<String>,
     removed: Cell<bool>,
 }
 
@@ -152,6 +154,8 @@ impl Tray {
         Ok(Tray {
             notify_hwnd,
             uid: TRAY_UID,
+            hicon_raw,
+            tooltip: RefCell::new(tooltip.to_string()),
             removed: Cell::new(false),
         })
     }
@@ -165,7 +169,39 @@ impl Tray {
         data.uFlags = NIF_TIP;
         fill_tip(&mut data, text);
         // SAFETY: `data` 已填写 cbSize、窗口、ID 和提示文本，用于修改现有托盘图标。
-        unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) }.as_bool()
+        let ok = unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) }.as_bool();
+        if ok {
+            *self.tooltip.borrow_mut() = text.to_string();
+        }
+        ok
+    }
+
+    /// `TaskbarCreated` 广播后重新添加托盘图标（已存在也视为成功），并恢复 v4 回调格式。
+    pub fn re_add(&self) -> bool {
+        if self.removed.get() {
+            return false;
+        }
+        let mut data = notify_data(self.notify_hwnd, self.uid);
+        data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        data.uCallbackMessage = WM_APP_TRAY;
+        data.hIcon = hicon(self.hicon_raw);
+        let tip = self.tooltip.borrow();
+        fill_tip(&mut data, tip.as_str());
+        // SAFETY: `data` 已填写 cbSize、窗口、ID、回调消息、图标和提示文本。
+        let added = unsafe { Shell_NotifyIconW(NIM_ADD, &data) }.as_bool();
+        if !added {
+            // 图标仍存在时 `NIM_ADD` 会失败，改用 `NIM_MODIFY` 刷新数据并视为成功。
+            // SAFETY: `data` 同上，是合法的 NOTIFYICONDATAW。
+            let modified = unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) }.as_bool();
+            if !modified {
+                return false;
+            }
+        }
+        drop(tip);
+        let mut version = notify_data(self.notify_hwnd, self.uid);
+        version.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+        // SAFETY: `version` 已填写 cbSize、窗口、ID 和版本号。
+        unsafe { Shell_NotifyIconW(NIM_SETVERSION, &version) }.as_bool()
     }
 
     /// 在托盘图标附近弹出菜单；选择后返回对应命令。
