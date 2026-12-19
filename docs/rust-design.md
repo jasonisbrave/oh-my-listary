@@ -3,6 +3,7 @@
 > 行为基线：`main` @ `aa60a34` 的 Python 实现（P0 全部 + 热修复）与其 `tests/`。本文是 Rust 版的模块边界、线程模型和跨模块契约；与 Python 源码冲突时，**行为以 Python 源码和测试为准，结构以本文为准**，并把差异报给 Orchestrator。
 > 用户已确认的决定（2026-12-19）：界面用原生 Win32 自绘；同仓库 `rust` 分支开发，功能对等并试用确认后合并切换；重构时顺手做 P1。
 > 评审修订（2026-12-19，Oracle Pass 1 attempt 1）：控制协议与 Python 对齐（§5 messages.rs）、控制窗口先于热键与面板创建（§4）、`FileResults` 所有权与清理顺序冻结（§4、§6）、持久化规则（§5 config.rs）、隔离边界（§7）、热键线程同步（§5 hotkey.rs）。
+> Pass 1a 落地修订（2026-12-19，Orchestrator）：`EverythingClient::version()` 返回四元组（含 build）；`HotkeyThread` 增加 `stop_timeout(&mut self, Duration) -> bool`（`stop()` = 3 秒）；`filesearch` 增加纯函数 `split_terms` / `rank_file_hits`；`PaletteModel::PAGE_SIZE = 8`；`Painter` 缓存 GDI 资源（不再 `Copy`），另加 `paint_to_memory` 供快照测试；托盘按 `NOTIFYICON_VERSION_4` 语义回调（左键 `lParam = WM_LBUTTONUP`，右键 `lParam = WM_CONTEXTMENU`，坐标在 `wParam`，与 Python 的 legacy 语义不同，见 §5 tray.rs 备注）。
 
 ## 1. 目标
 
@@ -112,7 +113,7 @@ pub fn open_file(hit: &FileHit) -> Result<(), String>;
 pub fn locate_file(hit: &FileHit) -> Result<(), String>;
 
 // src/everything.rs
-pub struct EverythingClient;  // new() -> Self；is_available(&self) -> bool（Everything 窗口存在且数据库已加载）；version(&self) -> Option<(u32, u32, u32)>；search(&self, query: &str, max_results: u32) -> Result<Vec<FileHit>, EverythingError>
+pub struct EverythingClient;  // new() -> Self；is_available(&self) -> bool（Everything 窗口存在且数据库已加载）；version(&self) -> Option<(u32, u32, u32, u32)>（major、minor、revision、build，与 Python 版 `1.4.1.1032` 同源）；search(&self, query: &str, max_results: u32) -> Result<Vec<FileHit>, EverythingError>
 pub enum EverythingError { NotRunning, Timeout, MalformedReply(String) }  // Display 为中文
 // 查询协议逐行移植 oml/everything.py（WM_COPYDATA + 查询窗口收回复）；调用线程必须自己泵消息（FileSearchWorker 线程满足），EverythingClient 自带查询窗口与泵。
 
@@ -142,6 +143,8 @@ pub fn is_enabled() -> Result<bool, String>; pub fn set_enabled(enabled: bool) -
 
 // src/tray.rs
 pub struct Tray;  // new(notify_hwnd, tooltip, hicon) -> Result<Tray, String>; set_tooltip(text) -> bool; pick_menu(hwnd, items) -> Option<TrayCommand>; remove() -> bool
+// tray.rs 备注：图标按 NOTIFYICON_VERSION_4 创建，`WM_APP_TRAY` 按 v4 语义解释——`lParam` 是事件（左键 `WM_LBUTTONUP` 0x0202，右键 `WM_CONTEXTMENU` 0x007B），屏幕坐标在 `wParam`（低字 x、高字 y）；
+// Python 版是 legacy 语义（`oml/main.py:316-322` 用 `lParam & 0xFFFF` 区分 `WM_LBUTTONUP` / `WM_RBUTTONUP` / `WM_CONTEXTMENU`），两版的右键事件值不同，控制窗口路由只认 v4 的事件值。
 pub struct TrayMenuItem { pub cmd: TrayCommand, pub label: String, pub checked: bool, pub default: bool }
 pub enum TrayCommand { Toggle, Pause, Resume, ToggleAutostart, EditConfig, ReloadConfig, Settings, RebuildIndex, Exit }
 
