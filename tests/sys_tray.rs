@@ -66,7 +66,7 @@ fn pick_menu_real_popup() {
         },
     ];
 
-    if let Some(command) = tray.pick_menu(hwnd_raw, &items) {
+    if let Some(command) = Tray::pick_menu(hwnd_raw, &items) {
         assert!(
             items.iter().any(|item| item.cmd == command),
             "选中命令应来自菜单项"

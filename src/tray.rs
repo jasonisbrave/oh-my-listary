@@ -205,7 +205,10 @@ impl Tray {
     }
 
     /// 在托盘图标附近弹出菜单；选择后返回对应命令。
-    pub fn pick_menu(&self, hwnd_raw: isize, items: &[TrayMenuItem]) -> Option<TrayCommand> {
+    ///
+    /// 不借用 `&self`：`TrackPopupMenu` 的模态循环会重入控制窗口，调用方应先在短借用中
+    /// 准备菜单项，再在无借用状态下弹出，返回后另起短借用处理命令。
+    pub fn pick_menu(hwnd_raw: isize, items: &[TrayMenuItem]) -> Option<TrayCommand> {
         let menu = build_menu(items).ok()?;
         let target = hwnd(hwnd_raw);
         let mut point = POINT { x: 0, y: 0 };
