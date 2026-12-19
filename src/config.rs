@@ -1,11 +1,20 @@
-//! 配置与运行状态读写（INPUT lane 实现）。
+//! 配置与最近状态读写（INPUT lane 实现）。
+//!
+//! 持久化规则见 `docs/rust-design.md` §5：先读磁盘上的最新 JSON，只替换已知叶子键、
+//! 保留其余键；同目录临时文件 → write + flush + sync_all → 原子替换，失败删除临时文件。
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde_json::{Map, Value, json};
 
 use crate::messages::CONTROL_TITLE;
 
-/// 内置文件搜索配置。
+/// 文件搜索内置扫描配置。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BuiltinConfig {
     pub roots: Vec<String>,
@@ -18,7 +27,7 @@ pub struct BuiltinConfig {
 pub struct FileSearchConfig {
     /// `"auto"`、`"everything"` 或 `"builtin"`。
     pub mode: String,
-    /// 面板最多展示的结果数。
+    /// 最多展示的搜索结果数。
     pub max_results: usize,
     pub builtin: BuiltinConfig,
 }
@@ -75,37 +84,403 @@ impl Default for Config {
     }
 }
 
-impl Config {
-    /// 从数据目录读取配置；不存在或损坏时回退默认值（桩：直接回退默认值）。
-    pub fn load() -> Self {
-        Self::default()
-    }
-
-    /// 将配置写入数据目录。
-    pub fn save(&self) -> std::io::Result<()> {
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "未实现：config",
-        ))
-    }
-
-    /// 从 JSON 值解析并规范化配置（桩：返回默认配置）。
-    pub fn from_json_value(_value: &serde_json::Value) -> Self {
-        Self::default()
-    }
-
-    /// 序列化为 JSON 值（桩：返回空对象）。
-    pub fn to_json_value(&self) -> serde_json::Value {
-        serde_json::Value::Object(serde_json::Map::new())
+fn parse_int_value(value: &Value) -> Option<i128> {
+    match value {
+        Value::Number(number) => {
+            if let Some(n) = number.as_i64() {
+                Some(i128::from(n))
+            } else if let Some(n) = number.as_u64() {
+                Some(i128::from(n))
+            } else {
+                let n = number.as_f64()?;
+                if n.is_finite() && n.fract() == 0.0 {
+                    let low = i64::MIN as f64;
+                    let high = i64::MAX as f64;
+                    if n >= high {
+                        Some(i128::from(i64::MAX))
+                    } else if n <= low {
+                        Some(i128::from(i64::MIN))
+                    } else {
+                        Some(n as i64 as i128)
+                    }
+                } else {
+                    None
+                }
+            }
+        }
+        Value::String(text) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            if let Ok(n) = trimmed.parse::<i128>() {
+                return Some(n);
+            }
+            let digits = trimmed.strip_prefix(['+', '-']).unwrap_or(trimmed);
+            if !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Some(if trimmed.starts_with('-') {
+                    i64::MIN as i128
+                } else {
+                    i64::MAX as i128
+                });
+            }
+            None
+        }
+        _ => None,
     }
 }
 
-/// 数据目录：优先 `OML_DATA_DIR`，否则 `%APPDATA%\oh-my-listary`。
-pub fn data_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("OML_DATA_DIR")
-        && !dir.is_empty()
+fn normalize_int(value: &Value, default: i64, low: i64, high: i64) -> i64 {
+    match parse_int_value(value) {
+        Some(n) => n.clamp(i128::from(low), i128::from(high)) as i64,
+        None => default,
+    }
+}
+
+fn normalize_bool(value: &Value, default: bool) -> bool {
+    match value {
+        Value::Bool(flag) => *flag,
+        Value::Number(number) => match number.as_i64() {
+            Some(0) => false,
+            Some(1) => true,
+            _ => default,
+        },
+        Value::String(text) => match text.trim().to_lowercase().as_str() {
+            "true" | "1" | "yes" | "on" => true,
+            "false" | "0" | "no" | "off" => false,
+            _ => default,
+        },
+        _ => default,
+    }
+}
+
+fn normalize_hotkey(value: &Value, default: &str) -> String {
+    match value {
+        Value::String(text) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                default.to_string()
+            } else if crate::hotkey::parse_hotkey(trimmed).is_ok() {
+                trimmed.to_string()
+            } else {
+                crate::logging::warn(&format!(
+                    "配置项 hotkey 的值非法，已回落默认值 {default}：{trimmed}"
+                ));
+                default.to_string()
+            }
+        }
+        _ => {
+            crate::logging::warn(&format!("配置项 hotkey 的类型非法，已回落默认值 {default}"));
+            default.to_string()
+        }
+    }
+}
+
+fn clean_string_list(value: &Value) -> Option<Vec<String>> {
+    let items = value.as_array()?;
+    let mut cleaned = Vec::with_capacity(items.len());
+    for item in items {
+        let text = item.as_str()?.trim();
+        if !text.is_empty() {
+            cleaned.push(text.to_string());
+        }
+    }
+    Some(cleaned)
+}
+
+fn normalize_builtin(value: Option<&Value>) -> BuiltinConfig {
+    let mut result = FileSearchConfig::default().builtin;
+    let Some(object) = value.and_then(Value::as_object) else {
+        return result;
+    };
+    if let Some(cleaned) = object.get("roots").and_then(clean_string_list) {
+        result.roots = cleaned;
+    }
+    if let Some(cleaned) = object.get("exclude_names").and_then(clean_string_list) {
+        result.exclude_names = cleaned;
+    }
+    if let Some(cleaned) = object.get("exclude_paths").and_then(clean_string_list) {
+        result.exclude_paths = cleaned;
+    }
+    result
+}
+
+fn normalize_file_search(value: Option<&Value>) -> FileSearchConfig {
+    let mut result = FileSearchConfig::default();
+    let Some(object) = value.and_then(Value::as_object) else {
+        return result;
+    };
+    if let Some(Value::String(mode)) = object.get("mode")
+        && matches!(mode.as_str(), "auto" | "everything" | "builtin")
     {
-        return PathBuf::from(dir);
+        result.mode = mode.clone();
+    }
+    if let Some(number) = object.get("max_results").and_then(Value::as_i64)
+        && (3..=30).contains(&number)
+    {
+        result.max_results = number as usize;
+    }
+    result.builtin = normalize_builtin(object.get("builtin"));
+    result
+}
+
+impl Config {
+    /// 从数据目录读取配置；文件不存在或非法 JSON 时使用默认值（非法 JSON 记日志）。
+    pub fn load() -> Self {
+        let path = config_path();
+        let text = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Self::default(),
+            Err(err) => {
+                crate::logging::warn(&format!("读取配置失败，已使用默认配置：{err}"));
+                return Self::default();
+            }
+        };
+        match serde_json::from_str::<Value>(&text) {
+            Ok(value) => Self::from_json_value(&value),
+            Err(err) => {
+                crate::logging::warn(&format!("配置文件 JSON 非法，已使用默认配置：{err}"));
+                Self::default()
+            }
+        }
+    }
+
+    /// 原子写入数据目录；保留磁盘上 existing JSON 中的未知键（含 file_search 内未知键）。
+    pub fn save(&self) -> io::Result<()> {
+        let target = config_path();
+        let mut root = read_json_object(&target);
+        let known = self.to_json_value();
+        if let Some(known_object) = known.as_object() {
+            for (key, value) in known_object {
+                if key == "file_search" {
+                    merge_file_search(&mut root, value);
+                } else {
+                    root.insert(key.clone(), value.clone());
+                }
+            }
+        }
+        atomic_write_json(&target, &Value::Object(root))
+    }
+
+    /// 从 JSON 值规范化配置；未知键忽略，非法值回落默认值。
+    pub fn from_json_value(value: &Value) -> Self {
+        let defaults = Self::default();
+        let Some(object) = value.as_object() else {
+            return defaults;
+        };
+        let mut config = defaults.clone();
+
+        if let Some(value) = object.get("hotkey") {
+            config.hotkey = normalize_hotkey(value, &defaults.hotkey);
+        }
+        if let Some(value) = object.get("double_ctrl") {
+            config.double_ctrl = normalize_bool(value, defaults.double_ctrl);
+        }
+        if let Some(value) = object.get("double_ctrl_ms") {
+            config.double_ctrl_ms =
+                normalize_int(value, i64::from(defaults.double_ctrl_ms), 100, 1000) as u32;
+        }
+        if let Some(value) = object.get("max_results") {
+            config.max_results = normalize_int(value, defaults.max_results as i64, 3, 50) as usize;
+        }
+        if let Some(value) = object.get("width") {
+            config.width = normalize_int(value, i64::from(defaults.width), 400, 1600) as i32;
+        }
+        if let Some(value) = object.get("font_size") {
+            config.font_size = normalize_int(value, i64::from(defaults.font_size), 8, 32) as i32;
+        }
+        if let Some(value) = object.get("show_process") {
+            config.show_process = normalize_bool(value, defaults.show_process);
+        }
+        if let Some(value) = object.get("topmost") {
+            config.topmost = normalize_bool(value, defaults.topmost);
+        }
+        if let Some(Value::String(theme)) = object.get("theme") {
+            config.theme = theme.clone();
+        }
+        if let Some(value) = object.get("file_search") {
+            config.file_search = normalize_file_search(Some(value));
+        }
+        config
+    }
+
+    /// 序列化为 JSON 值（不含未知键）。
+    pub fn to_json_value(&self) -> Value {
+        json!({
+            "hotkey": self.hotkey,
+            "double_ctrl": self.double_ctrl,
+            "double_ctrl_ms": self.double_ctrl_ms,
+            "max_results": self.max_results,
+            "width": self.width,
+            "font_size": self.font_size,
+            "show_process": self.show_process,
+            "topmost": self.topmost,
+            "theme": self.theme,
+            "file_search": {
+                "mode": self.file_search.mode,
+                "max_results": self.file_search.max_results,
+                "builtin": {
+                    "roots": self.file_search.builtin.roots,
+                    "exclude_names": self.file_search.builtin.exclude_names,
+                    "exclude_paths": self.file_search.builtin.exclude_paths,
+                }
+            }
+        })
+    }
+}
+
+fn merge_file_search(root: &mut Map<String, Value>, new_value: &Value) {
+    let Some(new_object) = new_value.as_object() else {
+        return;
+    };
+    if !matches!(root.get("file_search"), Some(Value::Object(_))) {
+        root.insert("file_search".to_string(), Value::Object(Map::new()));
+    }
+    let Some(target) = root.get_mut("file_search").and_then(Value::as_object_mut) else {
+        return;
+    };
+    if let Some(mode) = new_object.get("mode") {
+        target.insert("mode".to_string(), mode.clone());
+    }
+    if let Some(max_results) = new_object.get("max_results") {
+        target.insert("max_results".to_string(), max_results.clone());
+    }
+    let Some(new_builtin) = new_object.get("builtin").and_then(Value::as_object) else {
+        return;
+    };
+    if !matches!(target.get("builtin"), Some(Value::Object(_))) {
+        target.insert("builtin".to_string(), Value::Object(Map::new()));
+    }
+    let Some(builtin_target) = target.get_mut("builtin").and_then(Value::as_object_mut) else {
+        return;
+    };
+    for key in ["roots", "exclude_names", "exclude_paths"] {
+        if let Some(value) = new_builtin.get(key) {
+            builtin_target.insert(key.to_string(), value.clone());
+        }
+    }
+}
+
+fn read_json_object(path: &Path) -> Map<String, Value> {
+    let Ok(text) = fs::read_to_string(path) else {
+        return Map::new();
+    };
+    match serde_json::from_str::<Value>(&text) {
+        Ok(Value::Object(object)) => object,
+        _ => Map::new(),
+    }
+}
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn atomic_write_json(target: &Path, value: &Value) -> io::Result<()> {
+    if let Some(parent) = target.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let dir = target
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let base_name = target.file_name().and_then(OsStr::to_str).unwrap_or("oml");
+
+    let (temp_path, file) = loop {
+        let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = dir.join(format!(".{base_name}.{}-{counter}.tmp", std::process::id()));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => break (candidate, file),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    };
+
+    let data = match serde_json::to_vec_pretty(value) {
+        Ok(data) => data,
+        Err(err) => {
+            let _ = fs::remove_file(&temp_path);
+            return Err(io::Error::other(err));
+        }
+    };
+    let write_result = (|| -> io::Result<()> {
+        let mut file = file;
+        file.write_all(&data)?;
+        file.flush()?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temp_path, target)
+    })();
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&temp_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn oml_data_dir_override() -> Option<OsString> {
+    std::env::var_os("OML_DATA_DIR").filter(|value| !value.is_empty())
+}
+
+fn expand_user(input: &str) -> String {
+    if let Some(rest) = input.strip_prefix('~')
+        && (rest.is_empty() || rest.starts_with('\\') || rest.starts_with('/'))
+    {
+        let home = std::env::var_os("USERPROFILE")
+            .filter(|value| !value.is_empty())
+            .or_else(|| {
+                let drive = std::env::var_os("HOMEDRIVE")?;
+                let path = std::env::var_os("HOMEPATH")?;
+                let mut combined = drive;
+                combined.push(path);
+                (!combined.is_empty()).then_some(combined)
+            });
+        if let Some(home) = home {
+            return format!("{}{rest}", home.to_string_lossy());
+        }
+    }
+    input.to_string()
+}
+
+fn expand_percent_vars(input: &str) -> String {
+    let mut output = String::new();
+    let mut rest = input;
+    while let Some(start) = rest.find('%') {
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('%') else {
+            break;
+        };
+        let name = &after[..end];
+        if !name.is_empty()
+            && let Some(value) = std::env::var_os(name)
+            && let Some(value) = value.to_str()
+        {
+            output.push_str(&rest[..start]);
+            output.push_str(value);
+            rest = &after[end + 1..];
+            continue;
+        }
+        output.push_str(&rest[..start + 1]);
+        rest = after;
+    }
+    output.push_str(rest);
+    output
+}
+
+fn expand_data_dir(raw: &OsStr) -> PathBuf {
+    match raw.to_str() {
+        Some(text) => PathBuf::from(expand_percent_vars(&expand_user(text))),
+        None => PathBuf::from(raw),
+    }
+}
+
+/// 数据目录：`OML_DATA_DIR`（空串视为未设置），否则 `%APPDATA%\oh-my-listary`，再否则 `.`。
+pub fn data_dir() -> PathBuf {
+    if let Some(raw) = oml_data_dir_override() {
+        return expand_data_dir(&raw);
     }
     if let Some(appdata) = std::env::var_os("APPDATA")
         && !appdata.is_empty()
@@ -115,17 +490,17 @@ pub fn data_dir() -> PathBuf {
     PathBuf::from(".")
 }
 
-/// 配置文件路径（`<data_dir>/config.json`）。
+/// 配置文件路径：`<data_dir>/config.json`。
 pub fn config_path() -> PathBuf {
     data_dir().join("config.json")
 }
 
-/// 状态文件路径（`<data_dir>/state.json`）。
+/// 状态文件路径：`<data_dir>/state.json`。
 pub fn state_path() -> PathBuf {
     data_dir().join("state.json")
 }
 
-/// 单实例互斥体与窗口类名。
+/// 实例身份（互斥量名、窗口类名、窗口标题）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct InstanceIdentity {
     pub mutex_name: String,
@@ -133,31 +508,112 @@ pub struct InstanceIdentity {
     pub window_title: String,
 }
 
-/// 返回单实例标识（桩：默认名称；真实实现按数据目录区分隔离后缀）。
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 14695981039346656037;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(1099511628211);
+    }
+    hash
+}
+
+fn normalize_path_for_hash(path: &Path) -> String {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        normalized.push(component.as_os_str());
+    }
+    normalized.to_string_lossy().to_lowercase()
+}
+
+/// 当前实例的身份：未设 `OML_DATA_DIR` 时沿用已发布的 Python 名称；
+/// 设置了则对绝对化后的数据目录做 FNV-1a 64 并追加 `-<16 位小写十六进制>`。
 pub fn instance_identity() -> InstanceIdentity {
+    let Some(raw) = oml_data_dir_override() else {
+        return InstanceIdentity {
+            mutex_name: "Local\\oh-my-listary".to_string(),
+            window_class: "omlTrayWindow".to_string(),
+            window_title: CONTROL_TITLE.to_string(),
+        };
+    };
+    let dir = expand_data_dir(&raw);
+    let absolute = std::path::absolute(&dir).unwrap_or(dir);
+    let normalized = normalize_path_for_hash(&absolute);
+    let suffix = format!("-{:016x}", fnv1a64(normalized.as_bytes()));
     InstanceIdentity {
-        mutex_name: "Local\\oh-my-listary".to_string(),
-        window_class: "omlTrayWindow".to_string(),
-        window_title: CONTROL_TITLE.to_string(),
+        mutex_name: format!("Local\\oh-my-listary{suffix}"),
+        window_class: format!("omlTrayWindow{suffix}"),
+        window_title: format!("{CONTROL_TITLE}{suffix}"),
     }
 }
 
 /// 使用频次状态，对应 `state.json`。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AppState {
-    /// 窗口/路径键到最近使用次数/时间戳的映射。
+    /// 窗口/路径复用次数/时间到频次的映射。
     pub recency: HashMap<String, u32>,
 }
 
-/// 读取状态；不存在或损坏时返回默认值（桩：返回默认值）。
-pub fn load_state() -> AppState {
-    AppState::default()
+fn parse_recency_count(value: &Value) -> Option<u32> {
+    match value {
+        Value::Bool(_) => None,
+        Value::Number(number) => {
+            if let Some(n) = number.as_i64() {
+                u32::try_from(n).ok()
+            } else if let Some(n) = number.as_u64() {
+                u32::try_from(n).ok()
+            } else {
+                let n = number.as_f64()?;
+                if n.is_finite() && n.trunc() >= 0.0 && n.trunc() <= f64::from(u32::MAX) {
+                    Some(n.trunc() as u32)
+                } else {
+                    None
+                }
+            }
+        }
+        Value::String(text) => text
+            .trim()
+            .parse::<i64>()
+            .ok()
+            .and_then(|n| u32::try_from(n).ok()),
+        _ => None,
+    }
 }
 
-/// 记录一次使用并持久化状态。
-pub fn record_use(_key: &str) -> std::io::Result<()> {
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "未实现：config",
-    ))
+/// 读取状态文件；文件不存在、非法 JSON 或结构不对时返回空状态。
+pub fn load_state() -> AppState {
+    let path = state_path();
+    let Ok(text) = fs::read_to_string(&path) else {
+        return AppState::default();
+    };
+    let Ok(value) = serde_json::from_str::<Value>(&text) else {
+        return AppState::default();
+    };
+    let Some(root) = value.as_object() else {
+        return AppState::default();
+    };
+    let Some(recency) = root.get("recency").and_then(Value::as_object) else {
+        return AppState::default();
+    };
+    let mut state = AppState::default();
+    for (key, value) in recency {
+        if let Some(count) = parse_recency_count(value) {
+            state.recency.insert(key.clone(), count);
+        }
+    }
+    state
+}
+
+/// 记录一次使用并原子写回 `state.json`，保留根对象中的未知键。
+pub fn record_use(key: &str) -> io::Result<()> {
+    let target = state_path();
+    let mut root = read_json_object(&target);
+    if !matches!(root.get("recency"), Some(Value::Object(_))) {
+        root.insert("recency".to_string(), Value::Object(Map::new()));
+    }
+    let Some(recency) = root.get_mut("recency").and_then(Value::as_object_mut) else {
+        return Err(io::Error::other("state.json 的 recency 结构无效"));
+    };
+    let current = recency.get(key).and_then(parse_recency_count).unwrap_or(0);
+    recency.insert(key.to_string(), Value::from(current.saturating_add(1)));
+    atomic_write_json(&target, &Value::Object(root))
 }
