@@ -1,0 +1,199 @@
+# oh-my-listary Rust 版设计（`rust` 分支）
+
+> 行为基线：`main` @ `aa60a34` 的 Python 实现（P0 全部 + 热修复）与其 `tests/`。本文是 Rust 版的模块边界、线程模型和跨模块契约；与 Python 源码冲突时，**行为以 Python 源码和测试为准，结构以本文为准**，并把差异报给 Orchestrator。
+> 用户已确认的决定（2026-12-19）：界面用原生 Win32 自绘；同仓库 `rust` 分支开发，功能对等并试用确认后合并切换；重构时顺手做 P1。
+> 评审修订（2026-12-19，Oracle Pass 1 attempt 1）：控制协议与 Python 对齐（§5 messages.rs）、控制窗口先于热键与面板创建（§4）、`FileResults` 所有权与清理顺序冻结（§4、§6）、持久化规则（§5 config.rs）、隔离边界（§7）、热键线程同步（§5 hotkey.rs）。
+
+## 1. 目标
+
+用 Rust 重写 Python 版并接续 P1–P3：托盘常驻、双击 Ctrl / 热键唤出面板、窗口筛选与切换、文件搜索（Everything 优先，自建索引可选）、设置、开机自启、CLI。
+
+## 2. 技术选型
+
+- 工具链：stable MSVC（本机 1.100.1），edition 2024，`cargo fmt` + `cargo clippy`。
+- 依赖白名单（新增须 Orchestrator 同意）：
+  - `windows`：微软官方 Win32 绑定，只开用到的 feature。
+  - `serde_json`：读写与 Python 版**同一份** `config.json` / `state.json`（手写规范化，不用 derive）。
+  - `rusqlite`（`bundled`）：自建索引库，schema 与 Python 版兼容（`index.sqlite3`，`user_version=2`）。
+- 一个 lib crate（`oml`）+ 两个可执行文件：
+  - `omlw.exe`（GUI 子系统）：常驻实例，入口 `oml::app::run()`。
+  - `oml.exe`（控制台子系统）：CLI，入口 `oml::cli::main()`，子命令、退出码与 Python 版一致。
+
+## 3. 目录与归属
+
+| 路径 | 内容 | 归属 lane |
+| --- | --- | --- |
+| `Cargo.toml`、`build.rs`、`src/lib.rs`、`src/bin/oml.rs`、`src/bin/omlw.rs` | 工程骨架 | SYS（骨架阶段由 R0 建立） |
+| `src/messages.rs`、`src/win/geom.rs` | 跨 lane 消息号、控制码、`Rect` | **冻结**（改动走 Orchestrator） |
+| `src/win/mod.rs`、`error.rs`、`handle.rs`、`msg.rs`、`dpi.rs` | Win32 基础：错误文本、句柄 RAII、消息循环与带保护的分发、DPI | SYS |
+| `src/win/window.rs` | `WindowItem`、窗口枚举、前台切换、显示器定位 | SYS |
+| `src/tray.rs`、`src/single_instance.rs`、`src/app.rs` | 托盘图标与菜单、互斥量、主线程控制器 | SYS |
+| `src/hotkey.rs`、`config.rs`、`logging.rs`、`cli.rs`、`src/autostart.rs` | 热键与钩子线程、配置与状态、日志、CLI、自启 | INPUT |
+| `src/ui/mod.rs`、`src/ui/model.rs`、`src/search.rs` | 面板窗口与输入、面板模型、打分 | PALETTE |
+| `src/ui/theme.rs`、`src/ui/layout.rs`、`src/ui/paint.rs`、`tests/visual_snap.rs` | 主题、布局（纯函数）、GDI 绘制、视觉快照 | VISUAL |
+| `src/everything.rs`、`src/filesearch.rs`、`src/launcher.rs` | Everything IPC、文件搜索与后台线程、打开/定位 | FILES |
+| `src/indexer.rs`、`src/watcher.rs`、`src/index_service.rs`、`src/win/icon.rs`、`src/win/foreground_hook.rs`、`src/ui/settings.rs` | Pass 2/3 | 届时指定 |
+
+**并行纪律**：每个 lane 在自己的 git worktree 和子分支（`rust/<lane>`）上工作，只改归属表里自己的文件；需要动别人的文件或冻结文件时停下报给 Orchestrator。完成后在子分支提交（不推送），由 Orchestrator 合并进 `rust`。
+
+## 4. 线程模型
+
+| 线程 | 拥有 | 规则 |
+| --- | --- | --- |
+| 主线程（UI） | **控制窗口**（隐藏顶层窗口，兼作托盘回调窗口；类名 `omlTrayWindow`、标题 `oh-my-listary-tray`）、面板窗口、设置窗口；`GetMessageW` 循环 | 窗口枚举、绘制、配置读写、前台切换都在这里。热键、托盘、文件结果、外部控制消息**一律投递控制窗口**，由主线程直接路由给当前面板。Python 的 `after()` 轮询一律换成消息（`PostMessageW` / `PostThreadMessageW`）和 `SetTimer`。 |
+| 钩子线程 | `WH_KEYBOARD_LL` 钩子、`RegisterHotKey(hwnd=NULL)`；自带消息循环 | **回调里只做双击判定和入队** `PostMessageW(控制窗口, WM_APP_HOTKEY, source, 0)`，不做任何可能阻塞的事。就绪 / 失败原因经 `mpsc` 回传，不依赖主线程的消息循环；停止 = `PostThreadMessageW(tid, WM_QUIT)` + join。 |
+| 文件搜索线程 | 防抖、查询序号、`FileSearch::search`、Everything 查询窗口与消息泵 | 结果 `Box::into_raw` 后 `PostMessageW(控制窗口, WM_APP_FILE_RESULT, 0, ptr)` 回传；所有权规则见下。 |
+| 索引线程（Pass 2） | 扫描线程、每个根目录一个 watcher 线程（overlapped）、维护线程 | 状态放 `Arc<Mutex<..>>`，变化时给托盘窗口投递通知消息。 |
+| 前台事件钩子（Pass 3） | `SetWinEventHook(EVENT_SYSTEM_FOREGROUND, WINEVENT_OUTOFCONTEXT)`，装在主线程 | 回调只记录「exe → 最近激活时间」，写入内存，定期落盘。 |
+
+约定：
+- 所有 `extern "system"` 回调（WndProc、钩子、定时器）统一经过 `win::msg` 的分发包装：内部 `std::panic::catch_unwind`，记日志后返回安全默认值，**绝不让 panic 穿过 FFI**（Rust 会直接 abort）。这对应 P0 复核的阻塞 1。
+- 跨线程只传 POD、`Box` 裸指针或 `Arc`；HWND 一律用 `isize`，不跨 lane 暴露 `windows` crate 类型。
+- 不用 `SMTO_NOTIMEOUTIFNOTHUNG`；对外部进程发消息一律带超时且保证生效。
+
+**启动顺序（`app::run`）**：互斥量 → DPI 感知 → 日志 → 读配置 → **创建控制窗口**（登记 `TaskbarCreated`）→ 热键线程（`notify_hwnd` = 控制窗口，等就绪）→ 托盘（1s / 2s / 4s 重试）→ 文件搜索线程（目标 = 控制窗口）→ 面板（owner = 控制窗口）→ 消息循环。热键和文件结果都只认控制窗口，所以不依赖面板是否已创建。
+
+**清理顺序（正常退出与任一启动失败路径相同；每一步都容忍对象不存在）**：停并 join 钩子线程 → 停并 join 文件搜索线程 → 销毁面板 → 移除托盘图标 → 排空主线程队列里残留的 `WM_APP_FILE_RESULT` → 销毁控制窗口 → **最后释放互斥量**。控制窗口在所有工作线程退出前不得销毁。任一线程超时仍未退出：记日志、退出码非 0，不得按「清理完成」处理。
+
+**`FileResults` 所有权（冻结）**：发送方 `Box::into_raw` 后 `PostMessageW`，投递失败立即 `Box::from_raw` 释放并记日志，投递成功才转移所有权。接收方（控制窗口过程）处理该消息的第一句建立 RAII 守卫，离开作用域即释放，序号过期的结果同样释放；空指针直接忽略。`seq` 只存放在 `FileResults.seq`（`wParam` 恒为 0），由 UI 侧单调生成，新查询、隐藏面板、更换 worker 时失效，只接受 `seq` 等于当前值的结果（对齐 `oml/filesearch.py:132-152`）。
+
+## 5. 跨 lane 契约（Pass 1）
+
+下列签名由 R0 骨架落地成可编译的桩；lane 只填实现，不改签名（要改先报）。
+
+```rust
+// src/win/geom.rs（冻结）
+pub struct Rect { pub left: i32, pub top: i32, pub right: i32, pub bottom: i32 }  // 含 width/height/contains
+// src/messages.rs（冻结）——消息号与控制码沿用 Python（oml/win32api.py:560-576），切换后外部脚本无需改动
+pub const WM_CONTROL: u32 = WM_APP + 1;          // wParam: ControlAction；CLI 等外部进程也发这条
+pub const WM_APP_TRAY: u32 = WM_APP + 2;         // lParam: 鼠标消息（托盘回调）
+pub const WM_APP_FILE_RESULT: u32 = WM_APP + 11; // lParam: *mut FileResults（所有权规则见 §4）
+pub const WM_APP_HOTKEY: u32 = WM_APP + 12;      // wParam: HotkeySource（仅本进程：钩子线程 → 控制窗口）
+pub const CONTROL_TITLE: &str = "oh-my-listary-tray";
+pub enum HotkeySource { Hotkey = 1, DoubleCtrl = 2 }
+pub enum ControlAction { Toggle = 1, Exit = 2, Settings = 3, Pause = 4, Resume = 5, ToggleAutostart = 6, RebuildIndex = 7 }
+impl ControlAction { pub fn as_u32(self) -> u32; pub fn from_u32(v: u32) -> Option<ControlAction> }
+
+// src/win/window.rs
+pub struct WindowItem { pub hwnd: isize, pub title: String, pub class_name: String, pub pid: u32, pub exe_path: String, pub exe_name: String }
+pub fn collect_windows(exclude_pids: &[u32]) -> Vec<WindowItem>;
+pub fn foreground_hwnd() -> Option<isize>;
+pub fn activate_window(hwnd: isize) -> bool;   // 面板自用：先 SetForegroundWindow；被拦住时按住 F24 再切、切换之后松开；以实际前台为准
+pub fn force_foreground(hwnd: isize) -> bool;  // 跳转目标窗口：移植 Python force_foreground，含还原最小化
+pub struct MonitorArea { pub work: Rect, pub dpi: u32 }
+pub fn monitor_at_mouse() -> MonitorArea;
+
+// src/search.rs
+pub fn normalize_text(text: &str) -> String;   // 去零宽字符 U+200B/200C/200D/2060/FEFF
+pub struct Scored { pub score: i32, pub title_hits: Vec<usize>, pub exe_hits: Vec<usize>, pub class_hits: Vec<usize> } // 命中字符下标（规范化后文本的 char 下标）
+pub fn score_window(query: &str, item: &WindowItem) -> Option<Scored>;
+pub fn rank_windows<'a>(query: &str, items: &'a [WindowItem], limit: usize) -> Vec<(&'a WindowItem, Scored)>;
+
+// src/filesearch.rs
+pub struct FileHit { pub name: String, pub parent: String, pub is_dir: bool, pub is_drive: bool }
+pub enum Backend { Everything, Builtin }
+pub struct ScoredFile { pub hit: FileHit, pub score: i32, pub name_hits: Vec<usize> }
+pub trait FileSearch: Send { fn backend(&self) -> Option<Backend>; fn status_text(&self) -> String; fn search(&self, query: &str, max_results: usize) -> Vec<FileHit>; }
+pub struct FileResults { pub seq: u64, pub hits: Vec<ScoredFile>, pub backend: Option<Backend>, pub status: String }
+pub struct FileSearchWorker;  // new(notify_hwnd: isize)；后台线程：submit(seq, query) 防抖 150ms 后查询，结果投递控制窗口的 WM_APP_FILE_RESULT；stop() = 发停止信号 + join
+pub fn select_backend(mode: &str, everything_available: bool, builtin_available: bool) -> Option<Backend>;
+
+// src/launcher.rs
+pub fn open_file(hit: &FileHit) -> Result<(), String>;
+pub fn locate_file(hit: &FileHit) -> Result<(), String>;
+
+// src/config.rs
+pub struct Config { /* 与 Python DEFAULTS 同名同义：hotkey, double_ctrl, double_ctrl_ms, max_results, width, font_size, show_process, topmost, theme, file_search{mode,max_results,builtin{roots,exclude_names,exclude_paths}} */ }
+impl Config { pub fn load() -> Config; pub fn save(&self) -> std::io::Result<()>; pub fn from_json_value(&Value) -> Config; pub fn to_json_value(&self) -> Value; }
+pub fn data_dir() -> PathBuf; pub fn config_path() -> PathBuf; pub fn state_path() -> PathBuf;
+pub struct InstanceIdentity { pub mutex_name: String, pub window_class: String, pub window_title: String }
+pub fn instance_identity() -> InstanceIdentity;   // 规则见 §7
+pub struct AppState { pub recency: std::collections::HashMap<String, u32> }
+pub fn load_state() -> AppState; pub fn record_use(key: &str) -> std::io::Result<()>;
+// 持久化规则：save / record_use 都先读磁盘上的最新 JSON，只替换已知叶子键、保留其余键（含 file_search 下的未知键）；
+// 两个文件都走「同目录临时文件 → flush + sync_all → 原子替换」，失败时删除临时文件。与 Python 的差异：Python 的 record_use
+// 直接整写 {"recency": …} 且非原子（oml/config.py:260-264），Rust 版改为原子写并保留未知键。
+
+// src/hotkey.rs
+pub fn parse_hotkey(spec: &str) -> Result<(u32, u32), String>;
+pub struct DoubleCtrlDetector;  // new(window_ms), reset(), feed(vk, is_down, now_ms) -> bool；规则同 Python（oml/hotkey.py:40-112）：其他按键取消待命；Shift/Alt/Win 按住时不触发
+pub struct HotkeyOptions { pub hotkey: Option<(u32, u32)>, pub double_ctrl: bool, pub double_ctrl_ms: u32 }
+pub struct HotkeyThread;         // start(options, notify_hwnd), wait_ready(timeout) -> Result<(), HotkeyError>（经 mpsc，不依赖主线程消息循环）, stop()（PostThreadMessageW(WM_QUIT) + join）
+pub enum HotkeyError { Timeout, RegistrationFailed(String), Stopped }
+
+// src/tray.rs
+pub struct Tray;  // new(notify_hwnd, tooltip, hicon) -> Result<Tray, String>; set_tooltip(text) -> bool; pick_menu(hwnd, items) -> Option<TrayCommand>; remove() -> bool
+pub struct TrayMenuItem { pub cmd: TrayCommand, pub label: String, pub checked: bool, pub default: bool }
+pub enum TrayCommand { Toggle, Pause, Resume, ToggleAutostart, EditConfig, ReloadConfig, Settings, RebuildIndex, Exit }
+
+// src/ui/model.rs
+pub enum Entry { Window { item: WindowItem, scored: Scored }, File { scored: ScoredFile } }
+pub struct PaletteModel { pub query: String, pub entries: Vec<Entry>, pub selected: usize, pub window_count: usize, pub status: String, pub notice: Option<String>, pub file_pending: bool, pub file_backend: Option<Backend> }
+impl PaletteModel { /* new, set_query(query, &[WindowItem]), set_files(Option<Vec<ScoredFile>>), move_selection(delta), select_index, home, end, page_up, page_down, current() -> Option<&Entry> */ }
+
+// src/ui/theme.rs
+pub struct Theme;  pub fn theme_for(name: &str, dpi: u32) -> Theme;  // dark | light；96 DPI 为基准按 dpi/96 缩放
+// src/ui/layout.rs
+pub struct RowRect { pub rect: Rect, pub kind: RowKind }   // GroupHeader{label} / Entry{index} / Empty{message}
+pub struct Layout { pub input: Rect, pub list: Rect, pub status: Rect, pub rows: Vec<RowRect>, pub content_height: i32 }
+pub fn layout(client_width: i32, model: &PaletteModel, theme: &Theme) -> Layout;
+pub fn preferred_height(width: i32, model: &PaletteModel, theme: &Theme, max_height: i32) -> i32;
+pub fn row_at(layout: &Layout, x: i32, y: i32) -> Option<usize>;
+// src/ui/paint.rs
+pub struct Painter;  // new(dpi), paint(hwnd, &PaletteModel, &Theme)（处理 WM_PAINT，双缓冲）
+
+// src/ui/mod.rs
+pub struct Palette; // new(owner_hwnd, &Config, Arc<FileSearchWorker>) -> Result<Palette, String>; show(&mut self, &Config); hide(); toggle(&Config); is_visible(); apply_settings(&Config, Arc<FileSearchWorker>); on_file_results(&mut self, results: FileResults); destroy(self)
+
+// src/app.rs
+pub fn run() -> i32;  // 启动与清理顺序见 §4：互斥量 → DPI → 日志 → 读配置 → 控制窗口 → 热键线程（等就绪）→ 托盘（1s/2s/4s 重试）→ 文件线程 → 面板 → 消息循环 → 按序清理
+```
+
+## 6. 不变量（全部继承自 P0 复核，任何 pass 不得回退）
+
+1. 钩子回调只做判定与入队。
+2. 热键注册失败必须可见：启动错误框 + 日志，进程不留僵尸（互斥量、钩子、热键注册、托盘图标在所有退出路径按 §4 的顺序清理）。
+3. 消息处理逐条隔离 panic；任何一条消息处理失败不影响后续（热键、托盘、搜索结果、退出）。
+4. 面板显示后必须成为前台窗口且焦点在输入框：被拦住时按住 F24 再切，70ms、180ms 各重试一次。
+5. 对外部进程的消息带超时且保证生效；启动路径不同步探测 Everything。
+6. 自启只写 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`，命令行各段带引号。
+7. `restart` 等控制窗口消失且互斥量释放后再启动新实例，最多等 5 秒（沿用 `oml/main.py:760-775`）。
+8. 索引（Pass 2）：扫描失败不删旧行；全表 `COUNT` 不进热路径；watcher 停止先等未完成的 overlapped 读；扫描进行中溢出只置标志不重启；停用后重新启用全量扫描。
+9. 配置写入原子化（临时文件 + rename），保留文件里的未知键；非法值回落默认并记日志。
+10. 启动常驻实例的 shell 命令必须以 0 退出（操作纪律：OpenCode 会清理非零退出命令的进程树）。
+11. Everything 回复上限 16 MiB，且只接受 `dwData` 等于本次查询 cookie 的回复（`oml/everything.py:62`、473-526）。
+12. 面板尺寸夹在鼠标所在显示器的工作区内。
+13. 文件打开 / 定位失败必须可见（提示 + 日志），不静默吞掉。
+14. 收到 `TaskbarCreated` 后重新添加托盘图标（`oml/main.py:323-326`、611）。
+15. 控制窗口在所有工作线程退出前不得销毁；`PostMessageW` 投递失败的 `Box` 由发送方释放。
+
+## 7. 隔离与冒烟
+
+- 已部署的 Python 实例持有 `Local\oh-my-listary`，窗口类 `omlTrayWindow` / 标题 `oh-my-listary-tray`。Rust 版未设置 `OML_DATA_DIR` 时与它完全同名，切换后无缝接管。
+- 设置 `OML_DATA_DIR` 时，`instance_identity()` 对数据目录规范化（`std::path::absolute` → 转小写，`dir` 与 `dir\.` 得到同一身份）后计算自实现的 FNV-1a 64 位，互斥量名、窗口类名、窗口标题都追加 `-<16 位十六进制>`，隔离实例因此可与已部署实例并存。不用 `DefaultHasher`（算法不保证跨版本稳定），不为此引入依赖。
+- 后缀只隔离互斥量与窗口查找，**不隔离全局输入**：并存的实例必须使用不同的注册热键，且隔离一侧设 `double_ctrl=false`，否则两个全局钩子都会唤出各自的面板。
+- 对隔离实例执行 CLI 时必须带同一个 `OML_DATA_DIR`；`restart` 启动的新进程继承环境变量。
+- 冒烟用隔离数据目录 + 冷门热键 + `double_ctrl=false`，避免与已部署实例抢热键。
+- 需要真实桌面的测试标 `#[ignore]`，在解锁桌面上手动跑：`cargo test --release -- --ignored --nocapture --test-threads=1`。
+
+## 8. 测试策略
+
+- 纯逻辑：把 Python `tests/` 里对应用例逐条移植为 Rust 单测，用例名保留原名（`py_` 前缀）。重点：`test_search*`、`test_hotkey*`、`test_config*`、`test_filesearch*`、`test_everything*`、`test_indexer*`、`test_watcher*`、`test_settings_form*`、`test_ui*` 中不依赖 Tk 的部分。
+- 需要替换系统调用的逻辑（前台切换重试、钩子线程状态机）通过注入闭包或小 trait 做单测。
+- 真机冒烟移植 `smoke_hotkey.py`、`smoke_tray.py`、`smoke_everything.py`、`smoke_index.py`、`smoke_index_watch.py` 的检查项。
+- 每个 lane 交付前：`cargo test`、`cargo clippy --all-targets -- -D warnings`、`cargo fmt --check`（只对自己的文件）。
+
+## 9. Pass 计划
+
+| Pass | 目标（一句话） | 收尾证据 |
+| --- | --- | --- |
+| R0 | 可编译的骨架：工程、全部模块桩、契约类型、冻结文件 | `cargo build`、`cargo test`、`cargo clippy` 全绿 |
+| 1 Sketch | Rust 版能完成核心动作：托盘常驻、两种热键唤出面板、窗口实时筛选与切换、Everything 文件结果打开/定位；读 Python 版同一份配置 | 隔离实例真机走通 9 条冒烟；`cargo test` 全绿 |
+| 2 Structure | 行为对等 P0：自建索引与监听、设置窗口、自启、全部 CLI、日志与 doctor、启动失败可见、restart 竞态。已知待解：CLI 请求确认；`locate → record_use` 与常驻实例之间的丢失更新（文件锁或交由主实例写入） | Python 版冒烟的 Rust 移植全部通过 |
+| 3 Detail | P1 体验（图标、两行、高亮、最近使用排序、UWP 名称、窗口过滤、IME 组字、右键菜单）与 P2/P3 质量；双击触发前用 `GetAsyncKeyState` 复核修饰键 | Oracle 门禁 + 用户试用 |
+| 切换 | 合并 `rust` → `main`，Python 归档，README 重写，本机部署 | 用户确认 |
+
+## 10. 待用户确认（切换前）
+
+- `omlw.exe` / `oml.exe` 的部署位置（建议 `%LOCALAPPDATA%\oh-my-listary\`）。
+- 是否推送 `rust` 分支；Python 归档方式（`legacy/python/` 目录或只留标签）。
