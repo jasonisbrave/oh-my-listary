@@ -34,7 +34,7 @@
 | `src/everything.rs`、`src/filesearch.rs`、`src/launcher.rs` | Everything IPC、文件搜索与后台线程、打开/定位 | FILES |
 | `src/indexer.rs`、`src/watcher.rs`、`src/index_service.rs`、`src/win/icon.rs`、`src/win/foreground_hook.rs`、`src/ui/settings.rs` | Pass 2/3 | 届时指定 |
 
-**并行纪律**：每个 lane 在自己的 git worktree 和子分支（`rust/<lane>`）上工作，只改归属表里自己的文件；需要动别人的文件或冻结文件时停下报给 Orchestrator。完成后在子分支提交（不推送），由 Orchestrator 合并进 `rust`。
+**并行纪律**：每个 lane 在自己的 git worktree 和子分支（Pass 1 用 `p1/<lane>`，如 `p1/sys`；`rust` 本身是分支名，不能用 `rust/<lane>`）上工作，只改归属表里自己的文件；需要动别人的文件或冻结文件时停下报给 Orchestrator。完成后在子分支提交（不推送），由 Orchestrator 合并进 `rust`。
 
 ## 4. 线程模型
 
