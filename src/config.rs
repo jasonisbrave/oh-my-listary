@@ -156,19 +156,9 @@ fn normalize_bool(value: &Value, default: bool) -> bool {
 
 fn normalize_hotkey(value: &Value, default: &str) -> String {
     match value {
-        Value::String(text) => {
-            let trimmed = text.trim();
-            if trimmed.is_empty() {
-                default.to_string()
-            } else if crate::hotkey::parse_hotkey(trimmed).is_ok() {
-                trimmed.to_string()
-            } else {
-                crate::logging::warn(&format!(
-                    "配置项 hotkey 的值非法，已回落默认值 {default}：{trimmed}"
-                ));
-                default.to_string()
-            }
-        }
+        // 字符串（含空白串）去首尾空白后原样保留；解析与注册在应用层按实际值处理。
+        // 显式空白串表示不注册全局热键，非法值则在启动时记错误，不静默回落默认值。
+        Value::String(text) => text.trim().to_string(),
         _ => {
             crate::logging::warn(&format!("配置项 hotkey 的类型非法，已回落默认值 {default}"));
             default.to_string()
@@ -262,7 +252,9 @@ impl Config {
         atomic_write_json(&target, &Value::Object(root))
     }
 
-    /// 从 JSON 值规范化配置；未知键忽略，非法值回落默认值。
+    /// 从 JSON 值规范化配置；未知键忽略，非法类型/范围回落默认值。
+    ///
+    /// `hotkey` 字符串去首尾空白后原样保留（空白串表示不注册全局热键，非法规格不静默回落）。
     pub fn from_json_value(value: &Value) -> Self {
         let defaults = Self::default();
         let Some(object) = value.as_object() else {

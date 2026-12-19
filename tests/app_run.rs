@@ -74,6 +74,7 @@ fn run_returns_zero_when_instance_lock_already_held() {
 }
 
 #[test]
+#[ignore = "requires unlocked interactive desktop"]
 fn run_full_path_exits_on_control_message() {
     let _env_lock = lock_env();
     let env = EnvGuard::new();

@@ -237,7 +237,7 @@ fn py_load_config_clamps_numeric_ranges_and_parses_numeric_strings() {
 
     assert_eq!(
         Config::from_json_value(&json!({ "hotkey": "  " })).hotkey,
-        "ctrl+g"
+        ""
     );
     assert_eq!(
         Config::from_json_value(&json!({ "hotkey": " ctrl+k " })).hotkey,
@@ -452,4 +452,53 @@ fn rust_record_use_increments_and_preserves_unknown_keys() {
     assert_eq!(saved["recency"]["other"], 5);
     assert_eq!(saved["unknown_top"]["a"], 1);
     assert_eq!(saved["note"], "keep");
+}
+
+#[test]
+fn rust_invalid_hotkey_string_is_preserved_without_fallback() {
+    let loaded = Config::from_json_value(&json!({ "hotkey": "ctrl+bogus" }));
+    assert_eq!(
+        loaded.hotkey, "ctrl+bogus",
+        "非法热键字符串不得静默回落默认值"
+    );
+
+    let missing = Config::from_json_value(&json!({}));
+    assert_eq!(missing.hotkey, "ctrl+g");
+
+    let non_string = Config::from_json_value(&json!({ "hotkey": 123 }));
+    assert_eq!(non_string.hotkey, "ctrl+g");
+}
+
+#[test]
+fn rust_hotkey_options_rules() {
+    use oml::app::hotkey_options;
+
+    let blank = Config::from_json_value(&json!({ "hotkey": "   ", "double_ctrl": true }));
+    let (options, error) = hotkey_options(&blank);
+    assert_eq!(options.hotkey, None, "显式空白配置不注册全局热键");
+    assert_eq!(error, None);
+    assert!(options.double_ctrl, "空白热键仍应保留双击 Ctrl 设置");
+
+    let missing = Config::from_json_value(&json!({}));
+    assert_eq!(missing.hotkey, "ctrl+g");
+    let (options, error) = hotkey_options(&missing);
+    assert_eq!(
+        options.hotkey,
+        Some((0x4002, u32::from(b'G'))),
+        "缺失配置使用 ctrl+g"
+    );
+    assert_eq!(error, None);
+
+    let invalid = Config::from_json_value(&json!({ "hotkey": "ctrl+bogus" }));
+    let (options, error) = hotkey_options(&invalid);
+    assert_eq!(options.hotkey, None, "非法热键不注册");
+    let message = error.expect("非法热键应返回错误文本");
+    assert!(
+        message.contains("ctrl+bogus"),
+        "错误文本应包含原值：{message}"
+    );
+    assert!(
+        message.contains("bogus"),
+        "错误文本应包含解析原因：{message}"
+    );
 }
