@@ -11,8 +11,6 @@ use oml::ui::layout::{Layout, layout, preferred_height, row_at};
 use oml::ui::model::PaletteModel;
 use oml::ui::theme::Theme;
 
-fn assert_default<T: Default>() {}
-
 fn default_value<T: Default>() -> T {
     T::default()
 }
@@ -75,7 +73,7 @@ fn layout_default_is_empty() {
     assert_eq!(row_at(&empty_layout, 0, 0), None);
     let model = PaletteModel::default();
     let theme: Theme = default_value();
-    assert_eq!(layout(600, &model, &theme), Layout::default());
+    assert_eq!(layout(600, 400, &model, &theme), Layout::default());
     assert_eq!(preferred_height(600, &model, &theme, 400), 0);
 }
 
@@ -118,8 +116,15 @@ fn normalize_text_trims_and_strips_zero_width_characters() {
 
 #[test]
 fn file_search_worker_lifecycle_does_not_panic() {
-    let worker = FileSearchWorker::new();
-    worker.submit(1, "test");
+    let worker = FileSearchWorker::new(0);
+    worker.submit(1, "test", "auto", 8);
     worker.stop();
-    assert_default::<FileSearchWorker>();
+}
+
+#[test]
+fn logging_before_init_is_silent() {
+    oml::logging::info("info");
+    oml::logging::warn("warn");
+    oml::logging::error("error");
+    assert!(oml::logging::log_path().is_none());
 }

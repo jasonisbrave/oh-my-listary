@@ -292,13 +292,86 @@ fn probe_dependencies() {
     let _ = size_of::<rusqlite::Connection>();
 }
 
+/// 契约修订补充：控制窗口、消息框、定时器、外部控制与输入状态。
+fn probe_contract_revision_apis() {
+    use windows::Win32::Foundation::{
+        ERROR_ALREADY_EXISTS, ERROR_CLASS_ALREADY_EXISTS, GetLastError,
+    };
+    use windows::Win32::System::Threading::OpenMutexW;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, GetKeyState, SetFocus};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetCursorPos, KillTimer, MessageBoxW, RegisterWindowMessageW, SetTimer, SetWindowTextW,
+    };
+
+    let _ = RegisterWindowMessageW::<PCWSTR>;
+    let _ = MessageBoxW::<PCWSTR, PCWSTR>;
+    let _ = SetTimer;
+    let _ = KillTimer;
+    let _ = GetCursorPos;
+    let _ = OpenMutexW::<PCWSTR>;
+    let _ = GetLastError;
+    let _ = ERROR_ALREADY_EXISTS;
+    let _ = ERROR_CLASS_ALREADY_EXISTS;
+    let _ = SetFocus;
+    let _ = GetFocus;
+    let _ = GetKeyState;
+    let _ = SetWindowTextW::<PCWSTR>;
+}
+
+/// R0b 补充：资源管理器定位（PIDL）、本地时间、调试输出、IME、控件主题。
+fn probe_extra_feature_apis() {
+    use windows::Win32::Foundation::SYSTEMTIME;
+    use windows::Win32::System::Com::{CoTaskMemFree, IBindCtx};
+    use windows::Win32::System::Diagnostics::Debug::OutputDebugStringW;
+    use windows::Win32::System::SystemInformation::{GetLocalTime, GetTickCount64};
+    use windows::Win32::UI::Controls::SetWindowTheme;
+    use windows::Win32::UI::Input::Ime::{ImmGetContext, ImmReleaseContext};
+    use windows::Win32::UI::Shell::Common::ITEMIDLIST;
+    use windows::Win32::UI::Shell::{SHOpenFolderAndSelectItems, SHParseDisplayName};
+
+    let _ = SHParseDisplayName::<PCWSTR, Option<&IBindCtx>>;
+    let _ = SHOpenFolderAndSelectItems;
+    let _ = size_of::<ITEMIDLIST>();
+    let _ = CoTaskMemFree;
+    let _ = GetLocalTime;
+    let _ = size_of::<SYSTEMTIME>();
+    let _ = GetTickCount64;
+    let _ = OutputDebugStringW::<PCWSTR>;
+    let _ = ImmGetContext;
+    let _ = ImmReleaseContext;
+    let _ = SetWindowTheme::<PCWSTR, PCWSTR>;
+}
+
+/// 触发 Rust 编译期 API/常量类型检查。
+fn probe_all() {
+    probe_window_apis();
+    probe_hotkey_apis();
+    probe_tray_shell_apis();
+    probe_gdi_apis();
+    probe_dwm_apis();
+    probe_process_thread_apis();
+    probe_module_registry_apis();
+    probe_dpi_apis();
+    probe_ipc_apis();
+    probe_file_apis();
+    probe_win_event_com_apis();
+    probe_contract_revision_apis();
+    probe_extra_feature_apis();
+    probe_dependencies();
+    probe_crate_types();
+}
+
 /// 冻结几何/消息类型可被外部使用。
 fn probe_crate_types() {
-    use oml::messages::{ControlAction, HotkeySource, WM_APP_CONTROL, WM_APP_HOTKEY, WM_APP_TRAY};
+    use oml::messages::{
+        CONTROL_TITLE, ControlAction, HotkeySource, WM_APP_FILE_RESULT, WM_APP_HOTKEY, WM_APP_TRAY,
+        WM_CONTROL,
+    };
     use oml::win::geom::Rect;
 
     let _ = Rect::default().width();
     let _ = HotkeySource::DoubleCtrl.as_u32();
     let _ = ControlAction::Toggle.as_u32();
-    let _ = WM_APP_HOTKEY + WM_APP_TRAY + WM_APP_CONTROL;
+    let _ = WM_CONTROL + WM_APP_TRAY + WM_APP_FILE_RESULT + WM_APP_HOTKEY;
+    let _ = CONTROL_TITLE;
 }

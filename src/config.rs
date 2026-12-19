@@ -1,7 +1,9 @@
 //! 配置与运行状态读写（INPUT lane 实现）。
 
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::path::PathBuf;
+
+use crate::messages::CONTROL_TITLE;
 
 /// 内置文件搜索配置。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -128,21 +130,23 @@ pub fn state_path() -> PathBuf {
 pub struct InstanceIdentity {
     pub mutex_name: String,
     pub window_class: String,
+    pub window_title: String,
 }
 
-/// 返回单实例标识（桩：默认名称；真实实现按数据目录区分）。
+/// 返回单实例标识（桩：默认名称；真实实现按数据目录区分隔离后缀）。
 pub fn instance_identity() -> InstanceIdentity {
     InstanceIdentity {
         mutex_name: "Local\\oh-my-listary".to_string(),
         window_class: "omlTrayWindow".to_string(),
+        window_title: CONTROL_TITLE.to_string(),
     }
 }
 
 /// 使用频次状态，对应 `state.json`。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AppState {
-    /// 窗口/路径键到最近使用时间戳/次数的映射。
-    pub recency: BTreeMap<String, i64>,
+    /// 窗口/路径键到最近使用次数/时间戳的映射。
+    pub recency: HashMap<String, u32>,
 }
 
 /// 读取状态；不存在或损坏时返回默认值（桩：返回默认值）。

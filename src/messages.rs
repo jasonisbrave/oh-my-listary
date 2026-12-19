@@ -1,19 +1,22 @@
-//! 跨线程消息号与 IPC 常量。
+//! 跨线程消息号与控制码。
 //!
-//! 本文件在 R0 后冻结，其他 lane 不得修改；新增消息号需要先改设计文档。
+//! 本文件在 R0 后冻结，其他 lane 不得修改；新增消息号或控制码需要先改设计文档。
+//! 消息号与控制码沿用 Python 实现（`oml/win32api.py:560-576`），切换后外部 CLI/脚本无需改动。
 
 use windows::Win32::UI::WindowsAndMessaging::WM_APP;
 
-/// 热键线程通知主线程（`WM_HOTKEY` 已注册/双 Ctrl 触发）。
-pub const WM_APP_HOTKEY: u32 = WM_APP + 1;
-/// 托盘线程通知主线程（托盘图标回调、菜单命令等）。
+/// 控制请求（CLI 等外部进程也向控制窗口发送这条消息）。
+pub const WM_CONTROL: u32 = WM_APP + 1;
+/// 托盘回调消息（`lParam` 为鼠标消息）。
 pub const WM_APP_TRAY: u32 = WM_APP + 2;
-/// 控制线程通知主线程（`oml` CLI / 单实例转发指令）。
-pub const WM_APP_CONTROL: u32 = WM_APP + 3;
-/// 文件搜索线程向面板投递结果（`lparam` 指向 `FileResults`）。
+/// 文件搜索结果（`lParam` 指向堆上的 `FileResults`，所有权规则见设计文档 §4）。
 pub const WM_APP_FILE_RESULT: u32 = WM_APP + 11;
+/// 热键线程通知控制窗口（`wParam` 为 `HotkeySource`，仅本进程内部使用）。
+pub const WM_APP_HOTKEY: u32 = WM_APP + 12;
+/// 控制窗口标题（控制窗口类名为 `omlTrayWindow`）。
+pub const CONTROL_TITLE: &str = "oh-my-listary-tray";
 
-/// 热键通知来源，对应 `WM_APP_HOTKEY` 的 `wparam`。
+/// 热键通知来源，对应 `WM_APP_HOTKEY` 的 `wParam`。
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HotkeySource {
@@ -25,8 +28,8 @@ pub enum HotkeySource {
 
 impl HotkeySource {
     /// 转换为消息参数使用的 `u32`。
-    pub fn as_u32(&self) -> u32 {
-        *self as u32
+    pub fn as_u32(self) -> u32 {
+        self as u32
     }
 
     /// 从消息参数还原来源；未知值返回 `None`。
@@ -39,45 +42,42 @@ impl HotkeySource {
     }
 }
 
-/// 控制请求，对应 `WM_APP_CONTROL` 的 `wparam`。
+/// 控制请求，对应 `WM_CONTROL` 的 `wParam`。
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ControlAction {
-    /// 显示面板。
-    Show = 1,
-    /// 隐藏面板。
-    Hide = 2,
     /// 切换面板显示状态。
-    Toggle = 3,
+    Toggle = 1,
+    /// 退出常驻进程。
+    Exit = 2,
+    /// 打开设置窗口。
+    Settings = 3,
     /// 暂停文件索引/搜索。
     Pause = 4,
     /// 恢复文件索引/搜索。
     Resume = 5,
-    /// 重新读取配置文件。
-    ReloadConfig = 6,
-    /// 退出常驻进程。
-    Exit = 7,
-    /// 重启常驻进程。
-    Restart = 8,
+    /// 切换开机自启。
+    ToggleAutostart = 6,
+    /// 重建文件索引。
+    RebuildIndex = 7,
 }
 
 impl ControlAction {
     /// 转换为消息参数使用的 `u32`。
-    pub fn as_u32(&self) -> u32 {
-        *self as u32
+    pub fn as_u32(self) -> u32 {
+        self as u32
     }
 
     /// 从消息参数还原控制动作；未知值返回 `None`。
     pub fn from_u32(value: u32) -> Option<Self> {
         match value {
-            1 => Some(Self::Show),
-            2 => Some(Self::Hide),
-            3 => Some(Self::Toggle),
+            1 => Some(Self::Toggle),
+            2 => Some(Self::Exit),
+            3 => Some(Self::Settings),
             4 => Some(Self::Pause),
             5 => Some(Self::Resume),
-            6 => Some(Self::ReloadConfig),
-            7 => Some(Self::Exit),
-            8 => Some(Self::Restart),
+            6 => Some(Self::ToggleAutostart),
+            7 => Some(Self::RebuildIndex),
             _ => None,
         }
     }
@@ -89,12 +89,12 @@ mod tests {
 
     #[test]
     fn message_ids_are_distinct_and_in_app_range() {
-        let ids = [
-            WM_APP_HOTKEY,
-            WM_APP_TRAY,
-            WM_APP_CONTROL,
-            WM_APP_FILE_RESULT,
-        ];
+        let ids = [WM_CONTROL, WM_APP_TRAY, WM_APP_FILE_RESULT, WM_APP_HOTKEY];
+        assert_eq!(WM_CONTROL, WM_APP + 1);
+        assert_eq!(WM_APP_TRAY, WM_APP + 2);
+        assert_eq!(WM_APP_FILE_RESULT, WM_APP + 11);
+        assert_eq!(WM_APP_HOTKEY, WM_APP + 12);
+        assert_eq!(CONTROL_TITLE, "oh-my-listary-tray");
         for (i, a) in ids.iter().enumerate() {
             assert!(*a >= WM_APP);
             for b in &ids[i + 1..] {
@@ -105,9 +105,10 @@ mod tests {
 
     #[test]
     fn hotkey_source_round_trips() {
-        for source in [HotkeySource::Hotkey, HotkeySource::DoubleCtrl] {
-            assert_eq!(HotkeySource::from_u32(source.as_u32()), Some(source));
-            assert_eq!(source.as_u32(), source as u32);
+        let all = [(HotkeySource::Hotkey, 1), (HotkeySource::DoubleCtrl, 2)];
+        for (source, value) in all {
+            assert_eq!(source.as_u32(), value);
+            assert_eq!(HotkeySource::from_u32(value), Some(source));
         }
         assert_eq!(HotkeySource::from_u32(0), None);
         assert_eq!(HotkeySource::from_u32(3), None);
@@ -116,20 +117,19 @@ mod tests {
     #[test]
     fn control_action_round_trips() {
         let all = [
-            ControlAction::Show,
-            ControlAction::Hide,
-            ControlAction::Toggle,
-            ControlAction::Pause,
-            ControlAction::Resume,
-            ControlAction::ReloadConfig,
-            ControlAction::Exit,
-            ControlAction::Restart,
+            (ControlAction::Toggle, 1),
+            (ControlAction::Exit, 2),
+            (ControlAction::Settings, 3),
+            (ControlAction::Pause, 4),
+            (ControlAction::Resume, 5),
+            (ControlAction::ToggleAutostart, 6),
+            (ControlAction::RebuildIndex, 7),
         ];
-        for action in all {
-            assert_eq!(ControlAction::from_u32(action.as_u32()), Some(action));
-            assert_eq!(action.as_u32(), action as u32);
+        for (action, value) in all {
+            assert_eq!(action.as_u32(), value);
+            assert_eq!(ControlAction::from_u32(value), Some(action));
         }
         assert_eq!(ControlAction::from_u32(0), None);
-        assert_eq!(ControlAction::from_u32(9), None);
+        assert_eq!(ControlAction::from_u32(8), None);
     }
 }

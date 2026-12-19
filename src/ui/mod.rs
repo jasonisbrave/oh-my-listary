@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use crate::config::Config;
-use crate::filesearch::FileSearchWorker;
+use crate::filesearch::{FileResults, FileSearchWorker};
 
 pub mod layout;
 pub mod model;
@@ -40,6 +40,9 @@ impl Palette {
 
     /// 应用新的配置与搜索 worker（含重新配置文件搜索 worker）。
     pub fn apply_settings(&mut self, _config: &Config, _worker: Arc<FileSearchWorker>) {}
+
+    /// 处理 `WM_APP_FILE_RESULT` 投递来的文件搜索结果（有效期/释放规则见设计文档 §4）。
+    pub fn on_file_results(&mut self, _results: FileResults) {}
 
     /// 销毁面板窗口与资源。
     pub fn destroy(self) {}

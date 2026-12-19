@@ -84,6 +84,6 @@ impl HotkeyThread {
         ))
     }
 
-    /// 停止线程并注销热键/钩子。
+    /// 停止线程：`PostThreadMessageW(WM_QUIT)` + join，并注销热键/钩子。
     pub fn stop(&mut self) {}
 }

@@ -12,7 +12,7 @@
 
 - 工具链：stable MSVC（本机 1.100.1），edition 2024，`cargo fmt` + `cargo clippy`。
 - 依赖白名单（新增须 Orchestrator 同意）：
-  - `windows`：微软官方 Win32 绑定，只开用到的 feature。
+  - `windows`：微软官方 Win32 绑定，只开用到的 feature（当前 22 个，见 `Cargo.toml`；每新增一个都要在 `tests/api_probe.rs` 里加一条引用该 feature 符号的探针）。
   - `serde_json`：读写与 Python 版**同一份** `config.json` / `state.json`（手写规范化，不用 derive）。
   - `rusqlite`（`bundled`）：自建索引库，schema 与 Python 版兼容（`index.sqlite3`，`user_version=2`）。
 - 一个 lib crate（`oml`）+ 两个可执行文件：
@@ -27,7 +27,7 @@
 | `src/messages.rs`、`src/win/geom.rs` | 跨 lane 消息号、控制码、`Rect` | **冻结**（改动走 Orchestrator） |
 | `src/win/mod.rs`、`error.rs`、`handle.rs`、`msg.rs`、`dpi.rs` | Win32 基础：错误文本、句柄 RAII、消息循环与带保护的分发、DPI | SYS |
 | `src/win/window.rs` | `WindowItem`、窗口枚举、前台切换、显示器定位 | SYS |
-| `src/tray.rs`、`src/single_instance.rs`、`src/app.rs` | 托盘图标与菜单、互斥量、主线程控制器 | SYS |
+| `src/tray.rs`、`src/single_instance.rs`、`src/app.rs` | 托盘图标与菜单（回调窗口 = 控制窗口）、互斥量、控制窗口与主线程控制器 | SYS |
 | `src/hotkey.rs`、`config.rs`、`logging.rs`、`cli.rs`、`src/autostart.rs` | 热键与钩子线程、配置与状态、日志、CLI、自启 | INPUT |
 | `src/ui/mod.rs`、`src/ui/model.rs`、`src/search.rs` | 面板窗口与输入、面板模型、打分 | PALETTE |
 | `src/ui/theme.rs`、`src/ui/layout.rs`、`src/ui/paint.rs`、`tests/visual_snap.rs` | 主题、布局（纯函数）、GDI 绘制、视觉快照 | VISUAL |
@@ -95,7 +95,7 @@ pub enum Backend { Everything, Builtin }
 pub struct ScoredFile { pub hit: FileHit, pub score: i32, pub name_hits: Vec<usize> }
 pub trait FileSearch: Send { fn backend(&self) -> Option<Backend>; fn status_text(&self) -> String; fn search(&self, query: &str, max_results: usize) -> Vec<FileHit>; }
 pub struct FileResults { pub seq: u64, pub hits: Vec<ScoredFile>, pub backend: Option<Backend>, pub status: String }
-pub struct FileSearchWorker;  // new(notify_hwnd: isize)；后台线程：submit(seq, query) 防抖 150ms 后查询，结果投递控制窗口的 WM_APP_FILE_RESULT；stop() = 发停止信号 + join
+pub struct FileSearchWorker;  // new(notify_hwnd: isize), submit(&self, seq: u64, query: &str, mode: &str, max_results: usize)（mode / max_results 取自 Config::file_search；防抖 150ms，只执行最新一条）；后台线程：结果投递控制窗口的 WM_APP_FILE_RESULT；stop(&self) = 发停止信号 + join，可重复调用；不实现 Default
 pub fn select_backend(mode: &str, everything_available: bool, builtin_available: bool) -> Option<Backend>;
 
 // src/launcher.rs
@@ -128,19 +128,29 @@ pub enum TrayCommand { Toggle, Pause, Resume, ToggleAutostart, EditConfig, Reloa
 
 // src/ui/model.rs
 pub enum Entry { Window { item: WindowItem, scored: Scored }, File { scored: ScoredFile } }
-pub struct PaletteModel { pub query: String, pub entries: Vec<Entry>, pub selected: usize, pub window_count: usize, pub status: String, pub notice: Option<String>, pub file_pending: bool, pub file_backend: Option<Backend> }
+pub struct PaletteModel { pub query: String, pub entries: Vec<Entry>, pub selected: usize, pub window_count: usize, pub status: String, pub notice: Option<String>, pub file_pending: bool, pub file_backend: Option<Backend>, pub first_visible_row: usize }
+// first_visible_row 是唯一的滚动状态（行下标含组标题）：滚轮增减后夹到 Layout::max_first_row；选择变化后用 layout::first_row_to_show 重算
 impl PaletteModel { /* new, set_query(query, &[WindowItem]), set_files(Option<Vec<ScoredFile>>), move_selection(delta), select_index, home, end, page_up, page_down, current() -> Option<&Entry> */ }
 
 // src/ui/theme.rs
-pub struct Theme;  pub fn theme_for(name: &str, dpi: u32) -> Theme;  // dark | light；96 DPI 为基准按 dpi/96 缩放
+pub struct Theme;  pub fn theme_for(name: &str, dpi: u32) -> Theme;  // dark | light（未知名称回落 dark）；96 DPI 为基准按 dpi/96 缩放
+impl Theme { pub fn name(&self) -> &str; pub fn input_font(&self) -> isize /* HFONT */; pub fn input_bg_brush(&self) -> isize /* HBRUSH，WM_CTLCOLOREDIT 返回它 */; pub fn input_text_color(&self) -> u32 /* COLORREF */ }
+// Theme 持有 GDI 句柄并在 Drop 时释放；PALETTE 只通过访问器取句柄，不依赖字段名；Theme 值存活期间句柄有效
 // src/ui/layout.rs
-pub struct RowRect { pub rect: Rect, pub kind: RowKind }   // GroupHeader{label} / Entry{index} / Empty{message}
-pub struct Layout { pub input: Rect, pub list: Rect, pub status: Rect, pub rows: Vec<RowRect>, pub content_height: i32 }
-pub fn layout(client_width: i32, model: &PaletteModel, theme: &Theme) -> Layout;
-pub fn preferred_height(width: i32, model: &PaletteModel, theme: &Theme, max_height: i32) -> i32;
-pub fn row_at(layout: &Layout, x: i32, y: i32) -> Option<usize>;
+pub enum RowKind { GroupHeader { label: String }, Entry { index: usize }, Empty { message: String } }
+pub struct RowRect { pub rect: Rect, pub kind: RowKind }
+pub struct Layout { pub input: Rect, pub list: Rect, pub status: Rect, pub rows: Vec<RowRect>, pub content_height: i32, pub max_first_row: usize }
+pub fn layout(client_width: i32, client_height: i32, model: &PaletteModel, theme: &Theme) -> Layout;  // 从 model.first_visible_row 起排，裁剪到 list
+pub fn preferred_height(width: i32, model: &PaletteModel, theme: &Theme, max_height: i32) -> i32;     // 内容自适应高度，夹到 max_height
+pub fn row_at(layout: &Layout, x: i32, y: i32) -> Option<usize>;                                     // 返回 entries 下标；组标题 / 空白 / 列表外 → None
+pub fn first_row_to_show(model: &PaletteModel, theme: &Theme, list_height: i32) -> usize;            // 让 selected 可见的最小滚动；已可见则保持 first_visible_row
 // src/ui/paint.rs
 pub struct Painter;  // new(dpi), paint(hwnd, &PaletteModel, &Theme)（处理 WM_PAINT，双缓冲）
+
+// src/logging.rs（INPUT）
+pub fn init(dir: &std::path::Path) -> std::io::Result<()>;  // dir/oml.log，UTF-8，单文件 512 KiB，保留 3 个备份
+pub fn log_path() -> Option<std::path::PathBuf>;
+pub fn info(msg: &str); pub fn warn(msg: &str); pub fn error(msg: &str);  // 线程安全；init 之前或 init 失败之后静默丢弃，绝不 panic
 
 // src/ui/mod.rs
 pub struct Palette; // new(owner_hwnd, &Config, Arc<FileSearchWorker>) -> Result<Palette, String>; show(&mut self, &Config); hide(); toggle(&Config); is_visible(); apply_settings(&Config, Arc<FileSearchWorker>); on_file_results(&mut self, results: FileResults); destroy(self)
@@ -191,9 +201,11 @@ pub fn run() -> i32;  // 启动与清理顺序见 §4：互斥量 → DPI → �
 | 1 Sketch | Rust 版能完成核心动作：托盘常驻、两种热键唤出面板、窗口实时筛选与切换、Everything 文件结果打开/定位；读 Python 版同一份配置 | 隔离实例真机走通 9 条冒烟；`cargo test` 全绿 |
 | 2 Structure | 行为对等 P0：自建索引与监听、设置窗口、自启、全部 CLI、日志与 doctor、启动失败可见、restart 竞态。已知待解：CLI 请求确认；`locate → record_use` 与常驻实例之间的丢失更新（文件锁或交由主实例写入） | Python 版冒烟的 Rust 移植全部通过 |
 | 3 Detail | P1 体验（图标、两行、高亮、最近使用排序、UWP 名称、窗口过滤、IME 组字、右键菜单）与 P2/P3 质量；双击触发前用 `GetAsyncKeyState` 复核修饰键 | Oracle 门禁 + 用户试用 |
-| 切换 | 合并 `rust` → `main`，Python 归档，README 重写，本机部署 | 用户确认 |
+| 切换 | 合并 `rust` → `main`，本机直接覆盖安装 Rust 版（exe 放在现部署目录 `D:\Code\Projects\oh-my-listary`，Run 键改指 `omlw.exe`），Python 版一并归档，README 重写 | 用户确认 |
 
-## 10. 待用户确认（切换前）
+## 10. 部署、推送与归档（用户 2026-12-19 决定）
 
-- `omlw.exe` / `oml.exe` 的部署位置（建议 `%LOCALAPPDATA%\oh-my-listary\`）。
-- 是否推送 `rust` 分支；Python 归档方式（`legacy/python/` 目录或只留标签）。
+- **推送**：`rust` 分支按里程碑推送到 origin；合并到 `main` 之前仍须用户确认（对等并试用）。
+- **部署**：不另建 `%LOCALAPPDATA%` 安装目录；切换时在现部署目录原地覆盖——放 `omlw.exe` / `oml.exe`，Run 键从 `pythonw.exe omlw.pyw` 改为 `omlw.exe`（命令行各段带引号，不变量 6）；数据目录 `%APPDATA%\oh-my-listary\` 不变，配置与状态直接沿用。
+- **归档**：切换后本机 Python 版一并归档，不再保留可运行的 Python 入口；具体形式（移入 `legacy/python/` 或只留标签）切换时由用户定。
+- 覆盖安装与归档替换了开机自启项和现用文件，执行前独立复核并覆盖真实启动路径（Run 键 → `omlw.exe` → 托盘 → 热键唤出）。

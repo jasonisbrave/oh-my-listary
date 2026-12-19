@@ -23,6 +23,9 @@ pub struct PaletteModel {
     /// 文件搜索正在进行（显示加载提示）。
     pub file_pending: bool,
     pub file_backend: Option<Backend>,
+    /// 第一个可见行的行下标（含组标题；见 `ui::layout`）。唯一滚动状态：
+    /// 滚轮增减后夹到 `Layout::max_first_row`；选择变化后用 `ui::layout::first_row_to_show` 重算。
+    pub first_visible_row: usize,
 }
 
 impl PaletteModel {
