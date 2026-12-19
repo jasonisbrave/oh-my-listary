@@ -554,7 +554,8 @@ unsafe extern "system" fn palette_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    LRESULT(msg::dispatch(
+    // TODO(迁移期)：改用 StateCell + msg::dispatch，见 docs/rust-design.md §5。
+    LRESULT(msg::dispatch_legacy(
         hwnd.0 as isize,
         msg,
         wparam.0,

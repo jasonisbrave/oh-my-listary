@@ -8,7 +8,10 @@ use oml::filesearch::{
     split_terms,
 };
 use oml::messages::WM_APP_FILE_RESULT;
-use oml::win::msg::{default_proc, dispatch, hwnd, register_class, set_state, wide};
+use oml::win::msg::StateCell;
+use oml::win::msg::{
+    default_proc, dispatch, hwnd, install_state, register_class, state_cell, take_state, wide,
+};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, DispatchMessageW, HWND_MESSAGE, MSG, PM_REMOVE, PeekMessageW,
@@ -189,12 +192,12 @@ unsafe extern "system" fn collector_proc(
         msg,
         wparam.0,
         lparam.0,
-        |state: &mut Collector, msg, wparam, lparam| {
+        |cell: &StateCell<Collector>, msg, wparam, lparam| {
             if msg == WM_APP_FILE_RESULT {
                 if lparam != 0 {
                     // SAFETY: 发送方按约定以 Box::into_raw 转移所有权，且投递成功后才由接收方回收。
                     let results = unsafe { Box::from_raw(lparam as *mut FileResults) };
-                    state.results.push(*results);
+                    cell.with(|state| state.results.push(*results));
                 }
                 return 0;
             }
@@ -205,7 +208,6 @@ unsafe extern "system" fn collector_proc(
 
 struct TestWindow {
     raw: isize,
-    state: Box<Collector>,
 }
 
 impl TestWindow {
@@ -238,9 +240,16 @@ impl TestWindow {
         }
         .expect("创建测试窗口");
         let raw = window.0 as isize;
-        let mut state = Box::new(Collector::default());
-        set_state::<Collector>(raw, &mut *state);
-        Self { raw, state }
+        // 状态在创建窗口之后安装；安装之前到达的消息回落 DefWindowProcW。
+        install_state(raw, Collector::default());
+        Self { raw }
+    }
+
+    /// 只在两次 DispatchMessageW 之间调用：短借用读取结果，期间不调用任何 Win32 API。
+    fn with_results<R>(&self, f: impl FnOnce(&mut Collector) -> R) -> R {
+        state_cell::<Collector>(self.raw)
+            .expect("测试窗口应已安装状态")
+            .with(f)
     }
 
     fn dispatch_pending(&mut self) {
@@ -274,18 +283,27 @@ impl TestWindow {
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
             self.dispatch_pending();
-            if self.state.results.len() >= count {
+            if self.result_count() >= count {
                 return true;
             }
             std::thread::sleep(Duration::from_millis(5));
         }
-        self.state.results.len() >= count
+        self.result_count() >= count
+    }
+
+    fn result_count(&self) -> usize {
+        self.with_results(|state| state.results.len())
+    }
+
+    /// 取走目前收到的全部结果。
+    fn take_results(&self) -> Vec<FileResults> {
+        self.with_results(|state| std::mem::take(&mut state.results))
     }
 }
 
 impl Drop for TestWindow {
     fn drop(&mut self) {
-        set_state::<Collector>(self.raw, std::ptr::null_mut());
+        drop(take_state::<Collector>(self.raw));
         // SAFETY: 已解除窗口状态关联，销毁本测试创建的窗口。
         if let Err(err) = unsafe { DestroyWindow(hwnd(self.raw)) } {
             eprintln!("销毁测试窗口失败：{}", err.message());
@@ -300,8 +318,9 @@ fn worker_posts_result_for_submitted_query() {
     worker.submit(1, "oml.bat", "auto", 8);
     let received = window.pump_until_results(1, Duration::from_secs(3));
     if received {
-        assert_eq!(window.state.results.len(), 1);
-        let result = &window.state.results[0];
+        let results = window.take_results();
+        assert_eq!(results.len(), 1);
+        let result = &results[0];
         assert_eq!(result.seq, 1);
         if EverythingClient::new().is_available() {
             assert!(
@@ -322,8 +341,9 @@ fn worker_debounces_to_latest_seq() {
     worker.submit(2, "oml.bat", "auto", 8);
     let _ = window.pump_until_results(1, Duration::from_secs(3));
     window.pump_for(Duration::from_millis(300));
-    let seqs: Vec<u64> = window.state.results.iter().map(|r| r.seq).collect();
-    assert_eq!(seqs, vec![2]);
+    let results = window.take_results();
+    assert_eq!(results.len(), 1, "只应收到最新 seq 的结果");
+    assert_eq!(results[0].seq, 2);
     worker.stop();
 }
 
@@ -344,7 +364,8 @@ fn worker_empty_query_posts_empty_results() {
     worker.submit(9, " \u{200b} ", "auto", 8);
     let received = window.pump_until_results(1, Duration::from_secs(3));
     if received {
-        let result = &window.state.results[0];
+        let results = window.take_results();
+        let result = &results[0];
         assert_eq!(result.seq, 9);
         assert!(result.hits.is_empty());
         if EverythingClient::new().is_available() {

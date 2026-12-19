@@ -9,6 +9,7 @@
 - 每次要向前台输入之前都先确认面板就是前台窗口，否则该步骤直接判失败，不输入。
 - 查询内容用 WM_SETTEXT 直接写进输入框（不经过输入法，结果不受中英/候选状态影响）；Enter、Ctrl+Enter、
   Esc 和最后一项的真实键入走真实键盘输入。另外用 GetGUIThreadInfo 确认键盘焦点确实在输入框上。
+- 最后一项检查实例日志里没有「窗口回调重入」和「窗口过程发生 panic」（设计文档 §6-3、§6-16）。
 
 退出码：0 全部通过；1 有失败项；2 用法错误或桌面正在被使用（本次未执行）；3 Everything 未运行（本次未执行）。
 """
@@ -442,8 +443,24 @@ class Smoke:
             self.step_tray()
             self.step_typing()
             self.step_exit()
+            self.step_log()
         finally:
             self.cleanup()
+
+    BAD_LOG_MARKS = ("窗口回调重入", "窗口过程发生 panic")
+
+    def step_log(self):
+        """不变量 16 / 3：运行期间不得出现回调重入（外层借用未释放）或窗口过程 panic。"""
+        self.log_printed = True
+        log = os.path.join(self.data_dir, "oml.log")
+        if not os.path.isfile(log):
+            return self.record("11 日志无回调重入与 panic", False, "未生成 oml.log")
+        with open(log, encoding="utf-8") as handle:
+            lines = handle.read().splitlines()
+        print("日志 %d 行，末 3 行：%s" % (len(lines), lines[-3:]))
+        bad = [line for line in lines if any(mark in line for mark in self.BAD_LOG_MARKS)]
+        return self.record("11 日志无回调重入与 panic", not bad,
+                           "违规 %d 行：%s" % (len(bad), bad[:3]))
 
     def cleanup(self):
         if self.proc and self.proc.poll() is None:
@@ -455,12 +472,10 @@ class Smoke:
                 self.proc.kill()
                 self.proc.wait(timeout=4)
         log = os.path.join(self.data_dir, "oml.log")
-        if os.path.isfile(log):
+        if os.path.isfile(log) and not getattr(self, "log_printed", False):
             with open(log, encoding="utf-8") as handle:
                 lines = handle.read().splitlines()
             print("日志 %d 行，末 3 行：%s" % (len(lines), lines[-3:]))
-        else:
-            print("日志：未生成 oml.log")
         shutil.rmtree(self.data_dir, ignore_errors=True)
         shutil.rmtree(self.locate_dir, ignore_errors=True)
 

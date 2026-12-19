@@ -3,6 +3,7 @@
 > 行为基线：`main` @ `aa60a34` 的 Python 实现（P0 全部 + 热修复）与其 `tests/`。本文是 Rust 版的模块边界、线程模型和跨模块契约；与 Python 源码冲突时，**行为以 Python 源码和测试为准，结构以本文为准**，并把差异报给 Orchestrator。
 > 用户已确认的决定（2026-12-19）：界面用原生 Win32 自绘；同仓库 `rust` 分支开发，功能对等并试用确认后合并切换；重构时顺手做 P1。
 > 评审修订（2026-12-19，Oracle Pass 1 attempt 1）：控制协议与 Python 对齐（§5 messages.rs）、控制窗口先于热键与面板创建（§4）、`FileResults` 所有权与清理顺序冻结（§4、§6）、持久化规则（§5 config.rs）、隔离边界（§7）、热键线程同步（§5 hotkey.rs）。
+> 门禁修订（2026-12-19，Oracle Pass 1 门禁）：窗口状态改为 `StateCell` 并订立借用规则（§5 win/msg.rs、§6-16）；托盘菜单改为关联函数（§5 tray.rs）；热键配置的非法值不再回落默认值（§5 app.rs、§6-9）；需要真实桌面的测试一律 `#[ignore]`（§8）。
 > Pass 1a 落地修订（2026-12-19，Orchestrator）：`EverythingClient::version()` 返回四元组（含 build）；`HotkeyThread` 增加 `stop_timeout(&mut self, Duration) -> bool`（`stop()` = 3 秒）；`filesearch` 增加纯函数 `split_terms` / `rank_file_hits`；`PaletteModel::PAGE_SIZE = 8`；`Painter` 缓存 GDI 资源（不再 `Copy`），另加 `paint_to_memory` 供快照测试；托盘按 `NOTIFYICON_VERSION_4` 语义回调（左键 `lParam = WM_LBUTTONUP`，右键 `lParam = WM_CONTEXTMENU`，坐标在 `wParam`，与 Python 的 legacy 语义不同，见 §5 tray.rs 备注）。
 
 ## 1. 目标
@@ -142,7 +143,7 @@ pub fn command_line() -> String;   // 常驻实例的启动命令行，各段带
 pub fn is_enabled() -> Result<bool, String>; pub fn set_enabled(enabled: bool) -> Result<(), String>;
 
 // src/tray.rs
-pub struct Tray;  // new(notify_hwnd, tooltip, hicon) -> Result<Tray, String>; set_tooltip(text) -> bool; pick_menu(hwnd, items) -> Option<TrayCommand>; re_add() -> bool; remove() -> bool
+pub struct Tray;  // new(notify_hwnd, tooltip, hicon) -> Result<Tray, String>; set_tooltip(text) -> bool; Tray::pick_menu(hwnd, items) -> Option<TrayCommand>（关联函数，不借 &self：TrackPopupMenu 的模态循环会重入控制窗口）; re_add() -> bool; remove() -> bool
 // re_add：Explorer 重启（TaskbarCreated）后重新添加同一个图标（NIM_ADD，已存在也算成功，再设 v4 版本）；不要用「再 new 一个 Tray」的办法，旧对象 Drop 时会 NIM_DELETE 把新图标删掉。
 // tray.rs 备注：图标按 NOTIFYICON_VERSION_4 创建，`WM_APP_TRAY` 按 v4 语义解释——`lParam` 是事件（左键 `WM_LBUTTONUP` 0x0202，右键 `WM_CONTEXTMENU` 0x007B），屏幕坐标在 `wParam`（低字 x、高字 y）；
 // Python 版是 legacy 语义（`oml/main.py:316-322` 用 `lParam & 0xFFFF` 区分 `WM_LBUTTONUP` / `WM_RBUTTONUP` / `WM_CONTEXTMENU`），两版的右键事件值不同，控制窗口路由只认 v4 的事件值。
@@ -181,8 +182,13 @@ impl WinError { pub fn from_hresult(HRESULT) -> Self; pub fn last() -> Self /* G
 pub fn check_bool(BOOL) -> Result<(), WinError>; pub fn check_hresult(HRESULT) -> Result<(), WinError>; pub fn check_ptr<T>(*mut T) -> Result<*mut T, WinError>;
 pub struct OwnedHandle; pub struct OwnedGdiObject; pub struct OwnedIcon; pub struct OwnedMenu;  // CloseHandle / DeleteObject / DestroyIcon / DestroyMenu；new(isize) -> Result<Self, WinError>（空句柄报错），raw()，is_valid()，into_raw()，close(&mut self) -> Result<(), WinError>（可重复，Drop 调用）；只实现 Send
 pub fn catch_panic<T>(default: T, f: impl FnOnce() -> T) -> T;   // 所有 extern "system" 回调的统一 panic 隔离：记日志后返回 default
-pub fn dispatch<T>(hwnd: isize, msg: u32, wparam: usize, lparam: isize, handler: impl FnOnce(&mut T, u32, usize, isize) -> isize) -> isize;  // 状态指针在 GWLP_USERDATA；未设置或 panic 时回落 DefWindowProcW
+pub struct StateCell<T>;  // 窗口状态的单元：new(T)，with(&self, f: FnOnce(&mut T) -> R) -> R（短借用；外层借用未释放时 panic，由 dispatch 捕获），try_with(..) -> Option<R>，is_borrowed()，dropped_messages()，into_inner()
+pub fn install_state<T>(hwnd: isize, value: T) -> *mut StateCell<T>;  // 装箱并写入 GWLP_USERDATA
+pub fn state_cell<T>(hwnd: isize) -> Option<&'static StateCell<T>>;  // 只在 take_state 之前有效
+pub fn take_state<T>(hwnd: isize) -> Option<Box<StateCell<T>>;  // 清空 GWLP_USERDATA 并取回所有权（WM_NCDESTROY 或主循环结束后调用）
+pub fn dispatch<T>(hwnd: isize, msg: u32, wparam: usize, lparam: isize, handler: impl FnOnce(&StateCell<T>, u32, usize, isize) -> isize) -> isize;  // 状态未安装、已取走、外层借用未释放（回调重入：记警告、dropped_messages 加一）或 panic 时回落 DefWindowProcW
 pub fn set_state<T>(hwnd: isize, state: *mut T); pub fn state_ptr<T>(hwnd: isize) -> *mut T; pub fn default_proc(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize;
+// 窗口状态所有权规则（不变量 16）：处理器拆成「短借用取值 → 释放后调用 Win32 → 短借用写回」。持有 StateCell 借用期间不得调用任何可能同步重入窗口过程的 API：ShowWindow、SetWindowPos、MoveWindow、SetFocus、SetForegroundWindow、SetWindowTextW、发给本线程窗口的 SendMessageW、GetWindowTextW（含 EnumWindows 回调里取标题）、TrackPopupMenu、DestroyWindow、MessageBox 等。不经过 dispatch 的回调（如 SetWindowSubclass 的子类化过程）用 try_with，拿不到借用时把消息交回 DefSubclassProc 并记警告。
 pub fn register_class(&WNDCLASSEXW) -> Result<(), WinError> /* 已存在视为成功 */; pub fn register_window_message(&str) -> u32; pub fn post_message(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> bool; pub fn find_window_by_class(&str) -> Option<isize>; pub fn wide(&str) -> Vec<u16> /* 带 NUL */; pub fn hwnd(isize) -> HWND;
 
 // src/ui/mod.rs
@@ -191,7 +197,7 @@ pub struct Palette; // new(owner_hwnd, &Config, Arc<FileSearchWorker>) -> Result
 // src/app.rs
 pub fn run() -> i32;  // 启动与清理顺序见 §4：DPI → 日志 → 读配置 → 互斥量 → 控制窗口 → 热键线程（等就绪）→ 托盘（1s/2s/4s 重试）→ 文件线程 → 面板 → 消息循环 → 按序清理
 // 退出码：0 正常（含重复实例直接退出）、2 启动失败（控制窗口 / 热键线程 / 面板创建失败或主循环出错，失败原因弹 MessageBox 并记日志）、3 互斥量获取失败（非重复实例）、4 退出时热键线程未在 3 秒内结束。
-// 热键规则：配置文件里 `hotkey` 显式写成空白 = 不注册全局热键；其余以 Config 规范化结果为准（非法值已回落默认值，与 Python 一致）。`double_ctrl` 与热键都未启用时不起热键线程。
+// 热键规则：配置文件里 `hotkey` 显式写成空白 = 不注册全局热键；缺失或类型不是字符串 = 默认值 ctrl+g；字符串原样保留（非法值不回落默认值，与 Python 一致），由应用层 parse_hotkey 解析，失败时记 error、不注册热键、双击 Ctrl 照常。`double_ctrl` 与热键都未启用时不起热键线程。
 ```
 
 ## 6. 不变量（全部继承自 P0 复核，任何 pass 不得回退）
@@ -204,13 +210,14 @@ pub fn run() -> i32;  // 启动与清理顺序见 §4：DPI → 日志 → 读�
 6. 自启只写 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`，命令行各段带引号。
 7. `restart` 等控制窗口消失且互斥量释放后再启动新实例，最多等 5 秒（沿用 `oml/main.py:760-775`）。
 8. 索引（Pass 2）：扫描失败不删旧行；全表 `COUNT` 不进热路径；watcher 停止先等未完成的 overlapped 读；扫描进行中溢出只置标志不重启；停用后重新启用全量扫描。
-9. 配置写入原子化（临时文件 + rename），保留文件里的未知键；非法值回落默认并记日志。
+9. 配置写入原子化（临时文件 + rename），保留文件里的未知键；非法值回落默认并记日志（`hotkey` 除外：非法的热键字符串原样保留，由应用层解析失败后记 error 并禁用热键，不得回落成默认的 Ctrl+G 被意外注册）。
 10. 启动常驻实例的 shell 命令必须以 0 退出（操作纪律：OpenCode 会清理非零退出命令的进程树）。
 11. Everything 回复上限 16 MiB，且只接受 `dwData` 等于本次查询 cookie 的回复（`oml/everything.py:62`、473-526）。
 12. 面板尺寸夹在鼠标所在显示器的工作区内。
 13. 文件打开 / 定位失败必须可见（提示 + 日志），不静默吞掉。
 14. 收到 `TaskbarCreated` 后重新添加托盘图标（`oml/main.py:323-326`、611）。
 15. 控制窗口在所有工作线程退出前不得销毁；`PostMessageW` 投递失败的 `Box` 由发送方释放。
+16. 持有窗口状态（`StateCell`）借用期间，不得调用任何可能同步重入窗口过程的 Win32 API（清单见 §5 的窗口状态所有权规则）。回调重入时外层借用必须已经释放：`dispatch` 遇到未释放的借用会丢弃该消息、记警告并累加 `dropped_messages`，正常运行期间这个计数恒为 0（冒烟脚本检查日志里没有「窗口回调重入」和「窗口过程发生 panic」）。
 
 ## 7. 隔离与冒烟
 

@@ -493,7 +493,8 @@ unsafe extern "system" fn control_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     msg::catch_panic(LRESULT(0), || {
-        let raw = msg::dispatch::<ControlState>(
+        // TODO(迁移期)：改用 StateCell + msg::dispatch，见 docs/rust-design.md §5。
+        let raw = msg::dispatch_legacy::<ControlState>(
             hwnd.0 as isize,
             msg_id,
             wparam.0,

@@ -20,7 +20,7 @@ use windows::core::PCWSTR;
 use crate::filesearch::{Backend, FileHit, FileSearch};
 use crate::win::error::WinError;
 use crate::win::msg::{
-    default_proc, dispatch, find_window_by_class, hwnd, register_class, set_state, wide,
+    StateCell, default_proc, dispatch, find_window_by_class, hwnd, register_class, set_state, wide,
 };
 
 /// Everything 主窗口类名。
@@ -322,10 +322,10 @@ impl EverythingClient {
         };
         let cookie = self.next_cookie();
         let wait_ms = SEARCH_TIMEOUT_MS;
-        let state_ptr = Box::into_raw(Box::new(ReplyState {
+        let state_ptr = Box::into_raw(Box::new(StateCell::new(ReplyState {
             cookie,
             ..Default::default()
-        }));
+        })));
         let source = match create_message_window(state_ptr) {
             Ok(raw) => raw,
             Err(err) => {
@@ -356,15 +356,16 @@ impl EverythingClient {
                 "Everything 拒绝查询（可能被权限隔离或被 UIPI 拦截）".to_string(),
             ))
         } else {
-            // SAFETY: 查询窗口仍存在，state_ptr 有效；单线程内读取窗口回调写入的标志。
-            let already_received = unsafe { (*state_ptr).received };
-            if already_received {
+            // SAFETY: 查询窗口仍存在，state_ptr 有效；窗口回调只在这条线程上运行，且下面的读取
+            // 都是短借用，读取期间不调用任何 Win32 API。
+            let cell = unsafe { &*state_ptr };
+            if cell.with(|state| state.received) {
                 Ok(())
             } else {
-                // SAFETY: 同上，state_ptr 在窗口销毁前保持有效。
-                let delivered = pump_messages(|| unsafe { (*state_ptr).received }, wait_ms);
-                // SAFETY: 同上。
-                if delivered || unsafe { (*state_ptr).received } {
+                // SAFETY: 同上。泵送期间 `until` 只在两次 DispatchMessageW 之间被调用，不会与
+                // 窗口回调的借用重叠。
+                let delivered = pump_messages(|| cell.with(|state| state.received), wait_ms);
+                if delivered || cell.with(|state| state.received) {
                     Ok(())
                 } else {
                     Err(EverythingError::Timeout)
@@ -374,7 +375,7 @@ impl EverythingClient {
 
         destroy_window(source);
         // SAFETY: 窗口已销毁并解除状态关联，state_ptr 的唯一所有权回到这里。
-        let state = unsafe { Box::from_raw(state_ptr) };
+        let state = unsafe { Box::from_raw(state_ptr) }.into_inner();
         outcome?;
         if let Some(err) = state.parse_error {
             return Err(err);
@@ -484,7 +485,7 @@ fn window_error(context: &str, err: &windows::core::Error) -> EverythingError {
     EverythingError::MalformedReply(format!("{context}（错误码 {code}）"))
 }
 
-fn create_message_window(state: *mut ReplyState) -> Result<isize, EverythingError> {
+fn create_message_window(state: *mut StateCell<ReplyState>) -> Result<isize, EverythingError> {
     let class_name = wide(REPLY_WINDOW_CLASS);
     let title = wide(REPLY_WINDOW_TITLE);
     // SAFETY: GetModuleHandleW(NULL) 只返回当前进程的模块句柄，无解引用。
@@ -526,7 +527,7 @@ fn create_message_window(state: *mut ReplyState) -> Result<isize, EverythingErro
 }
 
 fn destroy_window(raw: isize) {
-    set_state::<ReplyState>(raw, std::ptr::null_mut());
+    set_state::<StateCell<ReplyState>>(raw, std::ptr::null_mut());
     // SAFETY: raw 由本模块创建，且窗口状态已解除关联。
     if let Err(err) = unsafe { DestroyWindow(hwnd(raw)) } {
         crate::logging::warn(&format!("销毁查询结果窗口失败：{}", err.message()));
@@ -628,7 +629,7 @@ unsafe extern "system" fn reply_window_proc(
         msg,
         wparam.0,
         lparam.0,
-        |state: &mut ReplyState, msg, wparam, lparam| {
+        |cell: &StateCell<ReplyState>, msg, wparam, lparam| {
             if msg != WM_COPYDATA {
                 return default_proc(hwnd_value, msg, wparam, lparam);
             }
@@ -640,17 +641,22 @@ unsafe extern "system" fn reply_window_proc(
             let dw_data = cds.dwData;
             // SAFETY: lpData/cbData 由同一 COPYDATASTRUCT 描述，本函数内不越界读取。
             let payload = unsafe { copy_data_payload(cds.cbData, cds.lpData.cast_const()) };
-            match handle_reply_message(state.cookie, msg, dw_data, payload.as_deref()) {
+            let cookie = cell.with(|state| state.cookie);
+            match handle_reply_message(cookie, msg, dw_data, payload.as_deref()) {
                 ReplyOutcome::NotCopyData => default_proc(hwnd_value, msg, wparam, lparam),
                 ReplyOutcome::Ignored => 0,
                 ReplyOutcome::Accepted(hits) => {
-                    state.received = true;
-                    state.collected.extend(hits);
+                    cell.with(|state| {
+                        state.received = true;
+                        state.collected.extend(hits);
+                    });
                     1
                 }
                 ReplyOutcome::Rejected(err) => {
-                    state.received = true;
-                    state.parse_error = Some(err);
+                    cell.with(|state| {
+                        state.received = true;
+                        state.parse_error = Some(err);
+                    });
                     1
                 }
             }
