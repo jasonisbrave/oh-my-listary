@@ -1,4 +1,6 @@
-use oml::app::{TrayEvent, control_action_from_wparam, tray_event_from_lparam};
+use oml::app::{
+    TrayEvent, control_action_from_wparam, replacement_allowed, tray_event_from_lparam,
+};
 use oml::messages::ControlAction;
 
 #[test]
@@ -40,5 +42,21 @@ fn control_action_parses_all_variants_and_unknown() {
 
     for unknown in [0usize, 8, 99, u32::MAX as usize + 1] {
         assert_eq!(control_action_from_wparam(unknown), None);
+    }
+}
+
+#[test]
+fn replacement_hotkey_allowed_only_when_no_retiring_or_retiring_exited() {
+    let cases = [
+        (None, true, "没有正在退出的旧线程"),
+        (Some(true), true, "旧线程已确认退出"),
+        (Some(false), false, "旧线程尚未退出时必须等待"),
+    ];
+    for (retiring_exited, expected, reason) in cases {
+        assert_eq!(
+            replacement_allowed(retiring_exited),
+            expected,
+            "{reason}: {retiring_exited:?}"
+        );
     }
 }
