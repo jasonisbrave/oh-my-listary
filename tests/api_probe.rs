@@ -485,7 +485,7 @@ fn probe_pass2_contracts() {
     // ui/settings.rs
     fn _hooks_fields(hooks: SettingsHooks) {
         let _: Arc<dyn Fn(&Config) -> Result<(), String> + Send + Sync> = hooks.save;
-        let _: Arc<dyn Fn() + Send + Sync> = hooks.rebuild_index;
+        let _: Option<Arc<dyn Fn() -> Result<(), String> + Send + Sync>> = hooks.rebuild_index;
         let _: Arc<dyn Fn() -> String + Send + Sync> = hooks.index_status;
     }
     let _: fn(isize, &Config, SettingsHooks) -> Result<SettingsDialog, String> =

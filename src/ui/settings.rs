@@ -21,8 +21,8 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_FOCUS, ODS_SELECTED, SetScrollInfo};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MONITOR_DPI_TYPE};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, IsWindowEnabled, SetFocus, VK_CONTROL, VK_ESCAPE, VK_RETURN, VK_S, VK_SHIFT,
-    VK_TAB,
+    EnableWindow, GetKeyState, IsWindowEnabled, SetFocus, VK_CONTROL, VK_ESCAPE, VK_RETURN, VK_S,
+    VK_SHIFT, VK_TAB,
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -236,8 +236,9 @@ pub struct SettingsHooks {
     /// 保存完整配置。返回 Err 时窗口保持打开。
     #[allow(clippy::type_complexity)] // 冻结签名保持与契约轮完全一致。
     pub save: std::sync::Arc<dyn Fn(&Config) -> Result<(), String> + Send + Sync>,
-    /// 重建自建索引。
-    pub rebuild_index: std::sync::Arc<dyn Fn() + Send + Sync>,
+    /// 重建自建索引；`None` 表示没有可重建的自建索引，按钮禁用。
+    #[allow(clippy::type_complexity)] // 冻结签名与契约轮保持一致。
+    pub rebuild_index: Option<std::sync::Arc<dyn Fn() -> Result<(), String> + Send + Sync>>,
     /// 获取索引状态，直接显示在文件搜索区。
     pub index_status: std::sync::Arc<dyn Fn() -> String + Send + Sync>,
 }
@@ -261,7 +262,7 @@ impl SettingsHooks {
     pub fn noop() -> Self {
         Self {
             save: std::sync::Arc::new(|_| Ok(())),
-            rebuild_index: std::sync::Arc::new(|| {}),
+            rebuild_index: None,
             index_status: std::sync::Arc::new(String::new),
         }
     }
@@ -371,6 +372,7 @@ impl SettingsDialog {
             unsafe { DestroyWindow(hwnd) }.ok();
             return Err(reason);
         }
+        sync_rebuild_button(hwnd);
         refresh_status(hwnd);
         relayout(hwnd);
         if show {
@@ -668,11 +670,11 @@ fn rebuild(hwnd: HWND) {
     let Some(cell) = window_state(hwnd) else {
         return;
     };
-    let hooks = cell.with(|state| state.hooks.clone());
-    let outcome =
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (hooks.rebuild_index)()));
-    if let Err(payload) = outcome {
-        let message = format!("重建文件索引失败：{}", panic_message(payload.as_ref()));
+    let Some(callback) = cell.with(|state| state.hooks.rebuild_index.clone()) else {
+        return;
+    };
+    if let Err(reason) = callback() {
+        let message = format!("重建文件索引失败：{reason}");
         cell.with(|state| *state.save_error.borrow_mut() = message.clone());
         set_control_text(hwnd, IDC_SAVE_ERROR, &message);
         relayout(hwnd);
@@ -681,13 +683,15 @@ fn rebuild(hwnd: HWND) {
     refresh_status(hwnd);
 }
 
-fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
-    if let Some(text) = payload.downcast_ref::<&str>() {
-        (*text).to_string()
-    } else if let Some(text) = payload.downcast_ref::<String>() {
-        text.clone()
-    } else {
-        "未知错误".into()
+/// 钩子可用时启用「重建」按钮，否则禁用它。
+fn sync_rebuild_button(hwnd: HWND) {
+    let Some(cell) = window_state(hwnd) else {
+        return;
+    };
+    let enabled = cell.with(|state| state.hooks.rebuild_index.is_some());
+    let control = dlg_item(hwnd, IDC_REBUILD);
+    if !control.is_invalid() {
+        let _ = unsafe { EnableWindow(control, enabled) };
     }
 }
 

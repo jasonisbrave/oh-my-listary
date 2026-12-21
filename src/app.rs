@@ -1379,12 +1379,12 @@ fn settings_hooks(control_hwnd: isize) -> SettingsHooks {
             };
             save_settings(&cell, new_config)
         }),
-        rebuild_index: Arc::new(move || {
+        rebuild_index: Some(Arc::new(move || {
             let Some(cell) = msg::state_cell::<ControlState>(control_hwnd) else {
-                return;
+                return Err("控制窗口状态不可用".to_string());
             };
-            rebuild_index(&cell);
-        }),
+            rebuild_index(&cell)
+        })),
         index_status: Arc::new(move || {
             let status = msg::state_cell::<ControlState>(status_hwnd)
                 .and_then(|cell| {
@@ -1426,16 +1426,14 @@ fn open_settings(cell: &msg::StateCell<ControlState>) {
     }
 }
 
-fn rebuild_index(cell: &msg::StateCell<ControlState>) {
+fn rebuild_index(cell: &msg::StateCell<ControlState>) -> Result<(), String> {
     let service = cell.with(|state| state.runtime.index_service.clone());
     let Some(service) = service else {
-        return;
+        return Err("自建索引未启用".to_string());
     };
-    if let Err(err) = service.rebuild() {
-        report_error_in(cell, &format!("重建文件索引失败：{err}"));
-        return;
-    }
+    service.rebuild()?;
     refresh_tray_tip(cell);
+    Ok(())
 }
 
 fn toggle_autostart(cell: &msg::StateCell<ControlState>) {
@@ -1491,7 +1489,11 @@ fn open_tray_menu(cell: &msg::StateCell<ControlState>, control_hwnd: isize) {
         Some(TrayCommand::Resume) => request_resume(cell),
         Some(TrayCommand::ToggleAutostart) => toggle_autostart(cell),
         Some(TrayCommand::Settings) => open_settings(cell),
-        Some(TrayCommand::RebuildIndex) => rebuild_index(cell),
+        Some(TrayCommand::RebuildIndex) => {
+            if let Err(err) = rebuild_index(cell) {
+                report_error_in(cell, &format!("重建文件索引失败：{err}"));
+            }
+        }
         Some(TrayCommand::Exit) => request_exit(cell),
         _ => {}
     }
@@ -1514,7 +1516,11 @@ fn handle_control_message(
                 Some(ControlAction::Pause) => request_pause(cell),
                 Some(ControlAction::Resume) => request_resume(cell),
                 Some(ControlAction::ToggleAutostart) => toggle_autostart(cell),
-                Some(ControlAction::RebuildIndex) => rebuild_index(cell),
+                Some(ControlAction::RebuildIndex) => {
+                    if let Err(err) = rebuild_index(cell) {
+                        report_error_in(cell, &format!("重建文件索引失败：{err}"));
+                    }
+                }
                 None => {}
             }
             0
