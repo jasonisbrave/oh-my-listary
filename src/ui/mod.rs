@@ -31,7 +31,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::PCWSTR;
 
 use crate::config::{self, Config};
-use crate::filesearch::{FileResults, FileSearchWorker};
+use crate::filesearch::{Backend, FileResults, FileSearchWorker};
 use crate::launcher;
 use crate::logging;
 use crate::win::geom::Rect;
@@ -210,6 +210,7 @@ struct PaletteState {
     shown_at: Option<Instant>,
     suppress_edit_change: bool,
     topmost: bool,
+    index_activity_hook: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 /// 面板窗口句柄包装。
@@ -1012,6 +1013,7 @@ impl Palette {
             shown_at: None,
             suppress_edit_change: false,
             topmost: config.topmost,
+            index_activity_hook: None,
         };
         msg::install_state(raw, state);
         let Some(cell) = msg::state_cell::<PaletteState>(raw) else {
@@ -1244,6 +1246,12 @@ impl Palette {
     }
 
     /// 接收文件搜索结果；序号过期的结果直接丢弃。
+    pub fn set_index_activity_hook(&mut self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        if let Some(cell) = msg::state_cell::<PaletteState>(self.hwnd) {
+            cell.with(|state| state.index_activity_hook = hook);
+        }
+    }
+
     pub fn on_file_results(&mut self, results: FileResults) {
         let Some(cell) = msg::state_cell::<PaletteState>(self.hwnd) else {
             return;
@@ -1258,6 +1266,7 @@ impl Palette {
             backend,
             status,
         } = results;
+        let builtin = backend == Some(Backend::Builtin);
         cell.with(|state| {
             state.model.set_files(Some(hits));
             state.model.file_pending = false;
@@ -1265,6 +1274,14 @@ impl Palette {
             state.model.status = status;
         });
         reveal_and_layout(&cell);
+        if builtin {
+            let hook = cell
+                .try_with(|state| state.index_activity_hook.clone())
+                .flatten();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
     }
 
     /// 销毁窗口并释放状态。
