@@ -133,6 +133,7 @@ fn logging_before_init_is_silent() {
     assert!(oml::logging::log_path().is_none());
 }
 
+#[allow(dead_code)]
 fn panics(f: impl FnOnce() + std::panic::UnwindSafe) -> bool {
     std::panic::catch_unwind(f).is_err()
 }
@@ -244,13 +245,16 @@ fn pass2_stubs_fail_per_contract() {
     .expect("不存在的目录应返回 Err");
     assert!(watcher_err.contains("无法监听目录"));
 
-    // index_service.rs
-    assert!(panics(|| {
-        let _ = oml::index_service::IndexService::new(
-            &oml::config::BuiltinConfig::default(),
-            std::path::Path::new("unused"),
-        );
-    }));
+    // index_service.rs（真实行为；完整覆盖由 tests/service_py.rs、tests/service_smoke.rs 承担）
+    let service = oml::index_service::IndexService::new(
+        &oml::config::BuiltinConfig::default(),
+        &std::env::temp_dir().join(format!("oml-rust-test-service-stub-{}", std::process::id())),
+    );
+    let service_status = service.status();
+    assert!(!service_status.active);
+    assert!(!service_status.watching);
+    assert_eq!(service_status.entries, 0);
+    service.shutdown();
 
     // settings_form.rs 与 ui/settings.rs 的真实行为由 tests/settings_form.rs、
     // tests/settings_ui.rs 覆盖，不再断言桩 panic / Err。
@@ -269,6 +273,15 @@ fn pass2_incremental_apis_do_not_panic() {
     let mut painter = oml::ui::paint::Painter::new(96);
     painter.set_show_process(true);
     let worker = FileSearchWorker::new(0);
+    worker.set_index_service(None);
+    let service = std::sync::Arc::new(oml::index_service::IndexService::new(
+        &oml::config::BuiltinConfig::default(),
+        &std::env::temp_dir().join(format!(
+            "oml-rust-test-service-worker-stub-{}",
+            std::process::id()
+        )),
+    ));
+    worker.set_index_service(Some(service));
     worker.set_index_service(None);
     worker.stop();
 }

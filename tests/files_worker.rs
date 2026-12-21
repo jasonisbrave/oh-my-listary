@@ -1,12 +1,18 @@
 //! 文件搜索纯函数与工作线程测试（移植自 Python `tests/test_filesearch.py`）。
 
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use oml::config::BuiltinConfig;
 use oml::everything::EverythingClient;
 use oml::filesearch::{
     Backend, FileHit, FileResults, FileSearchWorker, ScoredFile, rank_file_hits, select_backend,
     split_terms,
 };
+use oml::index_service::IndexService;
 use oml::messages::WM_APP_FILE_RESULT;
 use oml::win::msg::StateCell;
 use oml::win::msg::{
@@ -373,4 +379,152 @@ fn worker_empty_query_posts_empty_results() {
         }
     }
     worker.stop();
+}
+
+static TEMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+struct WorkerTemp {
+    path: PathBuf,
+    root: PathBuf,
+    data: PathBuf,
+}
+
+impl WorkerTemp {
+    fn new(tag: &str) -> Self {
+        let id = TEMP_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let path = std::env::temp_dir().join(format!(
+            "oml-rust-test-service-{}-worker-{}-{}",
+            std::process::id(),
+            tag,
+            id
+        ));
+        let _ = fs::remove_dir_all(&path);
+        let root = path.join("root");
+        let data = path.join("data");
+        fs::create_dir_all(&root).expect("创建临时根目录");
+        Self { path, root, data }
+    }
+
+    fn service(&self) -> Arc<IndexService> {
+        let config = BuiltinConfig {
+            roots: vec![self.root.to_string_lossy().into_owned()],
+            exclude_names: Vec::new(),
+            exclude_paths: Vec::new(),
+        };
+        let service = Arc::new(IndexService::new(&config, &self.data));
+        service.start().expect("start");
+        service.activate().expect("activate");
+        service.ensure_ready().expect("ensure_ready");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let status = service.status();
+            if !status.scanning
+                && status.last_scan_iso.is_some()
+                && !service.search(&["needle".to_string()], 8).is_empty()
+            {
+                return service;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("索引服务未在 5 秒内就绪");
+    }
+}
+
+impl Drop for WorkerTemp {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+#[test]
+fn worker_builtin_mode_uses_index_service() {
+    let temp = WorkerTemp::new("builtin");
+    fs::write(temp.root.join("needle_report.txt"), "x").expect("写文件");
+    let service = temp.service();
+    let mut window = TestWindow::new();
+    let worker = FileSearchWorker::new(window.raw);
+    worker.set_index_service(Some(Arc::clone(&service)));
+    worker.submit(31, "needle", "builtin", 8);
+    assert!(
+        window.pump_until_results(1, Duration::from_secs(5)),
+        "应收到 builtin 查询结果"
+    );
+    let results = window.take_results();
+    let result = results.last().expect("至少一条结果");
+    assert_eq!(result.seq, 31);
+    assert_eq!(result.backend, Some(Backend::Builtin));
+    assert!(
+        result
+            .hits
+            .iter()
+            .any(|hit| hit.hit.name == "needle_report.txt"),
+        "hits={:?}, status={}",
+        result.hits,
+        result.status
+    );
+    assert!(
+        result.status.contains("文件索引"),
+        "status={}",
+        result.status
+    );
+    worker.stop();
+    drop(worker);
+    service.shutdown();
+}
+
+#[test]
+fn worker_everything_mode_does_not_use_index_service() {
+    let temp = WorkerTemp::new("everything");
+    fs::write(temp.root.join("needle_report.txt"), "x").expect("写文件");
+    let service = temp.service();
+    let mut window = TestWindow::new();
+    let worker = FileSearchWorker::new(window.raw);
+    worker.set_index_service(Some(Arc::clone(&service)));
+    worker.submit(41, "needle", "everything", 8);
+    assert!(
+        window.pump_until_results(1, Duration::from_secs(5)),
+        "应收到 everything 查询结果"
+    );
+    let results = window.take_results();
+    let result = results.last().expect("至少一条结果");
+    assert_eq!(result.seq, 41);
+    assert_ne!(result.backend, Some(Backend::Builtin));
+    if EverythingClient::new().is_available() {
+        assert_eq!(result.backend, Some(Backend::Everything));
+    } else {
+        assert_eq!(result.backend, None);
+        assert!(result.hits.is_empty());
+    }
+    assert!(
+        !result.status.contains("文件索引："),
+        "status={}",
+        result.status
+    );
+    worker.stop();
+    drop(worker);
+    service.shutdown();
+}
+
+#[test]
+fn worker_builtin_discards_stale_seq() {
+    let temp = WorkerTemp::new("stale");
+    fs::write(temp.root.join("needle_report.txt"), "x").expect("写文件");
+    let service = temp.service();
+    let mut window = TestWindow::new();
+    let worker = FileSearchWorker::new(window.raw);
+    worker.set_index_service(Some(Arc::clone(&service)));
+    worker.submit(51, "needle", "builtin", 8);
+    worker.submit(52, "needle", "builtin", 8);
+    assert!(window.pump_until_results(1, Duration::from_secs(5)));
+    window.pump_for(Duration::from_millis(300));
+    let results = window.take_results();
+    assert!(!results.is_empty());
+    assert!(
+        results.iter().all(|result| result.seq == 52),
+        "过期 seq 不应返回：{:?}",
+        results.iter().map(|r| r.seq).collect::<Vec<_>>()
+    );
+    worker.stop();
+    drop(worker);
+    service.shutdown();
 }

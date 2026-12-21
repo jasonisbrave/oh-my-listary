@@ -2,17 +2,37 @@
 //!
 //! 契约见 `docs/rust-design.md` §5「Pass 2 契约」；语义对照 `oml/index_service.py`。
 
-use std::path::Path;
-use std::time::Duration;
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use windows::Win32::System::SystemInformation::GetLocalTime;
 
 use crate::config::BuiltinConfig;
 use crate::filesearch::FileHit;
+use crate::indexer::{FileIndex, default_roots};
+use crate::watcher::{
+    ChangeCallback, ChangeCoalescer, DirectoryWatcher, ErrorCallback, OverflowCallback,
+    PathPredicate,
+};
 
 pub const FULL_SCAN_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 pub const MAINTENANCE_BATCH: usize = 1000;
 pub const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(1);
 pub const MAX_MAINTENANCE_RETRIES: usize = 3;
 pub const WATCH_RESTART_BACKOFF: Duration = Duration::from_secs(10);
+
+/// Python `DirectoryWatcher` 默认缓冲区大小。
+const WATCH_BUFFER_SIZE: usize = 64 * 1024;
+/// Python `ChangeCoalescer` 默认最大待处理项数。
+const COALESCE_MAX_PENDING: usize = 50_000;
+const WATCHER_STOP_TIMEOUT: Duration = Duration::from_secs(1);
+const MAINTENANCE_JOIN_TIMEOUT: Duration = Duration::from_secs(3);
+const SCAN_WAIT_TIMEOUT: Duration = Duration::from_secs(1);
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ServiceStatus {
@@ -26,51 +46,528 @@ pub struct ServiceStatus {
     pub errors: i64,
 }
 
+/// 当前打开的索引及其解析后的根目录列表。
+struct IndexHandle {
+    index: FileIndex,
+    roots: Vec<String>,
+}
+
+struct WatcherEntry {
+    root: String,
+    watcher: DirectoryWatcher,
+}
+
+struct State {
+    builtin: BuiltinConfig,
+    started: bool,
+    active: bool,
+    stopping: bool,
+    index: Option<Arc<IndexHandle>>,
+    force_full_scan: bool,
+    pending_full_scan: bool,
+    watch_errors: i64,
+    maintenance_errors: i64,
+    retry_counts: HashMap<String, usize>,
+    watch_restart_times: HashMap<String, Instant>,
+    watchers: Vec<WatcherEntry>,
+    coalescer: Option<Arc<ChangeCoalescer>>,
+    maintenance_thread: Option<JoinHandle<()>>,
+    maintenance_stop: Option<Arc<MaintenanceToken>>,
+}
+
+struct Inner {
+    data_dir: PathBuf,
+    /// 串行化打开索引（磁盘 IO 不在状态锁内进行）。
+    open_lock: Mutex<()>,
+    /// 串行化 watcher 对账，避免 ensure/rebuild/stop 互相覆盖监听列表。
+    watchers_op: Mutex<()>,
+    /// 串行化全量扫描启动。
+    scan_op: Mutex<()>,
+    state: Mutex<State>,
+}
+
+impl Inner {
+    fn lock_state(&self) -> MutexGuard<'_, State> {
+        lock_mutex(&self.state)
+    }
+}
+
+fn lock_mutex<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// 维护线程的关闭/完成信号（替代 Python `threading.Event` + `join(timeout)`）。
+struct MaintenanceState {
+    stop: bool,
+    finished: bool,
+}
+
+struct MaintenanceToken {
+    state: Mutex<MaintenanceState>,
+    cv: Condvar,
+}
+
+impl MaintenanceToken {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(MaintenanceState {
+                stop: false,
+                finished: false,
+            }),
+            cv: Condvar::new(),
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, MaintenanceState> {
+        lock_mutex(&self.state)
+    }
+
+    fn notify_stop(&self) {
+        let mut state = self.lock();
+        state.stop = true;
+        self.cv.notify_all();
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.lock().stop
+    }
+
+    /// 最多等待 `timeout`；被要求停止时立即返回 `true`。
+    fn wait_interval(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut state = self.lock();
+        loop {
+            if state.stop {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (guard, _) = self
+                .cv
+                .wait_timeout(state, deadline - now)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state = guard;
+        }
+    }
+
+    fn finish(&self) {
+        let mut state = self.lock();
+        state.finished = true;
+        self.cv.notify_all();
+    }
+
+    fn wait_finished(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut state = self.lock();
+        loop {
+            if state.finished {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (guard, _) = self
+                .cv
+                .wait_timeout(state, deadline - now)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state = guard;
+        }
+    }
+}
+
+struct FinishOnDrop(Arc<MaintenanceToken>);
+
+impl Drop for FinishOnDrop {
+    fn drop(&mut self) {
+        self.0.finish();
+    }
+}
+
 /// 内部 Arc，所有方法取 `&self`，可跨线程共享。
-pub struct IndexService;
+pub struct IndexService {
+    inner: Arc<Inner>,
+}
+
+impl fmt::Debug for IndexService {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IndexService")
+            .field("data_dir", &self.inner.data_dir)
+            .finish()
+    }
+}
 
 impl IndexService {
     pub fn new(builtin: &BuiltinConfig, data_dir: &Path) -> IndexService {
-        let _ = (builtin, data_dir);
-        todo!("Pass 2 未实现：IndexService::new")
+        let normalized = normalize_builtin(builtin);
+        let data_text = data_dir.to_string_lossy();
+        let data_dir = PathBuf::from(expand_path(&data_text));
+        let state = State {
+            builtin: normalized,
+            started: false,
+            active: false,
+            stopping: false,
+            index: None,
+            force_full_scan: false,
+            pending_full_scan: false,
+            watch_errors: 0,
+            maintenance_errors: 0,
+            retry_counts: HashMap::new(),
+            watch_restart_times: HashMap::new(),
+            watchers: Vec::new(),
+            coalescer: None,
+            maintenance_thread: None,
+            maintenance_stop: None,
+        };
+        IndexService {
+            inner: Arc::new(Inner {
+                data_dir,
+                open_lock: Mutex::new(()),
+                watchers_op: Mutex::new(()),
+                scan_op: Mutex::new(()),
+                state: Mutex::new(state),
+            }),
+        }
     }
 
     pub fn start(&self) -> Result<(), String> {
-        Err("Pass 2 未实现：IndexService::start".to_string())
+        self.ensure_open().map(|_| ())
     }
 
     pub fn activate(&self) -> Result<(), String> {
-        Err("Pass 2 未实现：IndexService::activate".to_string())
+        {
+            let mut state = self.inner.lock_state();
+            state.active = true;
+        }
+        self.ensure_ready()
     }
 
     pub fn deactivate(&self) {
-        todo!("Pass 2 未实现：IndexService::deactivate")
+        {
+            let mut state = self.inner.lock_state();
+            state.active = false;
+            // 停用期间监听已停止，此间的变化无人记录：下次启用时必须全量扫描。
+            state.force_full_scan = true;
+        }
+        self.stop_runtime(false);
     }
 
     pub fn ensure_ready(&self) -> Result<(), String> {
-        Err("Pass 2 未实现：IndexService::ensure_ready".to_string())
+        {
+            let mut state = self.inner.lock_state();
+            state.active = true;
+            state.stopping = false;
+        }
+        let handle = self.ensure_open()?;
+        self.ensure_initial_scan(&handle);
+        ensure_watchers(&self.inner, &handle);
+        self.ensure_maintenance()?;
+        Ok(())
     }
 
     pub fn rebuild(&self) -> Result<(), String> {
-        Err("Pass 2 未实现：IndexService::rebuild".to_string())
+        self.ensure_ready()?;
+        let handle = {
+            let state = self.inner.lock_state();
+            state.index.clone()
+        };
+        let Some(handle) = handle else {
+            return Ok(());
+        };
+        {
+            let _scan = lock_mutex(&self.inner.scan_op);
+            handle
+                .index
+                .start_scan(true, None)
+                .map_err(|err| err.to_string())?;
+        }
+        let mut state = self.inner.lock_state();
+        state.pending_full_scan = false;
+        state.force_full_scan = false;
+        state.retry_counts.clear();
+        Ok(())
     }
 
     pub fn reconfigure(&self, builtin: &BuiltinConfig) -> Result<(), String> {
-        let _ = builtin;
-        Err("Pass 2 未实现：IndexService::reconfigure".to_string())
+        let normalized = normalize_builtin(builtin);
+        let (was_started, was_active) = {
+            let mut state = self.inner.lock_state();
+            if normalized == state.builtin {
+                return Ok(());
+            }
+            state.builtin = normalized;
+            (state.started, state.active)
+        };
+        if !was_started {
+            return Ok(());
+        }
+        self.stop_runtime(true);
+        {
+            let mut state = self.inner.lock_state();
+            state.force_full_scan = true;
+            state.started = false;
+            state.index = None;
+        }
+        self.start()?;
+        if was_active {
+            self.activate()?;
+        }
+        Ok(())
     }
 
     pub fn search(&self, terms: &[String], limit: usize) -> Vec<FileHit> {
-        let _ = (terms, limit);
-        todo!("Pass 2 未实现：IndexService::search")
+        let handle = {
+            let state = self.inner.lock_state();
+            if !state.active {
+                if state.started || state.index.is_some() {
+                    return Vec::new();
+                }
+                None
+            } else {
+                state.index.clone()
+            }
+        };
+        let handle = match handle {
+            Some(handle) => handle,
+            None => {
+                if let Err(err) = self.ensure_ready() {
+                    crate::logging::error(&format!("初始化文件索引失败：{err}"));
+                    return Vec::new();
+                }
+                let state = self.inner.lock_state();
+                if !state.active {
+                    return Vec::new();
+                }
+                match state.index.clone() {
+                    Some(handle) => handle,
+                    None => return Vec::new(),
+                }
+            }
+        };
+        {
+            let state = self.inner.lock_state();
+            if !state.active {
+                return Vec::new();
+            }
+        }
+        handle.index.search(terms, limit)
     }
 
     pub fn status(&self) -> ServiceStatus {
-        todo!("Pass 2 未实现：IndexService::status")
+        let (index, watching, active, base_errors) = {
+            let state = self.inner.lock_state();
+            let watching = state.watchers.iter().any(|entry| entry.watcher.is_alive());
+            let errors = state.watch_errors.saturating_add(state.maintenance_errors);
+            (state.index.clone(), watching, state.active, errors)
+        };
+        let Some(handle) = index else {
+            return ServiceStatus {
+                active,
+                watching: false,
+                errors: base_errors,
+                ..Default::default()
+            };
+        };
+        let stats = handle.index.stats();
+        ServiceStatus {
+            entries: stats.entries,
+            dirs: stats.dirs,
+            files: stats.files,
+            scanning: stats.scanning,
+            watching,
+            active,
+            last_scan_iso: stats.last_scan_iso,
+            errors: stats.errors.saturating_add(base_errors),
+        }
     }
 
     pub fn shutdown(&self) {
-        todo!("Pass 2 未实现：IndexService::shutdown")
+        {
+            let mut state = self.inner.lock_state();
+            state.active = false;
+            state.started = false;
+            state.force_full_scan = false;
+            state.pending_full_scan = false;
+        }
+        self.stop_runtime(true);
+        {
+            let mut state = self.inner.lock_state();
+            state.index = None;
+            state.watch_errors = 0;
+            state.maintenance_errors = 0;
+            state.retry_counts.clear();
+            state.watch_restart_times.clear();
+        }
+    }
+
+    fn ensure_open(&self) -> Result<Arc<IndexHandle>, String> {
+        let _open = lock_mutex(&self.inner.open_lock);
+        {
+            let state = self.inner.lock_state();
+            if let Some(handle) = &state.index {
+                return Ok(Arc::clone(handle));
+            }
+        }
+        let builtin = {
+            let state = self.inner.lock_state();
+            state.builtin.clone()
+        };
+        let roots = resolve_roots(&builtin);
+        let roots_arg: Option<&[String]> = if builtin.roots.is_empty() {
+            None
+        } else {
+            Some(&builtin.roots)
+        };
+        let index = FileIndex::open(
+            &self.inner.data_dir,
+            roots_arg,
+            &builtin.exclude_names,
+            &builtin.exclude_paths,
+        )
+        .map_err(|err| {
+            let message = err.to_string();
+            crate::logging::error(&format!("打开文件索引失败：{message}"));
+            message
+        })?;
+        let handle = Arc::new(IndexHandle { index, roots });
+        let mut state = self.inner.lock_state();
+        if let Some(existing) = &state.index {
+            return Ok(Arc::clone(existing));
+        }
+        state.index = Some(Arc::clone(&handle));
+        state.started = true;
+        Ok(handle)
+    }
+
+    fn ensure_initial_scan(&self, handle: &Arc<IndexHandle>) {
+        let _scan = lock_mutex(&self.inner.scan_op);
+        let force = {
+            let state = self.inner.lock_state();
+            state.force_full_scan
+        };
+        let stats = handle.index.stats();
+        let need_scan = force || scan_too_old(stats.last_scan_iso.as_deref());
+        if !need_scan {
+            return;
+        }
+        if !stats.scanning {
+            match handle.index.start_scan(false, None) {
+                Ok(()) => {
+                    let mut state = self.inner.lock_state();
+                    state.force_full_scan = false;
+                    state.pending_full_scan = false;
+                    state.retry_counts.clear();
+                }
+                Err(err) => {
+                    crate::logging::warn(&format!("启动全量扫描失败：{err}"));
+                    let mut state = self.inner.lock_state();
+                    state.force_full_scan = true;
+                }
+            }
+        } else {
+            // 当前扫描忙时不吞掉请求，等它结束后由维护线程补一次全量扫描。
+            let mut state = self.inner.lock_state();
+            state.pending_full_scan = true;
+        }
+    }
+
+    fn ensure_maintenance(&self) -> Result<(), String> {
+        let mut state = self.inner.lock_state();
+        if !state.started {
+            return Ok(());
+        }
+        if state
+            .maintenance_thread
+            .as_ref()
+            .is_some_and(|handle| !handle.is_finished())
+            && state.maintenance_stop.is_some()
+        {
+            return Ok(());
+        }
+        state.maintenance_thread = None;
+        state.maintenance_stop = None;
+        let token = MaintenanceToken::new();
+        let thread_token = Arc::clone(&token);
+        let inner = Arc::clone(&self.inner);
+        let spawned = thread::Builder::new()
+            .name("oml-index-maintenance".to_string())
+            .spawn(move || {
+                let _finish = FinishOnDrop(Arc::clone(&thread_token));
+                maintenance_loop(inner, thread_token);
+            });
+        match spawned {
+            Ok(handle) => {
+                state.maintenance_stop = Some(token);
+                state.maintenance_thread = Some(handle);
+                Ok(())
+            }
+            Err(err) => {
+                let message = format!("创建索引维护线程失败：{err}");
+                crate::logging::error(&message);
+                Err(message)
+            }
+        }
+    }
+
+    fn stop_runtime(&self, close_index: bool) {
+        // 先停维护线程，再停监听，最后取消扫描并关闭索引（与 Python 顺序一致）。
+        let (maintenance, token) = {
+            let mut state = self.inner.lock_state();
+            state.stopping = true;
+            state.watch_restart_times.clear();
+            (
+                state.maintenance_thread.take(),
+                state.maintenance_stop.take(),
+            )
+        };
+        if let Some(token) = &token {
+            token.notify_stop();
+        }
+        if let Some(token) = &token {
+            let finished = match maintenance.as_ref() {
+                Some(_) => token.wait_finished(MAINTENANCE_JOIN_TIMEOUT),
+                None => true,
+            };
+            match maintenance {
+                Some(handle) if finished => {
+                    if handle.join().is_err() {
+                        crate::logging::error("索引维护线程异常退出");
+                    }
+                }
+                Some(_) => {
+                    crate::logging::warn("索引维护线程未在 3 秒内退出，已分离");
+                }
+                None => {}
+            }
+        }
+
+        let _op = lock_mutex(&self.inner.watchers_op);
+        let (watchers, index, coalescer) = {
+            let mut state = self.inner.lock_state();
+            state.watch_restart_times.clear();
+            (
+                std::mem::take(&mut state.watchers),
+                state.index.clone(),
+                state.coalescer.take(),
+            )
+        };
+        for entry in watchers {
+            entry.watcher.stop(WATCHER_STOP_TIMEOUT);
+        }
+        if let Some(handle) = index {
+            handle.index.cancel_scan();
+            let _ = handle.index.wait_idle(Some(SCAN_WAIT_TIMEOUT));
+            if close_index {
+                let _ = handle.index.close(Some(CLOSE_TIMEOUT));
+            }
+        }
+        if let Some(coalescer) = coalescer {
+            coalescer.mark_overflow();
+        }
     }
 }
 
@@ -78,4 +575,636 @@ impl Drop for IndexService {
     fn drop(&mut self) {
         self.shutdown();
     }
+}
+
+fn maintenance_loop(inner: Arc<Inner>, token: Arc<MaintenanceToken>) {
+    while !token.wait_interval(MAINTENANCE_INTERVAL) {
+        if token.is_stopped() {
+            break;
+        }
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            process_changes(&inner);
+        }));
+        if result.is_err() {
+            crate::logging::error("索引维护轮次异常");
+        }
+    }
+}
+
+fn process_changes(inner: &Arc<Inner>) {
+    let handle = {
+        let state = inner.lock_state();
+        if !state.active || state.stopping {
+            return;
+        }
+        state.index.clone()
+    };
+    let Some(handle) = handle else {
+        return;
+    };
+    maybe_start_pending_scan(inner, &handle);
+    ensure_watchers(inner, &handle);
+    let coalescer = {
+        let state = inner.lock_state();
+        state.coalescer.clone()
+    };
+    let Some(coalescer) = coalescer else {
+        return;
+    };
+    let batch = coalescer.take_batch(MAINTENANCE_BATCH);
+    if batch.overflow {
+        let mut state = inner.lock_state();
+        state.pending_full_scan = true;
+        return;
+    }
+    for path in batch.subtrees {
+        if handle.index.is_path_excluded(&path) {
+            clear_retry(inner, &path);
+            continue;
+        }
+        let target = Path::new(&path);
+        let result = if target.is_dir() {
+            handle.index.rescan_tree(&path).map(|_| ())
+        } else if !target.exists() {
+            handle.index.remove_subtree(&path).map(|_| ())
+        } else {
+            // 存在但不是目录的文件：父目录已在 batch.dirs 中重扫，跳过。
+            Ok(())
+        };
+        match result {
+            Ok(()) => clear_retry(inner, &path),
+            Err(_) => handle_maintenance_failure(inner, &coalescer, &path),
+        }
+    }
+    for directory in batch.dirs {
+        if handle.index.is_path_excluded(&directory) {
+            clear_retry(inner, &directory);
+            continue;
+        }
+        let result = if Path::new(&directory).is_dir() {
+            handle.index.rescan_dir(&directory).map(|_| ())
+        } else {
+            handle.index.remove_subtree(&directory).map(|_| ())
+        };
+        match result {
+            Ok(()) => clear_retry(inner, &directory),
+            Err(_) => handle_maintenance_failure(inner, &coalescer, &directory),
+        }
+    }
+}
+
+fn maybe_start_pending_scan(inner: &Arc<Inner>, handle: &Arc<IndexHandle>) {
+    {
+        let state = inner.lock_state();
+        if !state.pending_full_scan || !state.active || state.stopping {
+            return;
+        }
+    }
+    let _scan = lock_mutex(&inner.scan_op);
+    if handle.index.stats().scanning {
+        return;
+    }
+    if handle.index.start_scan(false, None).is_err() {
+        return;
+    }
+    let mut state = inner.lock_state();
+    state.pending_full_scan = false;
+    state.force_full_scan = false;
+    state.retry_counts.clear();
+}
+
+fn clear_retry(inner: &Arc<Inner>, path: &str) {
+    let key = retry_key(path);
+    let mut state = inner.lock_state();
+    state.retry_counts.remove(&key);
+}
+
+fn handle_maintenance_failure(inner: &Arc<Inner>, coalescer: &Arc<ChangeCoalescer>, path: &str) {
+    let key = retry_key(path);
+    let requeue = {
+        let mut state = inner.lock_state();
+        let count = state.retry_counts.get(&key).copied().unwrap_or(0);
+        if count < MAX_MAINTENANCE_RETRIES {
+            state.retry_counts.insert(key, count + 1);
+            true
+        } else {
+            state.retry_counts.remove(&key);
+            state.maintenance_errors = state.maintenance_errors.saturating_add(1);
+            false
+        }
+    };
+    if requeue {
+        coalescer.add(path);
+    }
+}
+
+fn ensure_watchers(inner: &Arc<Inner>, handle: &Arc<IndexHandle>) {
+    let op_guard = lock_mutex(&inner.watchers_op);
+    let need_full = {
+        let state = inner.lock_state();
+        if !state.started
+            || state.stopping
+            || !state
+                .index
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, handle))
+        {
+            return;
+        }
+        state.coalescer.is_none()
+    };
+    if need_full {
+        start_watchers_full(inner, handle);
+        return;
+    }
+
+    let now = Instant::now();
+    let mut to_stop: Vec<WatcherEntry> = Vec::new();
+    let mut create_roots: Vec<String> = Vec::new();
+    let mut slots: Vec<Option<WatcherEntry>> = std::iter::repeat_with(|| None)
+        .take(handle.roots.len())
+        .collect();
+    let coalescer;
+    {
+        let mut state = inner.lock_state();
+        if !state.started
+            || state.stopping
+            || !state
+                .index
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, handle))
+        {
+            return;
+        }
+        let Some(coal) = state.coalescer.clone() else {
+            drop(state);
+            start_watchers_full(inner, handle);
+            return;
+        };
+        coalescer = coal;
+        let existing = std::mem::take(&mut state.watchers);
+        let root_keys: HashSet<String> = handle.roots.iter().map(|root| path_key(root)).collect();
+        let mut alive_by_key: HashMap<String, WatcherEntry> = HashMap::new();
+        for entry in existing {
+            let key = path_key(&entry.root);
+            if !root_keys.contains(&key) || !entry.watcher.is_alive() {
+                to_stop.push(entry);
+                continue;
+            }
+            match alive_by_key.entry(key) {
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(entry);
+                }
+                std::collections::hash_map::Entry::Occupied(_) => to_stop.push(entry),
+            }
+        }
+        for (index, root) in handle.roots.iter().enumerate() {
+            let key = path_key(root);
+            if let Some(entry) = alive_by_key.remove(&key) {
+                slots[index] = Some(entry);
+                continue;
+            }
+            let blocked = state
+                .watch_restart_times
+                .get(&key)
+                .is_some_and(|last| now.duration_since(*last) < WATCH_RESTART_BACKOFF);
+            if blocked {
+                continue;
+            }
+            state.watch_restart_times.insert(key, now);
+            create_roots.push(root.clone());
+        }
+        for (_, entry) in alive_by_key {
+            to_stop.push(entry);
+        }
+    }
+
+    for entry in to_stop {
+        entry.watcher.stop(WATCHER_STOP_TIMEOUT);
+    }
+
+    let mut created: Vec<WatcherEntry> = Vec::new();
+    let mut restart_roots: Vec<String> = Vec::new();
+    for root in &create_roots {
+        match make_watcher(inner, handle, root, &coalescer) {
+            Ok(watcher) => match watcher.start() {
+                Ok(()) => {
+                    created.push(WatcherEntry {
+                        root: root.clone(),
+                        watcher,
+                    });
+                    restart_roots.push(root.clone());
+                }
+                Err(err) => {
+                    crate::logging::error(&format!("启动目录监听失败：{root}（{err}）"));
+                    watcher.stop(WATCHER_STOP_TIMEOUT);
+                }
+            },
+            Err(err) => {
+                crate::logging::error(&format!("创建目录监听失败：{root}（{err}）"));
+            }
+        }
+    }
+
+    let mut created_by_key: HashMap<String, WatcherEntry> = created
+        .into_iter()
+        .map(|entry| (path_key(&entry.root), entry))
+        .collect();
+    for (index, root) in handle.roots.iter().enumerate() {
+        if slots[index].is_none()
+            && let Some(entry) = created_by_key.remove(&path_key(root))
+        {
+            slots[index] = Some(entry);
+        }
+    }
+    let mut to_stop_after: Vec<WatcherEntry> = created_by_key.into_values().collect();
+    {
+        let mut state = inner.lock_state();
+        let valid = state.started
+            && !state.stopping
+            && state
+                .index
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, handle))
+            && state
+                .coalescer
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, &coalescer));
+        if valid {
+            state.watchers = slots.into_iter().flatten().collect();
+        } else {
+            to_stop_after.extend(slots.into_iter().flatten());
+        }
+    }
+    drop(op_guard);
+    for entry in to_stop_after {
+        entry.watcher.stop(WATCHER_STOP_TIMEOUT);
+    }
+    for root in restart_roots {
+        if handle.index.rescan_tree(&root).is_err() {
+            let mut state = inner.lock_state();
+            state.maintenance_errors = state.maintenance_errors.saturating_add(1);
+        }
+    }
+}
+
+/// 调用方必须持有 `watchers_op`。新建合并队列并启动全部根目录监听。
+fn start_watchers_full(inner: &Arc<Inner>, handle: &Arc<IndexHandle>) {
+    let exclude_handle = Arc::clone(handle);
+    let predicate: PathPredicate =
+        Arc::new(move |path: &str| exclude_handle.index.is_path_excluded(path));
+    let coalescer = Arc::new(ChangeCoalescer::new(
+        None,
+        Some(predicate),
+        COALESCE_MAX_PENDING,
+    ));
+    let old_watchers;
+    {
+        let mut state = inner.lock_state();
+        if !state.started
+            || state.stopping
+            || !state
+                .index
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, handle))
+        {
+            return;
+        }
+        old_watchers = std::mem::take(&mut state.watchers);
+        state.watch_restart_times.clear();
+        state.coalescer = Some(Arc::clone(&coalescer));
+    }
+    for entry in old_watchers {
+        entry.watcher.stop(WATCHER_STOP_TIMEOUT);
+    }
+    let mut created = Vec::new();
+    for root in &handle.roots {
+        match make_watcher(inner, handle, root, &coalescer) {
+            Ok(watcher) => match watcher.start() {
+                Ok(()) => created.push(WatcherEntry {
+                    root: root.clone(),
+                    watcher,
+                }),
+                Err(err) => {
+                    crate::logging::error(&format!("启动目录监听失败：{root}（{err}）"));
+                    watcher.stop(WATCHER_STOP_TIMEOUT);
+                }
+            },
+            Err(err) => {
+                crate::logging::error(&format!("创建目录监听失败：{root}（{err}）"));
+            }
+        }
+    }
+    let mut to_stop_after = Vec::new();
+    {
+        let mut state = inner.lock_state();
+        let valid = state.started
+            && !state.stopping
+            && state
+                .index
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, handle))
+            && state
+                .coalescer
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, &coalescer));
+        if valid {
+            state.watchers = created;
+        } else {
+            to_stop_after = created;
+        }
+    }
+    for entry in to_stop_after {
+        entry.watcher.stop(WATCHER_STOP_TIMEOUT);
+    }
+}
+
+fn make_watcher(
+    inner: &Arc<Inner>,
+    handle: &Arc<IndexHandle>,
+    root: &str,
+    coalescer: &Arc<ChangeCoalescer>,
+) -> Result<DirectoryWatcher, String> {
+    let base = root.to_string();
+    let change_coalescer = Arc::clone(coalescer);
+    let on_change: ChangeCallback = Arc::new(move |relative: &str| {
+        if relative.is_empty() {
+            return;
+        }
+        let path = if Path::new(relative).is_absolute() {
+            relative.to_string()
+        } else {
+            Path::new(&base)
+                .join(relative)
+                .to_string_lossy()
+                .into_owned()
+        };
+        change_coalescer.add(&path);
+    });
+
+    let exclude_handle = Arc::clone(handle);
+    let is_excluded: Option<PathPredicate> = Some(Arc::new(move |path: &str| {
+        exclude_handle.index.is_path_excluded(path)
+    }));
+
+    let overflow_coalescer = Arc::clone(coalescer);
+    let on_overflow: OverflowCallback = Arc::new(move || overflow_coalescer.mark_overflow());
+
+    let error_inner = Arc::clone(inner);
+    let on_error: ErrorCallback = Arc::new(move |_message: &str| {
+        let mut state = error_inner.lock_state();
+        state.watch_errors = state.watch_errors.saturating_add(1);
+    });
+
+    DirectoryWatcher::new(
+        root,
+        on_change,
+        is_excluded,
+        Some(on_overflow),
+        Some(on_error),
+        WATCH_BUFFER_SIZE,
+    )
+}
+
+fn normalize_builtin(builtin: &BuiltinConfig) -> BuiltinConfig {
+    fn clean(items: &[String]) -> Vec<String> {
+        items
+            .iter()
+            .map(|item| item.trim())
+            .filter(|item| !item.is_empty())
+            .map(str::to_string)
+            .collect()
+    }
+    BuiltinConfig {
+        roots: clean(&builtin.roots),
+        exclude_names: clean(&builtin.exclude_names),
+        exclude_paths: clean(&builtin.exclude_paths),
+    }
+}
+
+fn resolve_roots(builtin: &BuiltinConfig) -> Vec<String> {
+    if builtin.roots.is_empty() {
+        default_roots()
+    } else {
+        builtin
+            .roots
+            .iter()
+            .filter(|root| !root.trim().is_empty())
+            .map(|root| expand_path(root))
+            .collect()
+    }
+}
+
+fn retry_key(path: &str) -> String {
+    absolute_path(path).replace('/', "\\").to_lowercase()
+}
+
+fn scan_too_old(last_scan_iso: Option<&str>) -> bool {
+    let Some(text) = last_scan_iso else {
+        return true;
+    };
+    if text.trim().is_empty() {
+        return true;
+    }
+    let Some((then_naive, offset_secs)) = parse_iso_timestamp(text) else {
+        return true;
+    };
+    let now_utc = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0);
+    let (now, then) = match offset_secs {
+        Some(offset) => (now_utc, then_naive - offset),
+        None => {
+            let local_now = local_naive_now_seconds();
+            (local_now, then_naive)
+        }
+    };
+    let age = now - then;
+    age > FULL_SCAN_MAX_AGE.as_secs() as i64
+}
+
+/// 解析 `YYYY-MM-DD[T ]HH:MM:SS[.fff][Z|±HH:MM]`，返回本地朴素秒数与可选时区偏移。
+fn parse_iso_timestamp(text: &str) -> Option<(i64, Option<i64>)> {
+    let text = text.trim();
+    let separator = text.find(['T', 't', ' '])?;
+    let date = &text[..separator];
+    let rest = &text[separator + 1..];
+    let mut date_parts = date.split('-');
+    let year: i64 = date_parts.next()?.parse().ok()?;
+    let month: i64 = date_parts.next()?.parse().ok()?;
+    let day: i64 = date_parts.next()?.parse().ok()?;
+    if date_parts.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    if rest.len() < 8 {
+        return None;
+    }
+    let time = &rest[..8];
+    let mut time_parts = time.split(':');
+    let hour: i64 = time_parts.next()?.parse().ok()?;
+    let minute: i64 = time_parts.next()?.parse().ok()?;
+    let second: i64 = time_parts.next()?.parse().ok()?;
+    if time_parts.next().is_some() || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    let mut suffix = &rest[8..];
+    if let Some(without_dot) = suffix.strip_prefix('.') {
+        let digits = without_dot
+            .bytes()
+            .take_while(|byte| byte.is_ascii_digit())
+            .count();
+        if digits == 0 {
+            return None;
+        }
+        suffix = &without_dot[digits..];
+    }
+    let offset_secs = if suffix.is_empty() {
+        None
+    } else if suffix.eq_ignore_ascii_case("z") {
+        Some(0)
+    } else {
+        let sign = match suffix.as_bytes()[0] {
+            b'+' => 1i64,
+            b'-' => -1i64,
+            _ => return None,
+        };
+        let body = &suffix[1..];
+        let (offset_hour, offset_minute) = if let Some((h, m)) = body.split_once(':') {
+            (h.parse::<i64>().ok()?, m.parse::<i64>().ok()?)
+        } else if body.len() == 4 {
+            (
+                body[..2].parse::<i64>().ok()?,
+                body[2..].parse::<i64>().ok()?,
+            )
+        } else if body.len() == 2 {
+            (body.parse::<i64>().ok()?, 0)
+        } else {
+            return None;
+        };
+        if offset_hour > 23 || offset_minute > 59 {
+            return None;
+        }
+        Some(sign * (offset_hour * 3600 + offset_minute * 60))
+    };
+    let days = days_from_civil(year, month, day);
+    let naive = days * 86400 + hour * 3600 + minute * 60 + second;
+    Some((naive, offset_secs))
+}
+
+fn local_naive_now_seconds() -> i64 {
+    // SAFETY: GetLocalTime 无参数，返回当前本地 SYSTEMTIME。
+    let local = unsafe { GetLocalTime() };
+    let days = days_from_civil(
+        i64::from(local.wYear),
+        i64::from(local.wMonth),
+        i64::from(local.wDay),
+    );
+    days * 86400
+        + i64::from(local.wHour) * 3600
+        + i64::from(local.wMinute) * 60
+        + i64::from(local.wSecond)
+}
+
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let year_of_era = year - era * 400;
+    let month_prime = (month + 9) % 12;
+    let day_of_year = (153 * month_prime + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146097 + day_of_era - 719468
+}
+
+fn expand_environment_variables(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::new();
+    let mut index = 0;
+    while index < chars.len() {
+        if chars[index] == '%' {
+            if let Some(relative_end) = chars[index + 1..].iter().position(|c| *c == '%') {
+                let end = index + 1 + relative_end;
+                let name: String = chars[index + 1..end].iter().collect();
+                if !name.is_empty()
+                    && let Ok(value) = std::env::var(&name)
+                {
+                    out.push_str(&value);
+                    index = end + 1;
+                    continue;
+                }
+            }
+        } else if chars[index] == '$' {
+            let mut end = index + 1;
+            let mut name = String::new();
+            if end < chars.len() && chars[end] == '{' {
+                let start = end + 1;
+                if let Some(close) = chars[start..].iter().position(|c| *c == '}') {
+                    name = chars[start..start + close].iter().collect();
+                    end = start + close + 1;
+                }
+            } else if end < chars.len() && (chars[end].is_ascii_alphabetic() || chars[end] == '_') {
+                while end < chars.len() && (chars[end].is_ascii_alphanumeric() || chars[end] == '_')
+                {
+                    name.push(chars[end]);
+                    end += 1;
+                }
+            }
+            if !name.is_empty()
+                && let Ok(value) = std::env::var(&name)
+            {
+                out.push_str(&value);
+                index = end;
+                continue;
+            }
+        }
+        out.push(chars[index]);
+        index += 1;
+    }
+    out
+}
+
+fn expand_user(path: &str) -> String {
+    if (path == "~" || path.starts_with("~\\") || path.starts_with("~/"))
+        && let Ok(profile) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME"))
+    {
+        return format!("{}{}", profile, &path[1..]);
+    }
+    path.to_string()
+}
+
+fn absolute_path(text: &str) -> String {
+    let path = Path::new(text);
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path)
+    };
+    let mut normalized = PathBuf::new();
+    for component in joined.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+            Component::RootDir => normalized.push(component.as_os_str()),
+            Component::Normal(part) => normalized.push(part),
+        }
+    }
+    let mut result = normalized.to_string_lossy().into_owned();
+    if result.len() == 2 && result.as_bytes().get(1) == Some(&b':') {
+        result.push('\\');
+    }
+    result
+}
+
+fn expand_path(path: &str) -> String {
+    let expanded = expand_user(&expand_environment_variables(path));
+    absolute_path(&expanded)
+}
+
+fn path_key(path: &str) -> String {
+    expand_path(path).replace('/', "\\").to_lowercase()
 }

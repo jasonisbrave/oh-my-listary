@@ -7,6 +7,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::everything::{EverythingClient, format_status};
+use crate::index_service::IndexService;
 use crate::messages::WM_APP_FILE_RESULT;
 use crate::search::normalize_text;
 use crate::win::msg::post_message;
@@ -101,6 +102,7 @@ enum Command {
 struct WorkerState {
     backend: Option<Backend>,
     status_text: String,
+    index_service: Option<Arc<IndexService>>,
 }
 
 impl FileSearchWorker {
@@ -140,7 +142,11 @@ impl FileSearchWorker {
 
     /// 设置自建索引服务：传入即视自建后端可用（即使仍在扫描）；None 取消。
     pub fn set_index_service(&self, service: Option<Arc<crate::index_service::IndexService>>) {
-        let _ = service;
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.index_service = service;
     }
 
     /// 停止工作线程并释放资源：发送停止信号 + join。可重复调用。
@@ -319,7 +325,13 @@ fn worker_loop(notify_hwnd: isize, rx: Receiver<Command>, state: Arc<Mutex<Worke
             }
         }
 
-        let results = execute(&client, &latest);
+        let service = {
+            let guard = state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.index_service.clone()
+        };
+        let results = execute(&client, &latest, service.as_deref());
         {
             let mut guard = state
                 .lock()
@@ -336,15 +348,20 @@ fn worker_loop(notify_hwnd: isize, rx: Receiver<Command>, state: Arc<Mutex<Worke
     }
 }
 
-fn execute(client: &EverythingClient, request: &Request) -> FileResults {
+fn execute(
+    client: &EverythingClient,
+    request: &Request,
+    index_service: Option<&IndexService>,
+) -> FileResults {
     let everything_available = client.is_available();
-    let backend = select_backend(&request.mode, everything_available, false);
-    let status = if everything_available {
-        client.status_text()
-    } else {
-        format_status(false, None)
-    };
+    let builtin_available = index_service.is_some();
+    let backend = select_backend(&request.mode, everything_available, builtin_available);
     let Some(backend) = backend else {
+        let status = if request.mode.eq_ignore_ascii_case("everything") {
+            format_status(false, None)
+        } else {
+            "文件索引不可用：Everything 未运行且自建索引未启用".to_string()
+        };
         return FileResults {
             seq: request.seq,
             hits: Vec::new(),
@@ -352,9 +369,15 @@ fn execute(client: &EverythingClient, request: &Request) -> FileResults {
             status,
         };
     };
+    let terms = split_terms(&request.query);
     match backend {
         Backend::Everything => {
-            if split_terms(&request.query).is_empty() {
+            let status = if everything_available {
+                client.status_text()
+            } else {
+                format_status(false, None)
+            };
+            if terms.is_empty() {
                 return FileResults {
                     seq: request.seq,
                     hits: Vec::new(),
@@ -385,11 +408,65 @@ fn execute(client: &EverythingClient, request: &Request) -> FileResults {
                 }
             }
         }
-        Backend::Builtin => FileResults {
-            seq: request.seq,
-            hits: Vec::new(),
-            backend: None,
-            status,
-        },
+        Backend::Builtin => {
+            let Some(service) = index_service else {
+                return FileResults {
+                    seq: request.seq,
+                    hits: Vec::new(),
+                    backend: None,
+                    status: "文件索引不可用：自建索引未启用".to_string(),
+                };
+            };
+            if let Err(err) = service.ensure_ready() {
+                crate::logging::error(&format!("启用文件索引失败：{err}"));
+                return FileResults {
+                    seq: request.seq,
+                    hits: Vec::new(),
+                    backend: Some(Backend::Builtin),
+                    status: err,
+                };
+            }
+            let candidates = if terms.is_empty() {
+                Vec::new()
+            } else {
+                service.search(&terms, request.max_results)
+            };
+            let hits = if candidates.is_empty() {
+                Vec::new()
+            } else {
+                rank_file_hits(&request.query, &candidates, request.max_results)
+            };
+            let status = builtin_status_text(&service.status());
+            FileResults {
+                seq: request.seq,
+                hits,
+                backend: Some(Backend::Builtin),
+                status,
+            }
+        }
     }
+}
+
+fn builtin_status_text(status: &crate::index_service::ServiceStatus) -> String {
+    if status.scanning {
+        format!(
+            "文件索引：扫描中 {} 项",
+            format_count(status.entries.max(0))
+        )
+    } else {
+        format!("文件索引：{} 项", format_count(status.entries.max(0)))
+    }
+}
+
+fn format_count(count: i64) -> String {
+    let digits = count.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    let remainder = digits.len() % 3;
+    for (index, ch) in digits.chars().enumerate() {
+        if index > 0 && (index % 3 == remainder) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
 }
