@@ -2,7 +2,7 @@
 //!
 //! 契约见 `docs/rust-design.md` §5「Pass 2 契约」；语义对照 `oml/indexer.py`。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -687,6 +687,17 @@ impl FileIndex {
         }
     }
 
+    /// 重扫单个目录，使其直接子项与磁盘一致，返回重扫后的直接子项数。
+    ///
+    /// 锁内只写差异（不再整批删除再整批插入）：
+    /// - 新增路径插入；消失路径删除；`is_dir` 变化的行原地更新；
+    /// - 其余行的 `rowid` 与字段保持不变，只把过期的 `scan_id` 补盖为当前扫描号。
+    ///
+    /// 不变量：
+    /// - 重扫完成后，`parent` 等于该目录的行恰好等于本次枚举到的子项，逐字段相同，
+    ///   且 `scan_id` 都等于当前扫描号——与整批替换时完全一致；
+    /// - 子项没有变化时不产生任何页写入（行的 `rowid` 不变；整批删除再插入会改变 `rowid`）；
+    /// - 目录枚举仍在锁外；数据库读写都在 `lock_state()` 下；不引入重入。
     pub fn rescan_dir(&self, path: &str) -> Result<usize, IndexError> {
         let directory = expand_path(path);
         let (scan_id, stop) = {
@@ -723,26 +734,67 @@ impl FileIndex {
         let new_dirs = collected.dirs_inc;
         let (old_count, old_dirs) = {
             let conn = state.conn.as_ref().expect("连接已检查");
-            let totals = conn
-                .query_row(
-                    "SELECT COUNT(*), COALESCE(SUM(CASE WHEN is_dir=1 THEN 1 ELSE 0 END), 0) FROM entries WHERE parent=?1",
-                    params![directory],
-                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
-                )
-                .map_err(sqlite_error)?;
-            let tx = conn.unchecked_transaction().map_err(sqlite_error)?;
-            tx.execute("DELETE FROM entries WHERE parent=?1", params![directory])
-                .map_err(sqlite_error)?;
-            if !new_rows.is_empty() {
-                insert_entries(&tx, &new_rows, scan_id).map_err(sqlite_error)?;
-            }
-            tx.commit().map_err(sqlite_error)?;
-            totals
+            Self::apply_rescan_delta(conn, &directory, &new_rows, scan_id).map_err(sqlite_error)?
         };
         state.counts.entries += new_count - old_count;
         state.counts.dirs += new_dirs - old_dirs;
         state.counts.files += (new_count - new_dirs) - (old_count - old_dirs);
         Ok(new_count as usize)
+    }
+
+    /// 在已持有状态锁与连接的前提下，把 `directory` 的直接子项按差量写入数据库。
+    ///
+    /// 返回改造前由 `COUNT/SUM` 得到的（旧子项数, 旧目录数），供调用方复用原有计数公式。
+    fn apply_rescan_delta(
+        conn: &Connection,
+        directory: &str,
+        new_rows: &[EntryRow],
+        scan_id: i64,
+    ) -> rusqlite::Result<(i64, i64)> {
+        let mut existing: HashMap<String, bool> = HashMap::new();
+        {
+            let mut statement = conn.prepare("SELECT path, is_dir FROM entries WHERE parent=?1")?;
+            let rows = statement.query_map(params![directory], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? != 0))
+            })?;
+            for row in rows {
+                let (path, is_dir) = row?;
+                existing.insert(path, is_dir);
+            }
+        }
+        let old_count = existing.len() as i64;
+        let old_dirs = existing.values().filter(|is_dir| **is_dir).count() as i64;
+
+        let mut to_insert: Vec<EntryRow> = Vec::new();
+        let mut to_flip: Vec<(String, i64)> = Vec::new();
+        for row in new_rows {
+            match existing.remove(&row.path) {
+                None => to_insert.push(row.clone()),
+                Some(is_dir) if is_dir == (row.is_dir != 0) => {}
+                Some(_) => to_flip.push((row.path.clone(), row.is_dir)),
+            }
+        }
+        let to_delete: Vec<String> = existing.into_keys().collect();
+
+        let tx = conn.unchecked_transaction()?;
+        for path in &to_delete {
+            tx.execute("DELETE FROM entries WHERE path=?1", params![path])?;
+        }
+        for (path, is_dir) in &to_flip {
+            tx.execute(
+                "UPDATE entries SET is_dir=?1 WHERE path=?2",
+                params![is_dir, path],
+            )?;
+        }
+        if !to_insert.is_empty() {
+            insert_entries(&tx, &to_insert, scan_id)?;
+        }
+        tx.execute(
+            "UPDATE entries SET scan_id=?2 WHERE parent=?1 AND scan_id<>?2",
+            params![directory, scan_id],
+        )?;
+        tx.commit()?;
+        Ok((old_count, old_dirs))
     }
 
     pub fn remove_subtree(&self, path: &str) -> Result<(usize, usize), IndexError> {
