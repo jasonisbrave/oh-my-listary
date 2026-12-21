@@ -252,27 +252,8 @@ fn pass2_stubs_fail_per_contract() {
         );
     }));
 
-    // settings_form.rs
-    assert!(panics(|| {
-        let _ = oml::settings_form::validate_settings_input(&serde_json::json!({}));
-    }));
-    assert!(panics(|| {
-        let _ = oml::settings_form::merge_settings(&serde_json::json!({}), &serde_json::json!({}));
-    }));
-
-    // ui/settings.rs
-    let dialog_err = oml::ui::settings::SettingsDialog::open(
-        0,
-        &oml::config::Config::default(),
-        oml::ui::settings::SettingsHooks {
-            save: std::sync::Arc::new(|_| Ok(())),
-            rebuild_index: std::sync::Arc::new(|| {}),
-            index_status: std::sync::Arc::new(String::new),
-        },
-    )
-    .err()
-    .expect("桩应返回 Err");
-    assert!(dialog_err.contains("Pass 2 未实现"));
+    // settings_form.rs 与 ui/settings.rs 的真实行为由 tests/settings_form.rs、
+    // tests/settings_ui.rs 覆盖，不再断言桩 panic / Err。
 
     // cli.rs / launcher.rs（真实行为；不调用 launch_detached 以免拉起真实进程）
     assert!(oml::cli::usage().contains("usage: oml"));
