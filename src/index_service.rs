@@ -24,6 +24,10 @@ pub const MAINTENANCE_BATCH: usize = 1000;
 pub const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(1);
 pub const MAX_MAINTENANCE_RETRIES: usize = 3;
 pub const WATCH_RESTART_BACKOFF: Duration = Duration::from_secs(10);
+/// 同一目录两次成功重扫之间的最小间隔（`process_changes` 中的目录重扫限频）。
+pub const MIN_RESCAN_INTERVAL: Duration = Duration::from_secs(5);
+/// 「上次成功重扫时间」表超过该大小时清理其中已过期的条目。
+const MAX_TRACKED_RESCAN_DIRS: usize = 4096;
 
 /// Python `DirectoryWatcher` 默认缓冲区大小。
 const WATCH_BUFFER_SIZE: usize = 64 * 1024;
@@ -73,6 +77,12 @@ struct State {
     watch_errors: i64,
     maintenance_errors: i64,
     retry_counts: HashMap<String, usize>,
+    /// 各目录上一次成功重扫完成的时间，键为 `retry_key(path)`。
+    last_rescan_success: HashMap<String, Instant>,
+    /// 因限频被跳过的目录：键为 `retry_key(path)`，值为（原始路径，到期时间）。
+    deferred_rescans: HashMap<String, (String, Instant)>,
+    /// 实际生效的最小重扫间隔；默认 `MIN_RESCAN_INTERVAL`，测试可注入。
+    min_rescan_interval: Duration,
     watch_restart_times: HashMap<String, Instant>,
     watchers: Vec<WatcherEntry>,
     coalescer: Option<Arc<ChangeCoalescer>>,
@@ -224,6 +234,9 @@ impl IndexService {
             watch_errors: 0,
             maintenance_errors: 0,
             retry_counts: HashMap::new(),
+            last_rescan_success: HashMap::new(),
+            deferred_rescans: HashMap::new(),
+            min_rescan_interval: MIN_RESCAN_INTERVAL,
             watch_restart_times: HashMap::new(),
             watchers: Vec::new(),
             coalescer: None,
@@ -243,6 +256,19 @@ impl IndexService {
 
     pub fn start(&self) -> Result<(), String> {
         self.ensure_open().map(|_| ())
+    }
+
+    /// 测试注入：调整同一目录的最小重扫间隔，默认 `MIN_RESCAN_INTERVAL`。
+    ///
+    /// 只在 `start()` 之前（索引尚未打开时）调用有效；`start()` 之后再调用返回 `Err`。
+    #[doc(hidden)]
+    pub fn set_min_rescan_interval(&self, interval: Duration) -> Result<(), String> {
+        let mut state = self.inner.lock_state();
+        if state.started {
+            return Err("索引服务已启动，不能修改最小重扫间隔".to_string());
+        }
+        state.min_rescan_interval = interval;
+        Ok(())
     }
 
     pub fn activate(&self) -> Result<(), String> {
@@ -320,6 +346,8 @@ impl IndexService {
             state.pending_full_scan = false;
             state.force_full_scan = false;
             state.retry_counts.clear();
+            state.last_rescan_success.clear();
+            state.deferred_rescans.clear();
         }
         Ok(())
     }
@@ -440,6 +468,8 @@ impl IndexService {
             state.watch_errors = 0;
             state.maintenance_errors = 0;
             state.retry_counts.clear();
+            state.last_rescan_success.clear();
+            state.deferred_rescans.clear();
             state.watch_restart_times.clear();
             state.stopping = false;
         }
@@ -529,6 +559,8 @@ impl IndexService {
                         state.force_full_scan = false;
                         state.pending_full_scan = false;
                         state.retry_counts.clear();
+                        state.last_rescan_success.clear();
+                        state.deferred_rescans.clear();
                     }
                 }
                 Err(err) => {
@@ -687,6 +719,8 @@ fn process_changes(inner: &Arc<Inner>) {
     let Some(coalescer) = coalescer else {
         return;
     };
+    // 每个 tick 先处理已到期的延后重扫，即使没有新的变更通知也要补扫一次。
+    process_due_rescans(inner, &handle, &coalescer);
     let batch = coalescer.take_batch(MAINTENANCE_BATCH);
     if batch.overflow {
         let mut state = inner.lock_state();
@@ -715,6 +749,10 @@ fn process_changes(inner: &Arc<Inner>) {
     for directory in batch.dirs {
         if handle.index.is_path_excluded(&directory) {
             clear_retry(inner, &directory);
+            clear_deferred(inner, &directory);
+            continue;
+        }
+        if defer_rescan_if_throttled(inner, &directory) {
             continue;
         }
         let result = if Path::new(&directory).is_dir() {
@@ -723,10 +761,89 @@ fn process_changes(inner: &Arc<Inner>) {
             handle.index.remove_subtree(&directory).map(|_| ())
         };
         match result {
-            Ok(()) => clear_retry(inner, &directory),
+            Ok(()) => record_rescan_success(inner, &directory),
             Err(_) => handle_maintenance_failure(inner, &coalescer, &directory),
         }
     }
+}
+
+/// 处理到期的延后重扫项；调用时不得持有状态锁。
+fn process_due_rescans(
+    inner: &Arc<Inner>,
+    handle: &Arc<IndexHandle>,
+    coalescer: &Arc<ChangeCoalescer>,
+) {
+    let due: Vec<String> = {
+        let mut state = inner.lock_state();
+        let now = Instant::now();
+        let expired: Vec<String> = state
+            .deferred_rescans
+            .iter()
+            .filter(|(_, (_, due))| *due <= now)
+            .map(|(key, _)| key.clone())
+            .collect();
+        expired
+            .into_iter()
+            .filter_map(|key| state.deferred_rescans.remove(&key).map(|(path, _)| path))
+            .collect()
+    };
+    for path in due {
+        if handle.index.is_path_excluded(&path) {
+            clear_retry(inner, &path);
+            continue;
+        }
+        let result = if Path::new(&path).is_dir() {
+            handle.index.rescan_dir(&path).map(|_| ())
+        } else {
+            handle.index.remove_subtree(&path).map(|_| ())
+        };
+        match result {
+            Ok(()) => record_rescan_success(inner, &path),
+            Err(_) => handle_maintenance_failure(inner, coalescer, &path),
+        }
+    }
+}
+
+/// 距上次成功重扫不足最小间隔时登记为延后并返回 `true`；否则清除延后标记并返回 `false`。
+fn defer_rescan_if_throttled(inner: &Arc<Inner>, path: &str) -> bool {
+    let key = retry_key(path);
+    let now = Instant::now();
+    let mut state = inner.lock_state();
+    let interval = state.min_rescan_interval;
+    let Some(last) = state.last_rescan_success.get(&key).copied() else {
+        state.deferred_rescans.remove(&key);
+        return false;
+    };
+    let due = last + interval;
+    if now < due {
+        state.deferred_rescans.insert(key, (path.to_string(), due));
+        true
+    } else {
+        state.deferred_rescans.remove(&key);
+        false
+    }
+}
+
+/// 记录一次成功重扫并清除该路径的重试/延后状态；调用时不得持有状态锁。
+fn record_rescan_success(inner: &Arc<Inner>, path: &str) {
+    let key = retry_key(path);
+    let now = Instant::now();
+    let mut state = inner.lock_state();
+    state.retry_counts.remove(&key);
+    state.deferred_rescans.remove(&key);
+    state.last_rescan_success.insert(key, now);
+    if state.last_rescan_success.len() > MAX_TRACKED_RESCAN_DIRS {
+        let interval = state.min_rescan_interval;
+        state
+            .last_rescan_success
+            .retain(|_, last| now.saturating_duration_since(*last) < interval);
+    }
+}
+
+fn clear_deferred(inner: &Arc<Inner>, path: &str) {
+    let key = retry_key(path);
+    let mut state = inner.lock_state();
+    state.deferred_rescans.remove(&key);
 }
 
 fn maybe_start_pending_scan(inner: &Arc<Inner>, handle: &Arc<IndexHandle>, generation: u64) {
@@ -756,6 +873,8 @@ fn maybe_start_pending_scan(inner: &Arc<Inner>, handle: &Arc<IndexHandle>, gener
         state.pending_full_scan = false;
         state.force_full_scan = false;
         state.retry_counts.clear();
+        state.last_rescan_success.clear();
+        state.deferred_rescans.clear();
     }
 }
 

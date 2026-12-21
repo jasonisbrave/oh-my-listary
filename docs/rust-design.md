@@ -360,7 +360,7 @@ impl Painter { pub fn set_show_process(&mut self, show: bool); }
 - `DirectoryWatcher::new/start/is_alive/stop`：为单个根建目录句柄与重叠 I/O；`start` 起监听线程（失败 `Err(String)`）；`stop(timeout)` 先等未完成 overlapped 读再退出；`Drop` 未停止时 `stop(3s)`（`oml/watcher.py:152-209`）。
 
 **`index-service`**（`IndexService: Send + Sync`；`Drop` 调 `shutdown()`）
-- 常量对应 `oml/index_service.py:16-24`（全量扫描最长 24 小时、维护批 1000、维护轮询 1 秒、最大重试 3、watcher 重启退避 10 秒）。
+- 常量对应 `oml/index_service.py:16-24`（全量扫描最长 24 小时、维护批 1000、维护轮询 1 秒、最大重试 3、watcher 重启退避 10 秒）；另有 `MIN_RESCAN_INTERVAL`（5 秒）对 `process_changes` 中同一目录的成功重扫限频，跳过项登记为延后并在每个维护 tick 到期补扫。`set_min_rescan_interval`（`#[doc(hidden)]`，仅 `start()` 前有效）供测试注入间隔。
 - `new`：仅保存规范化配置与数据目录，未启动（`oml/index_service.py:44-75`）。
 - `start`：创建数据目录并打开索引；幂等；不扫描、不监听、不起维护线程（`oml/index_service.py:76-85`）。
 - `activate`：启用服务并按需触发扫描/watcher（`oml/index_service.py:87-92`）。
