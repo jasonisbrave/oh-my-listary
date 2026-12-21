@@ -207,6 +207,13 @@ def idle_seconds():
     return (ctypes.windll.kernel32.GetTickCount() - info.dwTime) / 1000
 
 
+def wait_for_idle(min_idle=5.0, timeout=15.0):
+    """等到距最后一次键鼠输入满 min_idle 秒；超时也返回，由调用方的守卫决定是否继续。"""
+    deadline = time.time() + timeout
+    while idle_seconds() < min_idle and time.time() < deadline:
+        time.sleep(0.5)
+
+
 def desktop_blocker():
     """桌面不适合做前台测试时返回原因文字；适合时返回 None。
 
@@ -778,12 +785,12 @@ def main():
                    "file_search": {"mode": "auto"}}, handle)
     print("等待 Everything 收录定位用的临时文件…")
     time.sleep(3)
+    # 刚启动脚本时用户可能才点过「开始」，同样先等输入静下来。
+    wait_for_idle()
     code = smoke.run()
 
-    # 第一阶段自己注入的按键也算「最近有输入」；等它过去再跑第二阶段，最多等 15 秒。
-    deadline = time.time() + 15
-    while idle_seconds() < 5 and time.time() < deadline:
-        time.sleep(0.5)
+    # 第一阶段自己注入的按键也算「最近有输入」；等它过去再跑第二阶段。
+    wait_for_idle()
 
     # 第二阶段：自建索引模式，索引范围只有 locate 目录（Everything 完全不参与）。
     builtin = Smoke(exe)
