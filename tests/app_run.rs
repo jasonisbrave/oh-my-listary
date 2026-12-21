@@ -255,10 +255,14 @@ fn settings_window_opens_focuses_and_closes_via_control_messages() {
     let env = EnvGuard::new();
 
     let config_path = config::config_path();
+    // 索引范围限定为一个空的临时目录：留空会回退到所有本地固定盘，测试期间会真扫全盘。
+    let empty_roots = config::data_dir().join("empty-roots");
+    fs::create_dir_all(&empty_roots).expect("创建空索引根目录失败");
+    let roots_json = empty_roots.to_string_lossy().replace('\\', "\\\\");
     fs::write(
         &config_path,
         format!(
-            r#"{{"double_ctrl": false, "hotkey": "{TEST_HOTKEY}", "file_search": {{"mode": "builtin"}}}}"#
+            r#"{{"double_ctrl": false, "hotkey": "{TEST_HOTKEY}", "file_search": {{"mode": "builtin", "builtin": {{"roots": ["{roots_json}"]}}}}}}"#
         ),
     )
     .expect("写入临时配置失败");
