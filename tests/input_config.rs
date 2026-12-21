@@ -502,3 +502,47 @@ fn rust_hotkey_options_rules() {
         "错误文本应包含解析原因：{message}"
     );
 }
+
+#[test]
+fn py_test_failed_replace_leaves_original_and_cleans_temp() {
+    // 移植 tests/test_settings.py:97 同名用例（原用例在 Python test_settings.py）：
+    // 替换失败时保留原文件、不留临时文件。
+    use std::fs::OpenOptions;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let env = TestEnv::new("failed-replace");
+    env.set_oml_path(&env.root);
+    let original = r#"{"hotkey":"ctrl+g","width":720}"#;
+    fs::write(config_path(), original).expect("写入原配置失败");
+
+    // 以只允许读共享的方式持有目标文件，使 rename 替换目标时触发共享冲突而失败。
+    let lock = OpenOptions::new()
+        .read(true)
+        .share_mode(1) // FILE_SHARE_READ，不允许删除/替换
+        .open(config_path())
+        .expect("打开原配置失败");
+    let result = Config::default().save();
+    drop(lock);
+    assert!(result.is_err(), "替换失败时 save 应返回 Err");
+
+    assert_eq!(
+        fs::read_to_string(config_path()).expect("读取原配置失败"),
+        original,
+        "替换失败后应保留原文件内容"
+    );
+    let entries: Vec<String> = fs::read_dir(&env.root)
+        .expect("读取目录失败")
+        .map(|entry| {
+            entry
+                .expect("目录项")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    assert_eq!(
+        entries,
+        vec!["config.json".to_string()],
+        "替换失败后不应留下临时文件"
+    );
+}
