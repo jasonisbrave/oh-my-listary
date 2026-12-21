@@ -489,11 +489,12 @@ fn worker_everything_mode_does_not_use_index_service() {
     let result = results.last().expect("至少一条结果");
     assert_eq!(result.seq, 41);
     assert_ne!(result.backend, Some(Backend::Builtin));
-    if EverythingClient::new().is_available() {
-        assert_eq!(result.backend, Some(Backend::Everything));
-    } else {
-        assert_eq!(result.backend, None);
-        assert!(result.hits.is_empty());
+    // Everything 是否可用以 worker 线程查询时的探测为准（它的数据库重载期间会短暂不可用）；
+    // 这里不再做第二次探测来对比，避免两个时刻结果不同造成偶发失败。
+    match result.backend {
+        Some(Backend::Everything) => {}
+        None => assert!(result.hits.is_empty()),
+        other => panic!("everything 模式不应使用自建索引：{other:?}"),
     }
     assert!(
         !result.status.contains("文件索引："),
