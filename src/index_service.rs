@@ -15,8 +15,8 @@ use crate::config::BuiltinConfig;
 use crate::filesearch::FileHit;
 use crate::indexer::{FileIndex, default_roots};
 use crate::watcher::{
-    ChangeCallback, ChangeCoalescer, DirectoryWatcher, ErrorCallback, OverflowCallback,
-    PathPredicate,
+    ChangeCallback, ChangeCoalescer, DirectoryWatcher, ErrorCallback, MAX_ABANDONED_RESOURCES,
+    OverflowCallback, PathPredicate, abandoned_count, reclaim_abandoned,
 };
 
 pub const FULL_SCAN_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
@@ -33,6 +33,8 @@ const WATCHER_STOP_TIMEOUT: Duration = Duration::from_secs(1);
 const MAINTENANCE_JOIN_TIMEOUT: Duration = Duration::from_secs(3);
 const SCAN_WAIT_TIMEOUT: Duration = Duration::from_secs(1);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
+/// 在途打开被停止/重配操作作废时返回的错误。
+const OPEN_INVALIDATED: &str = "配置已变化，本次打开作废";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ServiceStatus {
@@ -59,9 +61,12 @@ struct WatcherEntry {
 
 struct State {
     builtin: BuiltinConfig,
+    /// 每次 reconfigure / deactivate / shutdown 递增，用于作废在途打开与启动步骤。
+    generation: u64,
     started: bool,
     active: bool,
     stopping: bool,
+    watch_degraded: bool,
     index: Option<Arc<IndexHandle>>,
     force_full_scan: bool,
     pending_full_scan: bool,
@@ -208,9 +213,11 @@ impl IndexService {
         let data_dir = PathBuf::from(expand_path(&data_text));
         let state = State {
             builtin: normalized,
+            generation: 0,
             started: false,
             active: false,
             stopping: false,
+            watch_degraded: false,
             index: None,
             force_full_scan: false,
             pending_full_scan: false,
@@ -249,46 +256,71 @@ impl IndexService {
     pub fn deactivate(&self) {
         {
             let mut state = self.inner.lock_state();
+            state.generation = state.generation.wrapping_add(1);
+            state.stopping = true;
             state.active = false;
             // 停用期间监听已停止，此间的变化无人记录：下次启用时必须全量扫描。
             state.force_full_scan = true;
         }
         self.stop_runtime(false);
+        let mut state = self.inner.lock_state();
+        state.stopping = false;
     }
 
     pub fn ensure_ready(&self) -> Result<(), String> {
-        {
+        let generation = {
             let mut state = self.inner.lock_state();
+            if state.stopping {
+                return Err(OPEN_INVALIDATED.to_string());
+            }
             state.active = true;
-            state.stopping = false;
+            state.generation
+        };
+        let handle = self.ensure_open_for(generation)?;
+        self.ensure_initial_scan(&handle, generation);
+        ensure_watchers(&self.inner, &handle, generation);
+        self.ensure_maintenance(generation)?;
+        let state = self.inner.lock_state();
+        if state.generation != generation || state.stopping {
+            return Err(OPEN_INVALIDATED.to_string());
         }
-        let handle = self.ensure_open()?;
-        self.ensure_initial_scan(&handle);
-        ensure_watchers(&self.inner, &handle);
-        self.ensure_maintenance()?;
         Ok(())
     }
 
     pub fn rebuild(&self) -> Result<(), String> {
         self.ensure_ready()?;
-        let handle = {
+        let (handle, generation) = {
             let state = self.inner.lock_state();
-            state.index.clone()
+            (state.index.clone(), state.generation)
         };
         let Some(handle) = handle else {
             return Ok(());
         };
         {
             let _scan = lock_mutex(&self.inner.scan_op);
+            let valid = {
+                let state = self.inner.lock_state();
+                state.generation == generation
+                    && !state.stopping
+                    && state
+                        .index
+                        .as_ref()
+                        .is_some_and(|current| Arc::ptr_eq(current, &handle))
+            };
+            if !valid {
+                return Err(OPEN_INVALIDATED.to_string());
+            }
             handle
                 .index
                 .start_scan(true, None)
                 .map_err(|err| err.to_string())?;
         }
         let mut state = self.inner.lock_state();
-        state.pending_full_scan = false;
-        state.force_full_scan = false;
-        state.retry_counts.clear();
+        if state.generation == generation && !state.stopping {
+            state.pending_full_scan = false;
+            state.force_full_scan = false;
+            state.retry_counts.clear();
+        }
         Ok(())
     }
 
@@ -299,10 +331,15 @@ impl IndexService {
             if normalized == state.builtin {
                 return Ok(());
             }
+            state.generation = state.generation.wrapping_add(1);
             state.builtin = normalized;
-            (state.started, state.active)
+            let flags = (state.started, state.active);
+            if flags.0 || flags.1 {
+                state.stopping = true;
+            }
+            flags
         };
-        if !was_started {
+        if !was_started && !was_active {
             return Ok(());
         }
         self.stop_runtime(true);
@@ -311,6 +348,7 @@ impl IndexService {
             state.force_full_scan = true;
             state.started = false;
             state.index = None;
+            state.stopping = false;
         }
         self.start()?;
         if was_active {
@@ -388,6 +426,8 @@ impl IndexService {
     pub fn shutdown(&self) {
         {
             let mut state = self.inner.lock_state();
+            state.generation = state.generation.wrapping_add(1);
+            state.stopping = true;
             state.active = false;
             state.started = false;
             state.force_full_scan = false;
@@ -401,19 +441,28 @@ impl IndexService {
             state.maintenance_errors = 0;
             state.retry_counts.clear();
             state.watch_restart_times.clear();
+            state.stopping = false;
         }
     }
 
     fn ensure_open(&self) -> Result<Arc<IndexHandle>, String> {
-        let _open = lock_mutex(&self.inner.open_lock);
-        {
+        let generation = {
             let state = self.inner.lock_state();
+            state.generation
+        };
+        self.ensure_open_for(generation)
+    }
+
+    fn ensure_open_for(&self, generation: u64) -> Result<Arc<IndexHandle>, String> {
+        let _open = lock_mutex(&self.inner.open_lock);
+        let builtin = {
+            let state = self.inner.lock_state();
+            if state.generation != generation || state.stopping {
+                return Err(OPEN_INVALIDATED.to_string());
+            }
             if let Some(handle) = &state.index {
                 return Ok(Arc::clone(handle));
             }
-        }
-        let builtin = {
-            let state = self.inner.lock_state();
             state.builtin.clone()
         };
         let roots = resolve_roots(&builtin);
@@ -435,18 +484,36 @@ impl IndexService {
         })?;
         let handle = Arc::new(IndexHandle { index, roots });
         let mut state = self.inner.lock_state();
+        if state.generation != generation || state.stopping {
+            drop(state);
+            let _ = handle.index.close(Some(CLOSE_TIMEOUT));
+            return Err(OPEN_INVALIDATED.to_string());
+        }
         if let Some(existing) = &state.index {
-            return Ok(Arc::clone(existing));
+            let existing = Arc::clone(existing);
+            drop(state);
+            let _ = handle.index.close(Some(CLOSE_TIMEOUT));
+            return Ok(existing);
         }
         state.index = Some(Arc::clone(&handle));
         state.started = true;
         Ok(handle)
     }
 
-    fn ensure_initial_scan(&self, handle: &Arc<IndexHandle>) {
+    fn ensure_initial_scan(&self, handle: &Arc<IndexHandle>, generation: u64) {
         let _scan = lock_mutex(&self.inner.scan_op);
         let force = {
             let state = self.inner.lock_state();
+            if state.generation != generation
+                || state.stopping
+                || !state.started
+                || !state
+                    .index
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(current, handle))
+            {
+                return;
+            }
             state.force_full_scan
         };
         let stats = handle.index.stats();
@@ -458,26 +525,32 @@ impl IndexService {
             match handle.index.start_scan(false, None) {
                 Ok(()) => {
                     let mut state = self.inner.lock_state();
-                    state.force_full_scan = false;
-                    state.pending_full_scan = false;
-                    state.retry_counts.clear();
+                    if state.generation == generation && !state.stopping {
+                        state.force_full_scan = false;
+                        state.pending_full_scan = false;
+                        state.retry_counts.clear();
+                    }
                 }
                 Err(err) => {
                     crate::logging::warn(&format!("启动全量扫描失败：{err}"));
                     let mut state = self.inner.lock_state();
-                    state.force_full_scan = true;
+                    if state.generation == generation && !state.stopping {
+                        state.force_full_scan = true;
+                    }
                 }
             }
         } else {
             // 当前扫描忙时不吞掉请求，等它结束后由维护线程补一次全量扫描。
             let mut state = self.inner.lock_state();
-            state.pending_full_scan = true;
+            if state.generation == generation && !state.stopping {
+                state.pending_full_scan = true;
+            }
         }
     }
 
-    fn ensure_maintenance(&self) -> Result<(), String> {
+    fn ensure_maintenance(&self, generation: u64) -> Result<(), String> {
         let mut state = self.inner.lock_state();
-        if !state.started {
+        if !state.started || state.stopping || state.generation != generation {
             return Ok(());
         }
         if state
@@ -515,13 +588,19 @@ impl IndexService {
 
     fn stop_runtime(&self, close_index: bool) {
         // 先停维护线程，再停监听，最后取消扫描并关闭索引（与 Python 顺序一致）。
-        let (maintenance, token) = {
+        let (maintenance, token, index) = {
             let mut state = self.inner.lock_state();
             state.stopping = true;
             state.watch_restart_times.clear();
+            let index = if close_index {
+                state.index.take()
+            } else {
+                state.index.clone()
+            };
             (
                 state.maintenance_thread.take(),
                 state.maintenance_stop.take(),
+                index,
             )
         };
         if let Some(token) = &token {
@@ -546,14 +625,10 @@ impl IndexService {
         }
 
         let _op = lock_mutex(&self.inner.watchers_op);
-        let (watchers, index, coalescer) = {
+        let (watchers, coalescer) = {
             let mut state = self.inner.lock_state();
             state.watch_restart_times.clear();
-            (
-                std::mem::take(&mut state.watchers),
-                state.index.clone(),
-                state.coalescer.take(),
-            )
+            (std::mem::take(&mut state.watchers), state.coalescer.take())
         };
         for entry in watchers {
             entry.watcher.stop(WATCHER_STOP_TIMEOUT);
@@ -582,6 +657,7 @@ fn maintenance_loop(inner: Arc<Inner>, token: Arc<MaintenanceToken>) {
         if token.is_stopped() {
             break;
         }
+        reclaim_abandoned();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             process_changes(&inner);
         }));
@@ -592,18 +668,18 @@ fn maintenance_loop(inner: Arc<Inner>, token: Arc<MaintenanceToken>) {
 }
 
 fn process_changes(inner: &Arc<Inner>) {
-    let handle = {
+    let (handle, generation) = {
         let state = inner.lock_state();
         if !state.active || state.stopping {
             return;
         }
-        state.index.clone()
+        (state.index.clone(), state.generation)
     };
     let Some(handle) = handle else {
         return;
     };
-    maybe_start_pending_scan(inner, &handle);
-    ensure_watchers(inner, &handle);
+    maybe_start_pending_scan(inner, &handle, generation);
+    ensure_watchers(inner, &handle, generation);
     let coalescer = {
         let state = inner.lock_state();
         state.coalescer.clone()
@@ -653,10 +729,18 @@ fn process_changes(inner: &Arc<Inner>) {
     }
 }
 
-fn maybe_start_pending_scan(inner: &Arc<Inner>, handle: &Arc<IndexHandle>) {
+fn maybe_start_pending_scan(inner: &Arc<Inner>, handle: &Arc<IndexHandle>, generation: u64) {
     {
         let state = inner.lock_state();
-        if !state.pending_full_scan || !state.active || state.stopping {
+        if state.generation != generation
+            || !state.pending_full_scan
+            || !state.active
+            || state.stopping
+            || !state
+                .index
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, handle))
+        {
             return;
         }
     }
@@ -668,9 +752,11 @@ fn maybe_start_pending_scan(inner: &Arc<Inner>, handle: &Arc<IndexHandle>) {
         return;
     }
     let mut state = inner.lock_state();
-    state.pending_full_scan = false;
-    state.force_full_scan = false;
-    state.retry_counts.clear();
+    if state.generation == generation && !state.stopping {
+        state.pending_full_scan = false;
+        state.force_full_scan = false;
+        state.retry_counts.clear();
+    }
 }
 
 fn clear_retry(inner: &Arc<Inner>, path: &str) {
@@ -698,12 +784,40 @@ fn handle_maintenance_failure(inner: &Arc<Inner>, coalescer: &Arc<ChangeCoalesce
     }
 }
 
-fn ensure_watchers(inner: &Arc<Inner>, handle: &Arc<IndexHandle>) {
+/// 被弃资源达到上限时降级：不再自动重启监听，只记一次 error。
+fn watcher_capacity_available(inner: &Arc<Inner>) -> bool {
+    if abandoned_count() < MAX_ABANDONED_RESOURCES {
+        let mut state = inner.lock_state();
+        state.watch_degraded = false;
+        return true;
+    }
+    let should_log = {
+        let mut state = inner.lock_state();
+        if state.watch_degraded {
+            false
+        } else {
+            state.watch_degraded = true;
+            true
+        }
+    };
+    if should_log {
+        crate::logging::error(&format!(
+            "被弃目录监听资源达到上限（{MAX_ABANDONED_RESOURCES}），不再自动重启监听"
+        ));
+    }
+    false
+}
+
+fn ensure_watchers(inner: &Arc<Inner>, handle: &Arc<IndexHandle>, generation: u64) {
     let op_guard = lock_mutex(&inner.watchers_op);
+    if !watcher_capacity_available(inner) {
+        return;
+    }
     let need_full = {
         let state = inner.lock_state();
         if !state.started
             || state.stopping
+            || state.generation != generation
             || !state
                 .index
                 .as_ref()
@@ -714,7 +828,7 @@ fn ensure_watchers(inner: &Arc<Inner>, handle: &Arc<IndexHandle>) {
         state.coalescer.is_none()
     };
     if need_full {
-        start_watchers_full(inner, handle);
+        start_watchers_full(inner, handle, generation);
         return;
     }
 
@@ -729,6 +843,7 @@ fn ensure_watchers(inner: &Arc<Inner>, handle: &Arc<IndexHandle>) {
         let mut state = inner.lock_state();
         if !state.started
             || state.stopping
+            || state.generation != generation
             || !state
                 .index
                 .as_ref()
@@ -738,7 +853,7 @@ fn ensure_watchers(inner: &Arc<Inner>, handle: &Arc<IndexHandle>) {
         }
         let Some(coal) = state.coalescer.clone() else {
             drop(state);
-            start_watchers_full(inner, handle);
+            start_watchers_full(inner, handle, generation);
             return;
         };
         coalescer = coal;
@@ -822,6 +937,7 @@ fn ensure_watchers(inner: &Arc<Inner>, handle: &Arc<IndexHandle>) {
         let mut state = inner.lock_state();
         let valid = state.started
             && !state.stopping
+            && state.generation == generation
             && state
                 .index
                 .as_ref()
@@ -849,7 +965,10 @@ fn ensure_watchers(inner: &Arc<Inner>, handle: &Arc<IndexHandle>) {
 }
 
 /// 调用方必须持有 `watchers_op`。新建合并队列并启动全部根目录监听。
-fn start_watchers_full(inner: &Arc<Inner>, handle: &Arc<IndexHandle>) {
+fn start_watchers_full(inner: &Arc<Inner>, handle: &Arc<IndexHandle>, generation: u64) {
+    if !watcher_capacity_available(inner) {
+        return;
+    }
     let exclude_handle = Arc::clone(handle);
     let predicate: PathPredicate =
         Arc::new(move |path: &str| exclude_handle.index.is_path_excluded(path));
@@ -863,6 +982,7 @@ fn start_watchers_full(inner: &Arc<Inner>, handle: &Arc<IndexHandle>) {
         let mut state = inner.lock_state();
         if !state.started
             || state.stopping
+            || state.generation != generation
             || !state
                 .index
                 .as_ref()
@@ -900,6 +1020,7 @@ fn start_watchers_full(inner: &Arc<Inner>, handle: &Arc<IndexHandle>) {
         let mut state = inner.lock_state();
         let valid = state.started
             && !state.stopping
+            && state.generation == generation
             && state
                 .index
                 .as_ref()

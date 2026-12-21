@@ -343,7 +343,7 @@ impl Painter { pub fn set_show_process(&mut self, show: bool); }
 - `is_reparse_point`：判定 `FILE_ATTRIBUTE_REPARSE_POINT (0x400)` 位，纯函数（`oml/indexer.py:58-62`）。
 - `default_roots`：枚举本机固定盘根（`oml/indexer.py:63-77`）。
 - `FileIndex::open`：在 `data_dir` 打开/初始化 `index.sqlite3`，校验 `SCHEMA_VERSION` 不符时重建 schema；打开失败 `Err(Open)`，SQL 失败 `Err(Sqlite)`，已关闭 `Err(Closed)`（`oml/indexer.py:144-183`）。
-- `start_scan`：起扫描线程，`rebuild=true` 先清旧行，`progress` 在扫描线程回调；失败返回 `Err`（`oml/indexer.py:299-338`）。
+- `start_scan`：起扫描线程；`rebuild=true` 与 `false` 相同，均执行非破坏性的全量重扫（不删库，写入新 `scan_id` 并在扫描完成后清理旧 `scan_id` 行，失败子树保留旧行）；`progress` 在扫描线程回调；失败返回 `Err`（`oml/indexer.py:299-338`）。
 - `cancel_scan`：置取消标志，任意线程可调，不阻塞（`oml/indexer.py:339-342`）。
 - `wait_idle`：等扫描线程结束，超时返回 `false`（`oml/indexer.py:343-352`）。
 - `is_path_excluded`：按配置的目录名/路径排除规则判定（`oml/indexer.py:356-369`）。
@@ -412,6 +412,7 @@ impl Painter { pub fn set_show_process(&mut self, show: bool); }
 15. 控制窗口在所有工作线程退出前不得销毁；`PostMessageW` 投递失败的 `Box` 由发送方释放。
 16. 持有窗口状态（`StateCell`）借用期间，不得调用任何可能同步重入窗口过程的 Win32 API（清单见 §5 的窗口状态所有权规则）。回调重入时外层借用必须已经释放：`dispatch` 遇到未释放的借用会丢弃该消息、记警告并累加 `dropped_messages`，正常运行期间这个计数恒为 0（冒烟脚本检查日志里没有「窗口回调重入」和「窗口过程发生 panic」）。
 17. `FileIndex` 内部用一把 `Mutex` 保护 SQLite 连接；文件系统遍历不得持锁；每批写入一个事务。
+18. `reconfigure` / `deactivate` / `shutdown` 必须使在途的 `ensure_open` / `ensure_ready` 失效，旧句柄不得在它们返回后被安装（以单调递增的 `generation` 校验，打开后的句柄仅在代际未变且未处于 stopping 时安装，否则在锁外关闭并返回错误）。
 
 ## 7. 隔离与冒烟
 

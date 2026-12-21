@@ -21,7 +21,7 @@ use windows::Win32::Storage::FileSystem::{
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, ReadDirectoryChangesW,
 };
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
-use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject};
 use windows::core::PCWSTR;
 
 use crate::logging;
@@ -260,14 +260,87 @@ pub type ChangeCallback = Arc<dyn Fn(&str) + Send + Sync>;
 pub type OverflowCallback = Arc<dyn Fn() + Send + Sync>;
 pub type ErrorCallback = Arc<dyn Fn(&str) + Send + Sync>;
 
-/// 未能在停止时确认完成的资源：保留到静态列表，永不释放，避免内核写入已释放内存。
+/// 被弃资源上限：达到后服务层不再自动重启监听，避免错误路径无限积累。
+pub const MAX_ABANDONED_RESOURCES: usize = 32;
+
+/// 未能在停止时确认完成的资源：保留到静态列表，避免内核写入已释放内存。
+/// 每次 watcher 停止或维护线程轮询时用零超时复查事件，完成后即取回并释放。
 struct AbandonedResources {
-    _dir_handle: isize,
-    _event: isize,
-    _io: Arc<IoBlock>,
+    dir_handle: isize,
+    event: isize,
+    io: Arc<IoBlock>,
 }
 
 static ABANDONED_RESOURCES: Mutex<Vec<AbandonedResources>> = Mutex::new(Vec::new());
+
+/// 当前保留的被弃资源数量，供服务层判断是否降级停止自动重启监听。
+pub fn abandoned_count() -> usize {
+    lock(&ABANDONED_RESOURCES).len()
+}
+
+/// 回收已完成的被弃资源：只释放事件已置位（内核不再写内存）的条目。
+/// 返回本次释放的数量。
+pub fn reclaim_abandoned() -> usize {
+    let mut list = lock(&ABANDONED_RESOURCES);
+    let mut kept = Vec::with_capacity(list.len());
+    let mut released = 0;
+    for resource in list.drain(..) {
+        let event = HANDLE(resource.event as *mut c_void);
+        // SAFETY: event 是列表持有的有效事件句柄；0 超时只查询是否已完成。
+        let completed = (unsafe { WaitForSingleObject(event, 0) }) == WAIT_OBJECT_0;
+        if completed {
+            let AbandonedResources {
+                dir_handle,
+                event: event_raw,
+                io,
+            } = resource;
+            // SAFETY: 内核已确认不再写入该 I/O，关闭句柄并释放缓冲区是安全的。
+            let _ = OwnedHandle::new(dir_handle);
+            let _ = OwnedHandle::new(event_raw);
+            drop(io);
+            released += 1;
+        } else {
+            kept.push(resource);
+        }
+    }
+    *list = kept;
+    released
+}
+
+/// 测试辅助：向被弃列表注入一个可触发/保持挂起的合成资源。
+#[doc(hidden)]
+pub fn test_abandon_resource(signaled: bool) {
+    // SAFETY: 无名字、无安全属性；有效句柄立即交由 OwnedHandle 管理。
+    let event = unsafe { CreateEventW::<PCWSTR>(None, false, false, PCWSTR::null()) }
+        .expect("创建测试事件句柄");
+    let event = OwnedHandle::new(event.0 as isize).expect("接管测试事件句柄");
+    // SAFETY: 同上，第二个事件句柄充当目录句柄。
+    let dir = unsafe { CreateEventW::<PCWSTR>(None, false, false, PCWSTR::null()) }
+        .expect("创建测试目录句柄");
+    let dir = OwnedHandle::new(dir.0 as isize).expect("接管测试目录句柄");
+    let dir_raw = dir.into_raw();
+    let event_raw = event.into_raw();
+    if signaled {
+        // SAFETY: event_raw 是有效事件句柄。
+        let _ = unsafe { SetEvent(HANDLE(event_raw as *mut c_void)) };
+    }
+    let io = Arc::new(IoBlock::new(HANDLE(event_raw as *mut c_void), 16));
+    lock(&ABANDONED_RESOURCES).push(AbandonedResources {
+        dir_handle: dir_raw,
+        event: event_raw,
+        io,
+    });
+}
+
+/// 测试辅助：把当前列表里的被弃事件全部置为完成，模拟挂起读取延迟完成。
+#[doc(hidden)]
+pub fn test_signal_all_abandoned() {
+    let list = lock(&ABANDONED_RESOURCES);
+    for resource in list.iter() {
+        // SAFETY: event 是列表持有的有效事件句柄。
+        let _ = unsafe { SetEvent(HANDLE(resource.event as *mut c_void)) };
+    }
+}
 
 /// overlapped 读使用的 OVERLAPPED 与缓冲区。
 ///
@@ -783,6 +856,7 @@ fn error_code_text(code: Option<u32>, err: &windows::core::Error) -> String {
 }
 
 fn finalize_resources(inner: &WatcherInner, read_pending: bool) {
+    let _ = reclaim_abandoned();
     let held = {
         let mut state = lock(&inner.state);
         state.resources.take()
@@ -811,12 +885,17 @@ fn finalize_resources(inner: &WatcherInner, read_pending: bool) {
         } = resources;
         let dir_raw = dir_handle.into_raw();
         let event_raw = held_event.into_raw();
-        lock(&ABANDONED_RESOURCES).push(AbandonedResources {
-            _dir_handle: dir_raw,
-            _event: event_raw,
-            _io: io,
+        let mut list = lock(&ABANDONED_RESOURCES);
+        list.push(AbandonedResources {
+            dir_handle: dir_raw,
+            event: event_raw,
+            io,
         });
-        logging::warn("停止目录监听时等待挂起的目录读取超时，句柄与缓冲区已保留不释放");
+        let count = list.len();
+        drop(list);
+        logging::warn(&format!(
+            "停止目录监听时等待挂起的目录读取超时，句柄与缓冲区已保留不释放（当前 {count} 个，上限 {MAX_ABANDONED_RESOURCES}）"
+        ));
     }
 }
 
