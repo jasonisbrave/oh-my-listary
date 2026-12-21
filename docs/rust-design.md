@@ -408,7 +408,7 @@ impl Painter { pub fn set_show_process(&mut self, show: bool); }
 11. Everything 回复上限 16 MiB，且只接受 `dwData` 等于本次查询 cookie 的回复（`oml/everything.py:62`、473-526）。
 12. 面板尺寸夹在鼠标所在显示器的工作区内。
 13. 文件打开 / 定位失败必须可见（提示 + 日志），不静默吞掉。
-14. 收到 `TaskbarCreated` 后重新添加托盘图标（`oml/main.py:323-326`、611）。
+14. 收到 `TaskbarCreated` 后重新添加托盘图标（`oml/main.py:323-326`、611）；当前没有托盘对象时改走带重试的 `create_tray`（成功记 info，失败记 warn），启动阶段重试耗尽则用消息框提示用户（`oml/main.py:383-387`）。
 15. 控制窗口在所有工作线程退出前不得销毁；`PostMessageW` 投递失败的 `Box` 由发送方释放。
 16. 持有窗口状态（`StateCell`）借用期间，不得调用任何可能同步重入窗口过程的 Win32 API（清单见 §5 的窗口状态所有权规则）。回调重入时外层借用必须已经释放：`dispatch` 遇到未释放的借用会丢弃该消息、记警告并累加 `dropped_messages`，正常运行期间这个计数恒为 0（冒烟脚本检查日志里没有「窗口回调重入」和「窗口过程发生 panic」）。
 17. `FileIndex` 内部用一把 `Mutex` 保护 SQLite 连接；文件系统遍历不得持锁；每批写入一个事务。
