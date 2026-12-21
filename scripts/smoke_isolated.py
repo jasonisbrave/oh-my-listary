@@ -199,6 +199,27 @@ def idle_seconds():
     return (ctypes.windll.kernel32.GetTickCount() - info.dwTime) / 1000
 
 
+def desktop_blocker():
+    """桌面不适合做前台测试时返回原因文字；适合时返回 None。
+
+    锁屏、屏保、UAC 安全桌面下没有前台窗口，热键也不会投递，硬跑只会得到一串假失败。
+    """
+    u.OpenInputDesktop.restype = wintypes.HANDLE
+    name = ctypes.create_unicode_buffer(256)
+    needed = wintypes.DWORD(0)
+    desktop = u.OpenInputDesktop(0, False, 0x0001)  # DESKTOP_READOBJECTS
+    if desktop:
+        try:
+            if u.GetUserObjectInformationW(desktop, 2, name, ctypes.sizeof(name), ctypes.byref(needed)):
+                if name.value != "Default":
+                    return "输入桌面是「%s」而不是 Default" % name.value
+        finally:
+            u.CloseDesktop(desktop)
+    if not u.GetForegroundWindow():
+        return "当前没有前台窗口（桌面处于锁屏、屏保或安全桌面）"
+    return None
+
+
 def class_name(hwnd):
     buf = ctypes.create_unicode_buffer(128)
     u.GetClassNameW(hwnd, buf, 128)
@@ -313,7 +334,8 @@ class Smoke:
         return self.palette is not None
 
     def find_palette(self):
-        for hwnd, cls, _ in windows_of(self.proc.pid):
+        # `oml restart` 之后实例不再是本脚本的子进程，所以按记录下来的 pid 找。
+        for hwnd, cls, _ in windows_of(self.pid):
             if cls == "omlPaletteWindow":
                 return hwnd
         return None
@@ -372,7 +394,7 @@ class Smoke:
         for hwnd in top_windows():
             owner = wintypes.DWORD()
             u.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
-            if owner.value in (self_pid, self.proc.pid) or not u.IsWindowVisible(hwnd):
+            if owner.value in (self_pid, self.pid) or not u.IsWindowVisible(hwnd):
                 continue
             text = title(hwnd).strip()
             if len(text) >= 4 and hwnd != u.GetForegroundWindow():
@@ -573,6 +595,12 @@ class Smoke:
                            "退出码 %d，残留窗口 %d" % (code, len(left)))
 
     def run(self):
+        blocker = desktop_blocker()
+        if blocker:
+            print("%s：热键不会投递、窗口也拿不到前台，本次不执行。" % blocker)
+            print("解锁桌面（并退出屏保）后重新运行即可。")
+            self.cleanup()
+            return 3
         idle = idle_seconds()
         if idle < 5:
             print("桌面 %.1f 秒前刚有过键鼠输入，可能有人正在使用；为避免抢前台打断操作，本次不执行。" % idle)
@@ -601,6 +629,11 @@ class Smoke:
 
     def run_builtin(self, locate):
         """自建索引模式：索引范围只有 locate 目录；启动后新建文件，监听应把它收进索引。"""
+        blocker = desktop_blocker()
+        if blocker:
+            print("%s：自建索引阶段需要热键唤出面板，本次不执行。" % blocker)
+            self.cleanup()
+            return 3
         idle = idle_seconds()
         if idle < 5:
             print("桌面 %.1f 秒前刚有过键鼠输入，自建索引阶段本次不执行。" % idle)
@@ -697,6 +730,11 @@ def main():
     if len(sys.argv) != 2:
         print(__doc__)
         return 2
+    blocker = desktop_blocker()
+    if blocker:
+        print("%s：热键不会投递、窗口也拿不到前台，前台相关步骤无法验证，本次不执行。" % blocker)
+        print("解锁桌面（并退出屏保）后重新运行即可。")
+        return 3
     if not u.FindWindowW(EVERYTHING_CLASS, None):
         print("Everything 客户端没有在当前登录会话里运行（找不到窗口类 %s）；第 5、6 项无法验证，本次不执行。" % EVERYTHING_CLASS)
         print("启动 Everything（安装目录下的 Everything.exe -startup）后重新运行即可。")
@@ -730,7 +768,9 @@ def main():
     print("合计 %d 项，失败 %d 项" % (len(results), len(failed)))
     if failed:
         return 1
-    return 2 if 2 in (code, builtin_code) else 0
+    # 两阶段都没跑（桌面被占用 / 锁屏 / Everything 没运行）时不能报成功。
+    skipped = [c for c in (code, builtin_code) if c in (2, 3)]
+    return max(skipped) if skipped else 0
 
 
 if __name__ == "__main__":
