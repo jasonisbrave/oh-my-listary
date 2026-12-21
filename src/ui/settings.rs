@@ -21,23 +21,24 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_FOCUS, ODS_SELECTED, SetScrollInfo};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MONITOR_DPI_TYPE};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, SetFocus, VK_CONTROL, VK_ESCAPE, VK_RETURN, VK_S,
+    GetKeyState, IsWindowEnabled, SetFocus, VK_CONTROL, VK_ESCAPE, VK_RETURN, VK_S, VK_SHIFT,
+    VK_TAB,
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, BM_GETCHECK, BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX, BS_OWNERDRAW,
     CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CBN_SELCHANGE, CBS_DROPDOWNLIST, CreateWindowExW,
-    DestroyWindow, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_WANTRETURN, GetClientRect,
-    GetDlgCtrlID, GetDlgItem, GetSystemMetrics, HMENU, IDC_ARROW, IsWindow, LoadCursorW,
-    RegisterClassExW, SB_BOTTOM, SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP, SB_THUMBPOSITION,
-    SB_THUMBTRACK, SB_TOP, SB_VERT, SCROLLINFO, SIF_PAGE, SIF_POS, SIF_RANGE, SM_CXSCREEN,
-    SM_CYSCREEN, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetForegroundWindow,
-    SetWindowPos, SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND,
-    WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DRAWITEM,
-    WM_ERASEBKGND, WM_GETTEXT, WM_GETTEXTLENGTH, WM_KEYDOWN, WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT,
-    WM_SETFONT, WM_SIZE, WM_VSCROLL, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
-    WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP,
-    WS_VSCROLL,
+    DestroyWindow, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_WANTRETURN, GWL_STYLE,
+    GetClientRect, GetDlgCtrlID, GetDlgItem, GetSystemMetrics, GetWindowLongPtrW, HMENU, IDC_ARROW,
+    IsWindow, LoadCursorW, RegisterClassExW, SB_BOTTOM, SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN,
+    SB_PAGEUP, SB_THUMBPOSITION, SB_THUMBTRACK, SB_TOP, SB_VERT, SCROLLINFO, SIF_PAGE, SIF_POS,
+    SIF_RANGE, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER,
+    SendMessageW, SetForegroundWindow, SetWindowPos, SetWindowTextW, ShowWindow, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX,
+    WM_CTLCOLORSTATIC, WM_DRAWITEM, WM_ERASEBKGND, WM_GETTEXT, WM_GETTEXTLENGTH, WM_KEYDOWN,
+    WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT, WM_SETFONT, WM_SIZE, WM_VSCROLL, WNDCLASSEXW,
+    WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_MINIMIZEBOX,
+    WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::{PCWSTR, w};
 
@@ -136,6 +137,69 @@ const HINT_ROOTS: i32 = 1331;
 const HINT_NAMES: i32 = 1332;
 const HINT_PATHS: i32 = 1333;
 const IDC_FOOTER_BACKGROUND: i32 = 1334;
+
+/// 文件中「自建索引」区域的全部控件（含索引状态与重建按钮）；模式为 `everything` 时整体隐藏。
+#[doc(hidden)]
+pub const BUILTIN_CONTROL_IDS: &[i32] = &[
+    SEC_BUILTIN,
+    LBL_BUILTIN_ROOTS,
+    IDC_BUILTIN_ROOTS,
+    ERR_BUILTIN_ROOTS,
+    HINT_ROOTS,
+    LBL_BUILTIN_EXCLUDE_NAMES,
+    IDC_BUILTIN_EXCLUDE_NAMES,
+    ERR_BUILTIN_EXCLUDE_NAMES,
+    HINT_NAMES,
+    LBL_BUILTIN_EXCLUDE_PATHS,
+    IDC_BUILTIN_EXCLUDE_PATHS,
+    ERR_BUILTIN_EXCLUDE_PATHS,
+    HINT_PATHS,
+    IDC_INDEX_STATUS,
+    IDC_REBUILD,
+];
+
+/// 带 `WS_TABSTOP` 的控件 id，按 Tab 顺序排列。
+#[doc(hidden)]
+pub const TAB_ORDER: &[i32] = &[
+    IDC_HOTKEY,
+    IDC_DOUBLE_CTRL,
+    IDC_DOUBLE_CTRL_MS,
+    IDC_WIDTH,
+    IDC_FONT_SIZE,
+    IDC_THEME,
+    IDC_MAX_RESULTS,
+    IDC_SHOW_PROCESS,
+    IDC_TOPMOST,
+    IDC_FILE_MODE,
+    IDC_FILE_MAX_RESULTS,
+    IDC_BUILTIN_ROOTS,
+    IDC_BUILTIN_EXCLUDE_NAMES,
+    IDC_BUILTIN_EXCLUDE_PATHS,
+    IDC_REBUILD,
+    IDC_SAVE,
+    IDC_CANCEL,
+];
+
+/// 给定按 Tab 顺序排列的可聚焦控件与当前焦点控件，返回下一个（`backward=true` 时为上一个）控件。
+///
+/// `controls` 应只包含可见、可用且带 `WS_TABSTOP` 的控件；为空时返回 `None`。
+/// 当前焦点不在列表中时，正向从第一个开始、反向从最后一个开始；首尾循环。
+#[doc(hidden)]
+#[must_use]
+pub fn next_tab_control(controls: &[i32], current: Option<i32>, backward: bool) -> Option<i32> {
+    if controls.is_empty() {
+        return None;
+    }
+    let len = controls.len();
+    let index = current.and_then(|id| controls.iter().position(|control| *control == id));
+    let next = match (index, backward) {
+        (Some(position), false) => (position + 1) % len,
+        (Some(position), true) => (position + len - 1) % len,
+        (None, false) => 0,
+        (None, true) => len - 1,
+    };
+    Some(controls[next])
+}
 
 const ERROR_FIELDS: &[(&str, i32, i32)] = &[
     ("hotkey", IDC_HOTKEY, ERR_HOTKEY),
@@ -514,6 +578,10 @@ unsafe extern "system" fn control_subclass(
                 close_window(parent);
                 return 0;
             }
+            if wparam.0 == VK_TAB.0 as usize {
+                focus_next_tab(parent, hwnd);
+                return 0;
+            }
             let ctrl_down = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
             if ctrl_down && wparam.0 == VK_S.0 as usize {
                 save(parent);
@@ -528,6 +596,39 @@ unsafe extern "system" fn control_subclass(
         }
         unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }.0
     }))
+}
+
+/// 当前可见、可用且带 `WS_TABSTOP` 的控件 id 列表（保持 [`TAB_ORDER`] 的顺序）。
+fn tab_controls(parent: HWND) -> Vec<i32> {
+    TAB_ORDER
+        .iter()
+        .copied()
+        .filter(|id| {
+            let control = dlg_item(parent, *id);
+            if control.is_invalid() {
+                return false;
+            }
+            // SAFETY: control 是有效窗口句柄；GWL_STYLE 只读取样式位。
+            let style = (unsafe { GetWindowLongPtrW(control, GWL_STYLE) }) as u32;
+            // SAFETY: control 是有效窗口句柄；IsWindowEnabled 只查询启用状态。
+            style & WS_VISIBLE.0 != 0
+                && style & WS_TABSTOP.0 != 0
+                && unsafe { IsWindowEnabled(control) }.as_bool()
+        })
+        .collect()
+}
+
+fn focus_next_tab(parent: HWND, current: HWND) {
+    let controls = tab_controls(parent);
+    let current_id = unsafe { GetDlgCtrlID(current) };
+    let backward = unsafe { GetKeyState(i32::from(VK_SHIFT.0)) } < 0;
+    let Some(next_id) = next_tab_control(&controls, Some(current_id), backward) else {
+        return;
+    };
+    let next = dlg_item(parent, next_id);
+    if !next.is_invalid() {
+        let _ = unsafe { SetFocus(Some(next)) };
+    }
 }
 
 fn save(hwnd: HWND) {
@@ -568,8 +669,26 @@ fn rebuild(hwnd: HWND) {
         return;
     };
     let hooks = cell.with(|state| state.hooks.clone());
-    (hooks.rebuild_index)();
+    let outcome =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (hooks.rebuild_index)()));
+    if let Err(payload) = outcome {
+        let message = format!("重建文件索引失败：{}", panic_message(payload.as_ref()));
+        cell.with(|state| *state.save_error.borrow_mut() = message.clone());
+        set_control_text(hwnd, IDC_SAVE_ERROR, &message);
+        relayout(hwnd);
+        return;
+    }
     refresh_status(hwnd);
+}
+
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(text) = payload.downcast_ref::<&str>() {
+        (*text).to_string()
+    } else if let Some(text) = payload.downcast_ref::<String>() {
+        text.clone()
+    } else {
+        "未知错误".into()
+    }
 }
 
 fn refresh_status(hwnd: HWND) {
@@ -1139,7 +1258,7 @@ fn relayout(hwnd: HWND) {
     );
     let content_height = placements
         .iter()
-        .filter(|item| !is_footer(item.id))
+        .filter(|item| item.visible && !is_footer(item.id))
         .map(|item| item.y + item.height)
         .max()
         .unwrap_or(0)
@@ -1194,6 +1313,7 @@ fn placements(
     mode: &str,
 ) -> Vec<Placement> {
     let s = |value| dpi::scale(value, dpi_value);
+    let show_builtin = mode != "everything";
     let margin = s(20);
     let label_width = s(136);
     let gap = s(12);
@@ -1203,7 +1323,7 @@ fn placements(
     let mut result = Vec::new();
     let mut y = s(16);
 
-    section(&mut result, &mut y, SEC_HOTKEY, margin, full_width, s);
+    section(&mut result, &mut y, SEC_HOTKEY, margin, full_width, s, true);
     row(
         &mut result,
         &mut y,
@@ -1241,7 +1361,15 @@ fn placements(
         s,
     );
 
-    section(&mut result, &mut y, SEC_APPEARANCE, margin, full_width, s);
+    section(
+        &mut result,
+        &mut y,
+        SEC_APPEARANCE,
+        margin,
+        full_width,
+        s,
+        true,
+    );
     row(
         &mut result,
         &mut y,
@@ -1305,7 +1433,7 @@ fn placements(
     );
     check_row(&mut result, &mut y, IDC_TOPMOST, input_x, input_width, s);
 
-    section(&mut result, &mut y, SEC_FILE, margin, full_width, s);
+    section(&mut result, &mut y, SEC_FILE, margin, full_width, s, true);
     row(
         &mut result,
         &mut y,
@@ -1334,7 +1462,15 @@ fn placements(
         input_width,
         s,
     );
-    section(&mut result, &mut y, SEC_BUILTIN, margin, full_width, s);
+    section(
+        &mut result,
+        &mut y,
+        SEC_BUILTIN,
+        margin,
+        full_width,
+        s,
+        show_builtin,
+    );
     list_row(
         &mut result,
         &mut y,
@@ -1349,6 +1485,7 @@ fn placements(
         input_x,
         input_width,
         s,
+        show_builtin,
     );
     list_row(
         &mut result,
@@ -1364,6 +1501,7 @@ fn placements(
         input_x,
         input_width,
         s,
+        show_builtin,
     );
     list_row(
         &mut result,
@@ -1379,6 +1517,7 @@ fn placements(
         input_x,
         input_width,
         s,
+        show_builtin,
     );
     let button_y = client_height - s(40);
     push(
@@ -1397,7 +1536,7 @@ fn placements(
         client_height - s(104),
         input_width,
         s(20),
-        true,
+        show_builtin,
     );
     push(
         &mut result,
@@ -1415,7 +1554,7 @@ fn placements(
         button_y,
         s(144),
         s(30),
-        mode != "everything",
+        show_builtin,
     );
     let button_width = s(88);
     push(
@@ -1499,7 +1638,12 @@ fn section(
     margin: i32,
     width: i32,
     s: impl Fn(i32) -> i32,
+    visible: bool,
 ) {
+    if !visible {
+        push(output, id, margin, *y, width, s(24), false);
+        return;
+    }
     *y += s(4);
     push(output, id, margin, *y, width, s(24), true);
     *y += s(30);
@@ -1532,13 +1676,21 @@ fn list_row(
     input_x: i32,
     input_width: i32,
     s: impl Fn(i32) -> i32,
+    visible: bool,
 ) {
+    if !visible {
+        push(output, label, margin, *y + s(3), label_width, s(22), false);
+        push(output, input, input_x, *y, input_width, s(54), false);
+        push(output, error, input_x, *y, input_width, s(18), false);
+        push(output, hint, input_x, *y, input_width, s(30), false);
+        return;
+    }
     push(output, label, margin, *y + s(3), label_width, s(22), true);
     push(output, input, input_x, *y, input_width, s(54), true);
     *y += s(58);
-    let visible = errors.contains_key(key)
+    let visible_error = errors.contains_key(key)
         || (key == "file_search_builtin_roots" && errors.contains_key("file_search_builtin"));
-    if visible {
+    if visible_error {
         push(output, error, input_x, *y, input_width, s(18), true);
         *y += s(20);
     } else {
