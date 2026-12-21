@@ -562,6 +562,7 @@ class Smoke:
         if idle < 5:
             print("桌面 %.1f 秒前刚有过键鼠输入，可能有人正在使用；为避免抢前台打断操作，本次不执行。" % idle)
             print("等桌面空闲（5 秒无输入）后重新运行即可。")
+            self.cleanup()
             return 2
         try:
             if not self.record("1 隔离实例启动", self.start(), "控制窗口=%s 面板=%s" % (self.control, self.palette)):
@@ -588,6 +589,7 @@ class Smoke:
         idle = idle_seconds()
         if idle < 5:
             print("桌面 %.1f 秒前刚有过键鼠输入，自建索引阶段本次不执行。" % idle)
+            self.cleanup()
             return 2
         try:
             # 第一阶段结束时已清理 locate 目录；这里重建，并放入启动前就存在的文件。
