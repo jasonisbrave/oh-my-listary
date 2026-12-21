@@ -14,8 +14,9 @@ use windows::Win32::Graphics::Gdi::{
     BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, CreateSolidBrush,
     DEFAULT_CHARSET, DT_CENTER, DT_SINGLELINE, DT_VCENTER, DrawFocusRect, DrawTextW, EndPaint,
     FF_SWISS, FW_BOLD, FW_NORMAL, FillRect, GetMonitorInfoW, HBRUSH, HDC, HFONT, HGDIOBJ,
-    MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromWindow, OPAQUE, OUT_DEFAULT_PRECIS,
-    PAINTSTRUCT, SelectObject, SetBkColor, SetBkMode, SetTextColor, TRANSPARENT,
+    InvalidateRect, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromWindow, OPAQUE,
+    OUT_DEFAULT_PRECIS, PAINTSTRUCT, SelectObject, SetBkColor, SetBkMode, SetTextColor,
+    TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_FOCUS, ODS_SELECTED, SetScrollInfo};
@@ -28,17 +29,18 @@ use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindow
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, BM_GETCHECK, BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX, BS_OWNERDRAW,
     CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CBN_SELCHANGE, CBS_DROPDOWNLIST, CreateWindowExW,
-    DestroyWindow, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_WANTRETURN, GWL_STYLE,
-    GetClientRect, GetDlgCtrlID, GetDlgItem, GetSystemMetrics, GetWindowLongPtrW, HMENU, IDC_ARROW,
-    IsWindow, LoadCursorW, RegisterClassExW, SB_BOTTOM, SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN,
-    SB_PAGEUP, SB_THUMBPOSITION, SB_THUMBTRACK, SB_TOP, SB_VERT, SCROLLINFO, SIF_PAGE, SIF_POS,
-    SIF_RANGE, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER,
-    SendMessageW, SetForegroundWindow, SetWindowPos, SetWindowTextW, ShowWindow, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX,
-    WM_CTLCOLORSTATIC, WM_DRAWITEM, WM_ERASEBKGND, WM_GETTEXT, WM_GETTEXTLENGTH, WM_KEYDOWN,
-    WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT, WM_SETFONT, WM_SIZE, WM_VSCROLL, WNDCLASSEXW,
-    WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_MINIMIZEBOX,
-    WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    DestroyWindow, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_WANTRETURN, GW_CHILD,
+    GW_HWNDNEXT, GWL_STYLE, GetClientRect, GetDlgCtrlID, GetDlgItem, GetSystemMetrics, GetWindow,
+    GetWindowLongPtrW, HMENU, IDC_ARROW, IsWindow, LoadCursorW, RegisterClassExW, SB_BOTTOM,
+    SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP, SB_THUMBPOSITION, SB_THUMBTRACK, SB_TOP,
+    SB_VERT, SCROLLINFO, SIF_PAGE, SIF_POS, SIF_RANGE, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOW,
+    SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetWindowPos, SetWindowTextW,
+    ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN,
+    WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DPICHANGED, WM_DRAWITEM,
+    WM_ERASEBKGND, WM_GETTEXT, WM_GETTEXTLENGTH, WM_KEYDOWN, WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT,
+    WM_SETFONT, WM_SIZE, WM_VSCROLL, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
+    WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP,
+    WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::{PCWSTR, w};
 
@@ -368,7 +370,7 @@ impl SettingsDialog {
         .map_err(|e| format!("创建设置窗口失败：{e}"))?;
 
         drop(msg::install_state(hwnd.0 as isize, state));
-        if let Err(reason) = create_controls(hwnd, HINSTANCE(instance.0), config, dpi) {
+        if let Err(reason) = create_controls(hwnd, HINSTANCE(instance.0), config) {
             unsafe { DestroyWindow(hwnd) }.ok();
             return Err(reason);
         }
@@ -387,6 +389,18 @@ impl SettingsDialog {
     #[must_use]
     pub fn hwnd(&self) -> isize {
         self.hwnd.get()
+    }
+
+    /// 窗口当前记录的 DPI，仅供测试断言使用。
+    #[doc(hidden)]
+    #[must_use]
+    pub fn dpi(&self) -> u32 {
+        let raw = self.hwnd.get();
+        if raw == 0 {
+            return 96;
+        }
+        let hwnd = HWND(raw as *mut c_void);
+        window_state(hwnd).map_or(96, |cell| cell.with(|state| state.dpi))
     }
 
     #[must_use]
@@ -481,6 +495,10 @@ unsafe extern "system" fn wnd_proc(
                 }
                 WM_CLOSE => {
                     close_window(hwnd);
+                    LRESULT(0)
+                }
+                WM_DPICHANGED => {
+                    apply_dpi_change(hwnd, cell, wparam_raw, lparam_raw);
                     LRESULT(0)
                 }
                 WM_SIZE | WM_VSCROLL | WM_MOUSEWHEEL => {
@@ -892,18 +910,11 @@ fn combo_selection(hwnd: HWND, id: i32) -> isize {
     unsafe { SendMessageW(control, CB_GETCURSEL, None, None) }.0
 }
 
-fn create_controls(
-    hwnd: HWND,
-    instance: HINSTANCE,
-    config: &Config,
-    dpi_value: u32,
-) -> Result<(), String> {
-    let _ = dpi_value;
-
-    static_text(hwnd, instance, SEC_HOTKEY, "热键", true)?;
-    static_text(hwnd, instance, LBL_HOTKEY, "热键组合", false)?;
+fn create_controls(hwnd: HWND, instance: HINSTANCE, config: &Config) -> Result<(), String> {
+    static_text(hwnd, instance, SEC_HOTKEY, "热键")?;
+    static_text(hwnd, instance, LBL_HOTKEY, "热键组合")?;
     edit(hwnd, instance, IDC_HOTKEY, &config.hotkey, false)?;
-    static_text(hwnd, instance, ERR_HOTKEY, "", false)?;
+    static_text(hwnd, instance, ERR_HOTKEY, "")?;
     check(
         hwnd,
         instance,
@@ -911,13 +922,7 @@ fn create_controls(
         "双击 Ctrl 唤出",
         config.double_ctrl,
     )?;
-    static_text(
-        hwnd,
-        instance,
-        LBL_DOUBLE_CTRL_MS,
-        "双击间隔（毫秒）",
-        false,
-    )?;
+    static_text(hwnd, instance, LBL_DOUBLE_CTRL_MS, "双击间隔（毫秒）")?;
     edit(
         hwnd,
         instance,
@@ -925,13 +930,13 @@ fn create_controls(
         &config.double_ctrl_ms.to_string(),
         false,
     )?;
-    static_text(hwnd, instance, ERR_DOUBLE_CTRL_MS, "", false)?;
+    static_text(hwnd, instance, ERR_DOUBLE_CTRL_MS, "")?;
 
-    static_text(hwnd, instance, SEC_APPEARANCE, "外观", true)?;
-    static_text(hwnd, instance, LBL_WIDTH, "面板宽度", false)?;
+    static_text(hwnd, instance, SEC_APPEARANCE, "外观")?;
+    static_text(hwnd, instance, LBL_WIDTH, "面板宽度")?;
     edit(hwnd, instance, IDC_WIDTH, &config.width.to_string(), false)?;
-    static_text(hwnd, instance, ERR_WIDTH, "", false)?;
-    static_text(hwnd, instance, LBL_FONT_SIZE, "字体大小", false)?;
+    static_text(hwnd, instance, ERR_WIDTH, "")?;
+    static_text(hwnd, instance, LBL_FONT_SIZE, "字体大小")?;
     edit(
         hwnd,
         instance,
@@ -939,10 +944,10 @@ fn create_controls(
         &config.font_size.to_string(),
         false,
     )?;
-    static_text(hwnd, instance, ERR_FONT_SIZE, "", false)?;
-    static_text(hwnd, instance, LBL_THEME, "主题", false)?;
+    static_text(hwnd, instance, ERR_FONT_SIZE, "")?;
+    static_text(hwnd, instance, LBL_THEME, "主题")?;
     combo(hwnd, instance, IDC_THEME, &["dark", "light"], &config.theme)?;
-    static_text(hwnd, instance, LBL_MAX_RESULTS, "最多结果数", false)?;
+    static_text(hwnd, instance, LBL_MAX_RESULTS, "最多结果数")?;
     edit(
         hwnd,
         instance,
@@ -950,7 +955,7 @@ fn create_controls(
         &config.max_results.to_string(),
         false,
     )?;
-    static_text(hwnd, instance, ERR_MAX_RESULTS, "", false)?;
+    static_text(hwnd, instance, ERR_MAX_RESULTS, "")?;
     check(
         hwnd,
         instance,
@@ -960,8 +965,8 @@ fn create_controls(
     )?;
     check(hwnd, instance, IDC_TOPMOST, "窗口置顶", config.topmost)?;
 
-    static_text(hwnd, instance, SEC_FILE, "文件搜索", true)?;
-    static_text(hwnd, instance, LBL_FILE_MODE, "搜索模式", false)?;
+    static_text(hwnd, instance, SEC_FILE, "文件搜索")?;
+    static_text(hwnd, instance, LBL_FILE_MODE, "搜索模式")?;
     combo(
         hwnd,
         instance,
@@ -969,8 +974,8 @@ fn create_controls(
         &["auto", "everything", "builtin"],
         &config.file_search.mode,
     )?;
-    static_text(hwnd, instance, ERR_FILE_MODE, "", false)?;
-    static_text(hwnd, instance, LBL_FILE_MAX_RESULTS, "最多显示条数", false)?;
+    static_text(hwnd, instance, ERR_FILE_MODE, "")?;
+    static_text(hwnd, instance, LBL_FILE_MAX_RESULTS, "最多显示条数")?;
     edit(
         hwnd,
         instance,
@@ -978,10 +983,10 @@ fn create_controls(
         &config.file_search.max_results.to_string(),
         false,
     )?;
-    static_text(hwnd, instance, ERR_FILE_MAX_RESULTS, "", false)?;
+    static_text(hwnd, instance, ERR_FILE_MAX_RESULTS, "")?;
 
-    static_text(hwnd, instance, SEC_BUILTIN, "自建索引", true)?;
-    static_text(hwnd, instance, LBL_BUILTIN_ROOTS, "索引范围", false)?;
+    static_text(hwnd, instance, SEC_BUILTIN, "自建索引")?;
+    static_text(hwnd, instance, LBL_BUILTIN_ROOTS, "索引范围")?;
     edit(
         hwnd,
         instance,
@@ -989,21 +994,14 @@ fn create_controls(
         &config.file_search.builtin.roots.join("\r\n"),
         true,
     )?;
-    static_text(hwnd, instance, ERR_BUILTIN_ROOTS, "", false)?;
+    static_text(hwnd, instance, ERR_BUILTIN_ROOTS, "")?;
     static_text(
         hwnd,
         instance,
         HINT_ROOTS,
         "每行一个目录；留空 = 所有本地固定磁盘",
-        false,
     )?;
-    static_text(
-        hwnd,
-        instance,
-        LBL_BUILTIN_EXCLUDE_NAMES,
-        "排除目录名",
-        false,
-    )?;
+    static_text(hwnd, instance, LBL_BUILTIN_EXCLUDE_NAMES, "排除目录名")?;
     edit(
         hwnd,
         instance,
@@ -1011,15 +1009,14 @@ fn create_controls(
         &config.file_search.builtin.exclude_names.join("\r\n"),
         true,
     )?;
-    static_text(hwnd, instance, ERR_BUILTIN_EXCLUDE_NAMES, "", false)?;
+    static_text(hwnd, instance, ERR_BUILTIN_EXCLUDE_NAMES, "")?;
     static_text(
         hwnd,
         instance,
         HINT_NAMES,
         "每行一个名称，不区分大小写；命中后整棵子树不索引",
-        false,
     )?;
-    static_text(hwnd, instance, LBL_BUILTIN_EXCLUDE_PATHS, "排除路径", false)?;
+    static_text(hwnd, instance, LBL_BUILTIN_EXCLUDE_PATHS, "排除路径")?;
     edit(
         hwnd,
         instance,
@@ -1027,18 +1024,17 @@ fn create_controls(
         &config.file_search.builtin.exclude_paths.join("\r\n"),
         true,
     )?;
-    static_text(hwnd, instance, ERR_BUILTIN_EXCLUDE_PATHS, "", false)?;
+    static_text(hwnd, instance, ERR_BUILTIN_EXCLUDE_PATHS, "")?;
     static_text(
         hwnd,
         instance,
         HINT_PATHS,
         "每行一个路径；支持 %ENV% 环境变量",
-        false,
     )?;
-    static_text(hwnd, instance, IDC_FOOTER_BACKGROUND, "", false)?;
-    static_text(hwnd, instance, IDC_INDEX_STATUS, "", false)?;
+    static_text(hwnd, instance, IDC_FOOTER_BACKGROUND, "")?;
+    static_text(hwnd, instance, IDC_INDEX_STATUS, "")?;
     button(hwnd, instance, IDC_REBUILD, "重建文件索引")?;
-    static_text(hwnd, instance, IDC_SAVE_ERROR, "", false)?;
+    static_text(hwnd, instance, IDC_SAVE_ERROR, "")?;
     button(hwnd, instance, IDC_SAVE, "保存")?;
     button(hwnd, instance, IDC_CANCEL, "取消")?;
     Ok(())
@@ -1073,13 +1069,34 @@ fn create_control(
     .map_err(|e| format!("创建设置控件 {id} 失败：{e}"))
 }
 
-fn finish_control(hwnd: HWND, control: HWND, id: i32, section: bool, hint: bool) {
-    let font = if section {
-        font_for(hwnd, true)
-    } else if hint {
-        hint_font_for(hwnd)
+fn font_role(id: i32) -> FontRole {
+    if matches!(id, SEC_HOTKEY | SEC_APPEARANCE | SEC_FILE | SEC_BUILTIN) {
+        FontRole::Section
+    } else if matches!(id, HINT_ROOTS | HINT_NAMES | HINT_PATHS | IDC_INDEX_STATUS) {
+        FontRole::Hint
     } else {
-        font_for(hwnd, false)
+        FontRole::Normal
+    }
+}
+
+enum FontRole {
+    Normal,
+    Section,
+    Hint,
+}
+
+#[derive(Clone, Copy)]
+struct FontSet {
+    normal: HFONT,
+    section: HFONT,
+    hint: HFONT,
+}
+
+fn finish_control(hwnd: HWND, control: HWND, id: i32) {
+    let font = match font_role(id) {
+        FontRole::Section => font_for(hwnd, true),
+        FontRole::Hint => hint_font_for(hwnd),
+        FontRole::Normal => font_for(hwnd, false),
     };
     unsafe {
         SendMessageW(
@@ -1092,21 +1109,9 @@ fn finish_control(hwnd: HWND, control: HWND, id: i32, section: bool, hint: bool)
     let _ = unsafe { SetWindowSubclass(control, Some(control_subclass), id as usize, 0) };
 }
 
-fn static_text(
-    hwnd: HWND,
-    instance: HINSTANCE,
-    id: i32,
-    text: &str,
-    section: bool,
-) -> Result<(), String> {
+fn static_text(hwnd: HWND, instance: HINSTANCE, id: i32, text: &str) -> Result<(), String> {
     let control = create_control(hwnd, instance, w!("STATIC"), text, WS_CHILD.0, 0, id)?;
-    finish_control(
-        hwnd,
-        control,
-        id,
-        section,
-        matches!(id, HINT_ROOTS | HINT_NAMES | HINT_PATHS | IDC_INDEX_STATUS),
-    );
+    finish_control(hwnd, control, id);
     Ok(())
 }
 
@@ -1133,7 +1138,7 @@ fn edit(
         WS_EX_CLIENTEDGE.0,
         id,
     )?;
-    finish_control(hwnd, control, id, false, false);
+    finish_control(hwnd, control, id);
     Ok(())
 }
 
@@ -1153,7 +1158,7 @@ fn check(
         0,
         id,
     )?;
-    finish_control(hwnd, control, id, false, false);
+    finish_control(hwnd, control, id);
     unsafe {
         SendMessageW(
             control,
@@ -1181,7 +1186,7 @@ fn combo(
         0,
         id,
     )?;
-    finish_control(hwnd, control, id, false, false);
+    finish_control(hwnd, control, id);
     let mut selection = 0;
     for (index, item) in items.iter().enumerate() {
         let item_wide = wide(item);
@@ -1211,7 +1216,7 @@ fn button(hwnd: HWND, instance: HINSTANCE, id: i32, text: &str) -> Result<(), St
         0,
         id,
     )?;
-    finish_control(hwnd, control, id, false, false);
+    finish_control(hwnd, control, id);
     Ok(())
 }
 
@@ -1907,6 +1912,117 @@ fn initial_window_rect(owner: HWND, dpi_value: u32) -> (i32, i32, i32, i32) {
 
 fn window_state(hwnd: HWND) -> Option<Rc<StateCell<State>>> {
     msg::state_cell(hwnd.0 as isize)
+}
+
+/// 从 `WM_DPICHANGED` 的 `wParam` 低 16 位取出新 DPI。
+#[doc(hidden)]
+#[must_use]
+pub fn dpi_from_wparam(wparam: usize) -> u32 {
+    (wparam & 0xffff) as u32
+}
+
+fn send_fonts_to_children(hwnd: HWND, fonts: FontSet) {
+    let mut child = unsafe { GetWindow(hwnd, GW_CHILD) }.unwrap_or_default();
+    while !child.is_invalid() {
+        let id = unsafe { GetDlgCtrlID(child) };
+        let font = match font_role(id) {
+            FontRole::Normal => fonts.normal,
+            FontRole::Section => fonts.section,
+            FontRole::Hint => fonts.hint,
+        };
+        unsafe {
+            SendMessageW(
+                child,
+                WM_SETFONT,
+                Some(WPARAM(font.0 as usize)),
+                Some(LPARAM(1)),
+            )
+        };
+        child = unsafe { GetWindow(child, GW_HWNDNEXT) }.unwrap_or_default();
+    }
+}
+
+fn repaint_window(hwnd: HWND) {
+    unsafe {
+        let _ = InvalidateRect(Some(hwnd), None, true);
+    }
+}
+
+fn apply_dpi_change(hwnd: HWND, cell: &StateCell<State>, wparam_raw: usize, lparam_raw: isize) {
+    let new_dpi = dpi_from_wparam(wparam_raw);
+    let old_dpi = cell.with(|state| state.dpi);
+    if new_dpi == 0 || new_dpi == old_dpi {
+        return;
+    }
+
+    // 先在借用外按新 DPI 创建整套字体；任一失败则保持原状。
+    let (normal, section, hint) = match (
+        create_font(new_dpi, 10, false),
+        create_font(new_dpi, 11, true),
+        create_font(new_dpi, 9, false),
+    ) {
+        (Ok(normal), Ok(section), Ok(hint)) => (normal, section, hint),
+        (normal, section, hint) => {
+            let reasons: Vec<String> = [normal, section, hint]
+                .into_iter()
+                .filter_map(Result::err)
+                .collect();
+            crate::logging::warn(&format!(
+                "设置窗口切换到 {new_dpi} DPI 时创建字体失败，保持原布局：{}",
+                reasons.join("；")
+            ));
+            return;
+        }
+    };
+
+    // 先把新字体发给所有子控件，旧字体此时仍由 State 持有、绘制安全。
+    let fonts = FontSet {
+        normal: HFONT(normal.raw() as *mut c_void),
+        section: HFONT(section.raw() as *mut c_void),
+        hint: HFONT(hint.raw() as *mut c_void),
+    };
+    send_fonts_to_children(hwnd, fonts);
+
+    // 短借用：换入新字体并带出旧字体，借用结束后再删除旧字体。
+    let (old_normal, old_section, old_hint) = cell.with(|state| {
+        (
+            std::mem::replace(&mut state.normal_font, normal),
+            std::mem::replace(&mut state.section_font, section),
+            std::mem::replace(&mut state.hint_font, hint),
+        )
+    });
+    drop(old_normal);
+    drop(old_section);
+    drop(old_hint);
+
+    // 短借用：记录新 DPI。
+    cell.with(|state| state.dpi = new_dpi);
+
+    // 按系统建议矩形调整窗口大小：不改 Z 序、不激活。
+    if lparam_raw != 0 {
+        // SAFETY: WM_DPICHANGED 的 lParam 指向系统提供的 RECT；在消息处理期间立即按值复制。
+        let suggested = unsafe { *(lparam_raw as *const RECT) };
+        let width = (suggested.right - suggested.left).max(1);
+        let height = (suggested.bottom - suggested.top).max(1);
+        // SAFETY: hwnd 是有效的设置窗口句柄；SWP_NOZORDER | SWP_NOACTIVATE 保持 Z 序且不激活。
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                None,
+                suggested.left,
+                suggested.top,
+                width,
+                height,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+        }
+        .ok();
+    }
+
+    // 滚动位置归零后按新 DPI 重排，最后整窗重绘。
+    cell.with(|state| state.scroll_y.set(0));
+    relayout(hwnd);
+    repaint_window(hwnd);
 }
 
 fn dlg_item(hwnd: HWND, id: i32) -> HWND {
