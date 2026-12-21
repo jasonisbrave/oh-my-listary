@@ -16,6 +16,7 @@
 import ctypes
 import json
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -387,8 +388,20 @@ class Smoke:
         return self.record("3 冷门热键唤出面板并拿到前台与输入焦点", ok,
                            "" if ok else "3 秒内面板没有成为带输入焦点的前台窗口")
 
+    def listed_hwnds(self):
+        """应用自己的窗口列表里出现的句柄（`oml list` 的输出）；拿不到列表时返回 None，表示不过滤。"""
+        listed = self.cli_run("list")
+        if listed.returncode != 0:
+            return None
+        found = set(int(value) for value in re.findall(r"hwnd=(\d+)", listed.stdout))
+        return found or None
+
     def pick_target(self):
-        """挑一个标题首词在所有可见窗口里唯一的窗口，返回 (句柄, 首词, 标题)；挑不到返回 None。"""
+        """挑一个标题首词在所有可见窗口里唯一、并且应用自己也会列出的窗口，返回 (句柄, 首词, 标题)。
+
+        挑不到返回 None。悬浮球、托盘预览这类可见的工具窗口应用按设计不列出，拿它当目标什么都测不出来。
+        """
+        listed = self.listed_hwnds()
         candidates = []
         self_pid = os.getpid()
         for hwnd in top_windows():
@@ -400,6 +413,8 @@ class Smoke:
             if len(text) >= 4 and hwnd != u.GetForegroundWindow():
                 candidates.append((hwnd, text))
         for hwnd, text in candidates:
+            if listed is not None and hwnd not in listed:
+                continue
             word = text.split(" ")[0].split("—")[0].strip()
             if len(word) >= 2 and sum(1 for _, t in candidates if word in t) == 1:
                 return hwnd, word, text
@@ -487,7 +502,9 @@ class Smoke:
         foreground = wait_for(lambda: u.GetForegroundWindow() if u.GetForegroundWindow() == target_hwnd else None, 3)
         hidden = not u.IsWindowVisible(self.palette)
         ok = foreground is not None and hidden
-        return self.record("7 Enter 切换到匹配窗口", ok, "目标「%s」" % text[:40])
+        detail = "" if ok else "目标「%s」(class %s)：切到目标=%s 面板隐藏=%s 实际前台=%r" % (
+            text[:40], class_name(target_hwnd), foreground is not None, hidden, title(u.GetForegroundWindow())[:40])
+        return self.record("7 Enter 切换到匹配窗口", ok, detail)
 
     def step_tray(self):
         u.PostMessageW(self.control, WM_APP_TRAY, 0, WM_LBUTTONUP)
@@ -755,6 +772,11 @@ def main():
     print("等待 Everything 收录定位用的临时文件…")
     time.sleep(3)
     code = smoke.run()
+
+    # 第一阶段自己注入的按键也算「最近有输入」；等它过去再跑第二阶段，最多等 15 秒。
+    deadline = time.time() + 15
+    while idle_seconds() < 5 and time.time() < deadline:
+        time.sleep(0.5)
 
     # 第二阶段：自建索引模式，索引范围只有 locate 目录（Everything 完全不参与）。
     builtin = Smoke(exe)
