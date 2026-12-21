@@ -97,33 +97,59 @@ if (-not (Test-Path -LiteralPath $distDir)) {
 }
 $zipName = "oml-$version-win-x64.zip"
 $zipPath = Join-Path $distDir $zipName
+# Compress-Archive appends .zip when the destination does not end with it, so the
+# temporary archive name ends with .zip. The archive is only moved over $zipPath
+# after it has been verified, so an existing good zip survives any failure.
+$tempZipPath = Join-Path $distDir "oml-$version-win-x64.partial.zip"
 $stagingDir = Join-Path ([System.IO.Path]::GetTempPath()) ("oml-package-" + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $stagingDir | Out-Null
+$failure = $null
+$entryNames = @()
 try {
     foreach ($member in $members) {
         Copy-Item -LiteralPath $member.Source -Destination (Join-Path $stagingDir $member.Name)
     }
-    if (Test-Path -LiteralPath $zipPath) {
-        Remove-Item -LiteralPath $zipPath -Force
+    if (Test-Path -LiteralPath $tempZipPath) {
+        Remove-Item -LiteralPath $tempZipPath -Force
     }
-    Compress-Archive -Path (Join-Path $stagingDir '*') -DestinationPath $zipPath -CompressionLevel Optimal
+    Compress-Archive -Path (Join-Path $stagingDir '*') -DestinationPath $tempZipPath -CompressionLevel Optimal
+
+    if (-not (Test-Path -LiteralPath $tempZipPath -PathType Leaf)) {
+        $failure = "archive was not created: $tempZipPath"
+    } else {
+        $archive = [System.IO.Compression.ZipFile]::OpenRead($tempZipPath)
+        try {
+            $entryNames = @($archive.Entries | ForEach-Object { $_.FullName } | Sort-Object)
+        } finally {
+            $archive.Dispose()
+        }
+        if ($entryNames.Count -ne $members.Count) {
+            $failure = "archive has $($entryNames.Count) entries, expected $($members.Count)"
+        } else {
+            foreach ($member in $members) {
+                if ($entryNames -notcontains $member.Name) {
+                    $failure = "archive is missing $($member.Name)"
+                    break
+                }
+            }
+        }
+    }
+    if ($null -eq $failure) {
+        Move-Item -LiteralPath $tempZipPath -Destination $zipPath -Force
+        $tempZipPath = $null
+    }
 } finally {
-    Remove-Item -LiteralPath $stagingDir -Recurse -Force
+    Remove-Item -LiteralPath $stagingDir -Recurse -Force -ErrorAction SilentlyContinue
+    if ($null -ne $tempZipPath -and (Test-Path -LiteralPath $tempZipPath)) {
+        Remove-Item -LiteralPath $tempZipPath -Force -ErrorAction SilentlyContinue
+    }
+}
+if ($null -ne $failure) {
+    Fail $failure
 }
 
 if (-not (Test-Path -LiteralPath $zipPath -PathType Leaf)) {
     Fail "archive was not created: $zipPath"
-}
-
-# Report contents and checksums.
-$archive = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
-try {
-    $entryNames = @($archive.Entries | ForEach-Object { $_.FullName } | Sort-Object)
-} finally {
-    $archive.Dispose()
-}
-if ($entryNames.Count -ne $members.Count) {
-    Fail "archive has $($entryNames.Count) entries, expected $($members.Count)"
 }
 
 Write-Host ''
@@ -131,9 +157,6 @@ Write-Host "Package: $zipPath"
 Write-Host 'Contents:'
 $fileHashes = @()
 foreach ($member in $members) {
-    if ($entryNames -notcontains $member.Name) {
-        Fail "archive is missing $($member.Name)"
-    }
     $hash = (Get-FileHash -LiteralPath $member.Source -Algorithm SHA256).Hash
     $fileHashes += [pscustomobject]@{ Name = $member.Name; Sha256 = $hash }
 }

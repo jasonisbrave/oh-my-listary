@@ -116,6 +116,10 @@ fn dpi_change_relayouts_like_direct_open() {
     assert_eq!(direct.dpi(), 144);
     let suggested = window_rect(&direct);
     let direct_children = child_rects(&direct);
+    assert!(
+        !direct_children.is_empty(),
+        "直接 144 DPI 窗口中未枚举到任何子控件，无法比较布局"
+    );
 
     let dialog =
         settings::SettingsDialog::open_for_visual_test(0, &config(), SettingsHooks::noop(), 96)
@@ -184,6 +188,11 @@ fn dpi_change_relayouts_like_direct_open() {
     for line in &mismatches {
         println!("不一致：{line}");
     }
+    assert_eq!(
+        checked,
+        direct_children.len(),
+        "应逐个比对直接 144 窗口中的全部子控件"
+    );
     assert!(
         mismatches.is_empty(),
         "子控件矩形与直接 144 DPI 打开不一致：{}",
@@ -363,10 +372,17 @@ mod visual {
             direct_path.display(),
             changed_path.display()
         );
-        println!(
-            "颜色统计：直接 144 = {:?}，合成 144 = {:?}",
-            color_stats(&direct_pixels),
-            color_stats(&changed_pixels)
+        let direct_stats = color_stats(&direct_pixels);
+        let changed_stats = color_stats(&changed_pixels);
+        println!("颜色统计：直接 144 = {direct_stats:?}，合成 144 = {changed_stats:?}");
+        // PrintWindow 可能返回 true 却抓到全黑/空白图；两张图都空白时 diff_pixels == 0 会空通过。
+        assert!(
+            direct_stats.1 > 1000 && direct_stats.0 > 4,
+            "直接 144 快照疑似空白或抓取失败（颜色数, 非背景像素数）={direct_stats:?}"
+        );
+        assert!(
+            changed_stats.1 > 1000 && changed_stats.0 > 4,
+            "合成 144 快照疑似空白或抓取失败（颜色数, 非背景像素数）={changed_stats:?}"
         );
 
         let mut diff_pixels = 0_usize;
