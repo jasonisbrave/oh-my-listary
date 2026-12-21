@@ -7,9 +7,11 @@ use oml::ui::settings::{self, SettingsHooks};
 use serde_json::json;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Controls::{BST_CHECKED, BST_UNCHECKED};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus, VK_ESCAPE, VK_TAB};
 use windows::Win32::UI::WindowsAndMessaging::{
-    BM_GETCHECK, BM_SETCHECK, CB_GETCURSEL, CB_SETCURSEL, GWL_STYLE, GetDlgItem, GetWindowLongW,
-    SendMessageW, WM_COMMAND, WM_GETTEXT, WM_GETTEXTLENGTH, WS_VISIBLE,
+    BM_GETCHECK, BM_SETCHECK, CB_GETCURSEL, CB_SETCURSEL, GWL_STYLE, GetDlgCtrlID, GetDlgItem,
+    GetScrollInfo, GetWindowLongW, SB_VERT, SCROLLINFO, SIF_RANGE, SendMessageW, WM_COMMAND,
+    WM_GETTEXT, WM_GETTEXTLENGTH, WM_KEYDOWN, WS_VISIBLE,
 };
 
 #[derive(Default)]
@@ -287,6 +289,223 @@ fn cancel_closes_without_saving() {
     click(&dialog, settings::IDC_CANCEL);
     assert!(!dialog.is_open());
     assert!(recorder.saves.lock().unwrap().is_empty());
+}
+
+fn press_key(dialog: &settings::SettingsDialog, id: i32, virtual_key: u16) {
+    unsafe {
+        SendMessageW(
+            item(dialog, id),
+            WM_KEYDOWN,
+            Some(WPARAM(virtual_key as usize)),
+            Some(LPARAM(0)),
+        )
+    };
+}
+
+fn focused_id() -> i32 {
+    let focus = unsafe { GetFocus() };
+    assert!(!focus.is_invalid(), "应有获得焦点的控件");
+    unsafe { GetDlgCtrlID(focus) }
+}
+
+fn scroll_max(dialog: &settings::SettingsDialog) -> i32 {
+    let mut info = SCROLLINFO {
+        cbSize: size_of::<SCROLLINFO>() as u32,
+        fMask: SIF_RANGE,
+        ..Default::default()
+    };
+    let _ = unsafe {
+        GetScrollInfo(
+            HWND(dialog.hwnd() as *mut std::ffi::c_void),
+            SB_VERT,
+            &mut info,
+        )
+    };
+    info.nMax
+}
+
+const TAB_ORDER_EXPECTED: &[i32] = &[
+    settings::IDC_HOTKEY,
+    settings::IDC_DOUBLE_CTRL,
+    settings::IDC_DOUBLE_CTRL_MS,
+    settings::IDC_WIDTH,
+    settings::IDC_FONT_SIZE,
+    settings::IDC_THEME,
+    settings::IDC_MAX_RESULTS,
+    settings::IDC_SHOW_PROCESS,
+    settings::IDC_TOPMOST,
+    settings::IDC_FILE_MODE,
+    settings::IDC_FILE_MAX_RESULTS,
+    settings::IDC_BUILTIN_ROOTS,
+    settings::IDC_BUILTIN_EXCLUDE_NAMES,
+    settings::IDC_BUILTIN_EXCLUDE_PATHS,
+    settings::IDC_REBUILD,
+    settings::IDC_SAVE,
+    settings::IDC_CANCEL,
+];
+
+#[test]
+fn next_tab_control_moves_forward_backward_and_wraps() {
+    let controls = [10, 20, 30];
+    assert_eq!(
+        settings::next_tab_control(&controls, Some(10), false),
+        Some(20)
+    );
+    assert_eq!(
+        settings::next_tab_control(&controls, Some(30), false),
+        Some(10)
+    );
+    assert_eq!(
+        settings::next_tab_control(&controls, Some(10), true),
+        Some(30)
+    );
+    assert_eq!(
+        settings::next_tab_control(&controls, Some(30), true),
+        Some(20)
+    );
+    assert_eq!(settings::next_tab_control(&controls, None, false), Some(10));
+    assert_eq!(settings::next_tab_control(&controls, None, true), Some(30));
+    assert_eq!(
+        settings::next_tab_control(&controls, Some(99), false),
+        Some(10)
+    );
+    assert_eq!(
+        settings::next_tab_control(&controls, Some(99), true),
+        Some(30)
+    );
+    assert_eq!(settings::next_tab_control(&[], Some(10), false), None);
+}
+
+#[test]
+fn tab_navigation_cycles_all_controls_and_skips_hidden_builtin() {
+    let (hooks, _recorder) = hooks();
+    let dialog =
+        settings::SettingsDialog::open_with_visibility(0, &config(), hooks, false).unwrap();
+    for (index, &id) in TAB_ORDER_EXPECTED.iter().enumerate() {
+        let control = item(&dialog, id);
+        unsafe { SetFocus(Some(control)) }.unwrap();
+        assert_eq!(focused_id(), id, "焦点应能设到控件 {id}");
+        press_key(&dialog, id, VK_TAB.0);
+        let next = TAB_ORDER_EXPECTED[(index + 1) % TAB_ORDER_EXPECTED.len()];
+        assert_eq!(focused_id(), next, "控件 {id} 按 Tab 后应到 {next}");
+    }
+
+    // everything 模式隐藏 builtin 区域（含重建按钮），Tab 跳过直达「保存」。
+    select(&dialog, settings::IDC_FILE_MODE, 1);
+    let from = item(&dialog, settings::IDC_FILE_MAX_RESULTS);
+    unsafe { SetFocus(Some(from)) }.unwrap();
+    press_key(&dialog, settings::IDC_FILE_MAX_RESULTS, VK_TAB.0);
+    assert_eq!(focused_id(), settings::IDC_SAVE);
+    press_key(&dialog, settings::IDC_SAVE, VK_TAB.0);
+    assert_eq!(focused_id(), settings::IDC_CANCEL);
+    press_key(&dialog, settings::IDC_CANCEL, VK_TAB.0);
+    assert_eq!(focused_id(), settings::IDC_HOTKEY);
+
+    // 切回 builtin 模式后 builtin 控件重新进入 Tab 顺序。
+    select(&dialog, settings::IDC_FILE_MODE, 2);
+    let from = item(&dialog, settings::IDC_FILE_MAX_RESULTS);
+    unsafe { SetFocus(Some(from)) }.unwrap();
+    press_key(&dialog, settings::IDC_FILE_MAX_RESULTS, VK_TAB.0);
+    assert_eq!(focused_id(), settings::IDC_BUILTIN_ROOTS);
+}
+
+#[test]
+fn reverse_tab_order_skips_hidden_builtin_controls() {
+    let without_builtin: Vec<i32> = TAB_ORDER_EXPECTED
+        .iter()
+        .copied()
+        .filter(|id| {
+            !matches!(
+                *id,
+                settings::IDC_BUILTIN_ROOTS
+                    | settings::IDC_BUILTIN_EXCLUDE_NAMES
+                    | settings::IDC_BUILTIN_EXCLUDE_PATHS
+            )
+        })
+        .collect();
+    assert_eq!(
+        settings::next_tab_control(&without_builtin, Some(settings::IDC_REBUILD), true),
+        Some(settings::IDC_FILE_MAX_RESULTS)
+    );
+    assert_eq!(
+        settings::next_tab_control(&without_builtin, Some(settings::IDC_REBUILD), false),
+        Some(settings::IDC_SAVE)
+    );
+    assert_eq!(
+        settings::next_tab_control(&without_builtin, Some(settings::IDC_HOTKEY), true),
+        Some(settings::IDC_CANCEL)
+    );
+}
+
+#[test]
+fn escape_closes_settings_dialog() {
+    let (hooks, _recorder) = hooks();
+    let dialog =
+        settings::SettingsDialog::open_with_visibility(0, &config(), hooks, false).unwrap();
+    press_key(&dialog, settings::IDC_HOTKEY, VK_ESCAPE.0);
+    assert!(!dialog.is_open());
+}
+
+#[test]
+fn py_builtin_controls_visible_by_mode_and_save_mapping_unchanged() {
+    let mut ranges = [0; 3];
+    for (slot, (selection, expected_mode, visible)) in [
+        (0usize, "auto", true),
+        (1usize, "everything", false),
+        (2usize, "builtin", true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (hooks, recorder) = hooks();
+        let dialog =
+            settings::SettingsDialog::open_with_visibility(0, &config(), hooks, false).unwrap();
+        select(&dialog, settings::IDC_FILE_MODE, selection);
+        for &id in settings::BUILTIN_CONTROL_IDS {
+            let is_error_label = matches!(
+                id,
+                settings::ERR_BUILTIN_ROOTS
+                    | settings::ERR_BUILTIN_EXCLUDE_NAMES
+                    | settings::ERR_BUILTIN_EXCLUDE_PATHS
+            );
+            assert_eq!(
+                visible_style(&dialog, id),
+                visible && !is_error_label,
+                "模式 {expected_mode} 下控件 {id} 可见性不符"
+            );
+        }
+        ranges[slot] = scroll_max(&dialog);
+        click(&dialog, settings::IDC_SAVE);
+        assert!(!dialog.is_open());
+        let saves = recorder.saves.lock().unwrap();
+        assert_eq!(saves.len(), 1);
+        assert_eq!(saves[0].file_search.mode, expected_mode);
+        assert_eq!(saves[0].file_search.builtin.roots, ["D:\\Docs", "D:\\Code"]);
+        assert_eq!(
+            saves[0].file_search.builtin.exclude_names,
+            ["target", ".git"]
+        );
+        assert_eq!(saves[0].file_search.builtin.exclude_paths, ["D:\\Temp"]);
+    }
+    assert!(ranges[1] < ranges[0], "everything 下内容高度应缩小");
+    assert_eq!(ranges[0], ranges[2], "builtin 与 auto 下内容高度应相同");
+}
+
+#[test]
+fn py_test_rebuild_button_error_is_shown_inline() {
+    let hooks = SettingsHooks {
+        save: Arc::new(|_| Ok(())),
+        rebuild_index: Arc::new(|| panic!("扫描失败")),
+        index_status: Arc::new(String::new),
+    };
+    let dialog =
+        settings::SettingsDialog::open_with_visibility(0, &config(), hooks, false).unwrap();
+    click(&dialog, settings::IDC_REBUILD);
+    assert!(dialog.is_open());
+    assert!(visible_style(&dialog, settings::IDC_SAVE_ERROR));
+    let message = text(&dialog, settings::IDC_SAVE_ERROR);
+    assert!(message.contains("重建文件索引失败"), "{message}");
+    assert!(message.contains("扫描失败"), "{message}");
 }
 
 mod visual {
