@@ -752,8 +752,9 @@ impl FileIndex {
         scan_id: i64,
     ) -> rusqlite::Result<(i64, i64)> {
         let mut existing: HashMap<String, bool> = HashMap::new();
+        let tx = conn.unchecked_transaction()?;
         {
-            let mut statement = conn.prepare("SELECT path, is_dir FROM entries WHERE parent=?1")?;
+            let mut statement = tx.prepare("SELECT path, is_dir FROM entries WHERE parent=?1")?;
             let rows = statement.query_map(params![directory], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? != 0))
             })?;
@@ -776,7 +777,6 @@ impl FileIndex {
         }
         let to_delete: Vec<String> = existing.into_keys().collect();
 
-        let tx = conn.unchecked_transaction()?;
         for path in &to_delete {
             tx.execute("DELETE FROM entries WHERE path=?1", params![path])?;
         }
