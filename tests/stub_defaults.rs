@@ -229,15 +229,21 @@ fn pass2_stubs_fail_per_contract() {
             .contains("索引数据库错误")
     );
 
-    // watcher.rs
-    assert!(panics(|| {
-        let _ = oml::watcher::parse_changes(&[]);
-    }));
-    assert!(panics(|| {
-        let _ = oml::watcher::ChangeCoalescer::new(None, None, 10);
-    }));
+    // watcher.rs（真实行为由 tests/watcher_logic.rs 与 tests/watcher_live.rs 覆盖）
+    assert!(oml::watcher::parse_changes(&[]).is_empty());
+    assert_eq!(
+        oml::watcher::ChangeCoalescer::new(None, None, 10).pending_count(),
+        0
+    );
+    let missing_root = std::env::temp_dir()
+        .join(format!(
+            "oml-rust-test-watcher-missing-{}",
+            std::process::id()
+        ))
+        .to_string_lossy()
+        .into_owned();
     let watcher_err = oml::watcher::DirectoryWatcher::new(
-        "C:\\",
+        &missing_root,
         std::sync::Arc::new(|_: &str| {}),
         None,
         None,
@@ -245,8 +251,8 @@ fn pass2_stubs_fail_per_contract() {
         1024,
     )
     .err()
-    .expect("桩应返回 Err");
-    assert!(watcher_err.contains("Pass 2 未实现"));
+    .expect("不存在的目录应返回 Err");
+    assert!(watcher_err.contains("无法监听目录"));
 
     // index_service.rs
     assert!(panics(|| {
