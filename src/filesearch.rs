@@ -138,6 +138,11 @@ impl FileSearchWorker {
         let _ = self.tx.send(Command::Submit(request));
     }
 
+    /// 设置自建索引服务：传入即视自建后端可用（即使仍在扫描）；None 取消。
+    pub fn set_index_service(&self, service: Option<Arc<crate::index_service::IndexService>>) {
+        let _ = service;
+    }
+
     /// 停止工作线程并释放资源：发送停止信号 + join。可重复调用。
     pub fn stop(&self) {
         let mut guard = self

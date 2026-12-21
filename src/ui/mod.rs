@@ -46,6 +46,7 @@ use self::theme::Theme;
 pub mod layout;
 pub mod model;
 pub mod paint;
+pub mod settings;
 pub mod theme;
 
 const PALETTE_CLASS: &str = "omlPaletteWindow";
@@ -287,9 +288,16 @@ fn apply_edit_font(cell: &StateCell<PaletteState>) {
 }
 
 /// 先构造新主题并让输入框换用新字体，再释放旧主题与旧绘制器。
-fn install_theme(cell: &StateCell<PaletteState>, dpi: u32, name: &str) {
-    let new_theme = theme::theme_for(name, dpi);
-    let new_painter = Painter::new(dpi);
+fn install_theme(
+    cell: &StateCell<PaletteState>,
+    dpi: u32,
+    name: &str,
+    font_size: i32,
+    show_process: bool,
+) {
+    let new_theme = theme::theme_for(name, dpi, font_size);
+    let mut new_painter = Painter::new(dpi);
+    new_painter.set_show_process(show_process);
     let (edit_hwnd, font, old_theme, old_painter) = cell.with(|state| {
         let old_theme = std::mem::replace(&mut state.theme, new_theme);
         let old_painter = std::mem::replace(&mut state.painter, new_painter);
@@ -944,8 +952,9 @@ impl Palette {
 
         let monitor = window::monitor_at_mouse();
         let dpi = effective_dpi(monitor.dpi);
-        let theme = theme::theme_for(&config.theme, dpi);
-        let painter = Painter::new(dpi);
+        let theme = theme::theme_for(&config.theme, dpi, config.font_size);
+        let mut painter = Painter::new(dpi);
+        painter.set_show_process(config.show_process);
         let model = PaletteModel {
             status: STATUS_HINT.to_string(),
             ..PaletteModel::default()
@@ -1073,7 +1082,13 @@ impl Palette {
             state.topmost = config.topmost;
         });
         if need_theme {
-            install_theme(&cell, dpi, &config.theme);
+            install_theme(
+                &cell,
+                dpi,
+                &config.theme,
+                config.font_size,
+                config.show_process,
+            );
         }
 
         let edit_hwnd = cell.with(|state| state.edit_hwnd);
@@ -1176,7 +1191,13 @@ impl Palette {
         if old_topmost != config.topmost {
             apply_topmost(self.hwnd, config.topmost);
         }
-        install_theme(&cell, dpi, &config.theme);
+        install_theme(
+            &cell,
+            dpi,
+            &config.theme,
+            config.font_size,
+            config.show_process,
+        );
         let (visible, query, old_worker) = cell.with(|state| {
             state.config = config.clone();
             let old_worker = std::mem::replace(&mut state.worker, worker);

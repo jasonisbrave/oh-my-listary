@@ -212,8 +212,8 @@ fn preferred_height_respects_content_maximum_and_minimum() {
 
 #[test]
 fn theme_falls_back_to_dark_and_scales_metrics() {
-    let dark = theme_for("unknown", 96);
-    let light = theme_for("light", 144);
+    let dark = theme_for("unknown", 96, 14);
+    let light = theme_for("light", 144, 14);
     assert_eq!(dark.name(), "dark");
     assert_eq!(light.name(), "light");
     assert!(dark.input_font() != 0);

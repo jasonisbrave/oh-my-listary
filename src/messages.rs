@@ -13,6 +13,8 @@ pub const WM_APP_TRAY: u32 = WM_APP + 2;
 pub const WM_APP_FILE_RESULT: u32 = WM_APP + 11;
 /// 热键线程通知控制窗口（`wParam` 为 `HotkeySource`，仅本进程内部使用）。
 pub const WM_APP_HOTKEY: u32 = WM_APP + 12;
+/// Everything 探测结果：wParam 1 = 可用，0 = 不可用。仅本进程内部使用。
+pub const WM_APP_PROBE_RESULT: u32 = WM_APP + 13;
 /// 控制窗口标题（控制窗口类名为 `omlTrayWindow`）。
 pub const CONTROL_TITLE: &str = "oh-my-listary-tray";
 
@@ -52,9 +54,9 @@ pub enum ControlAction {
     Exit = 2,
     /// 打开设置窗口。
     Settings = 3,
-    /// 暂停文件索引/搜索。
+    /// 暂停热键（面板与托盘仍可用）。
     Pause = 4,
-    /// 恢复文件索引/搜索。
+    /// 恢复热键。
     Resume = 5,
     /// 切换开机自启。
     ToggleAutostart = 6,
@@ -89,11 +91,18 @@ mod tests {
 
     #[test]
     fn message_ids_are_distinct_and_in_app_range() {
-        let ids = [WM_CONTROL, WM_APP_TRAY, WM_APP_FILE_RESULT, WM_APP_HOTKEY];
+        let ids = [
+            WM_CONTROL,
+            WM_APP_TRAY,
+            WM_APP_FILE_RESULT,
+            WM_APP_HOTKEY,
+            WM_APP_PROBE_RESULT,
+        ];
         assert_eq!(WM_CONTROL, WM_APP + 1);
         assert_eq!(WM_APP_TRAY, WM_APP + 2);
         assert_eq!(WM_APP_FILE_RESULT, WM_APP + 11);
         assert_eq!(WM_APP_HOTKEY, WM_APP + 12);
+        assert_eq!(WM_APP_PROBE_RESULT, WM_APP + 13);
         assert_eq!(CONTROL_TITLE, "oh-my-listary-tray");
         for (i, a) in ids.iter().enumerate() {
             assert!(*a >= WM_APP);

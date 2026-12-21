@@ -5,6 +5,7 @@
 > 评审修订（2026-12-19，Oracle Pass 1 attempt 1）：控制协议与 Python 对齐（§5 messages.rs）、控制窗口先于热键与面板创建（§4）、`FileResults` 所有权与清理顺序冻结（§4、§6）、持久化规则（§5 config.rs）、隔离边界（§7）、热键线程同步（§5 hotkey.rs）。
 > 门禁修订（2026-12-19，Oracle Pass 1 门禁）：窗口状态改为 `StateCell` 并订立借用规则（§5 win/msg.rs、§6-16）；托盘菜单改为关联函数（§5 tray.rs）；热键配置的非法值不再回落默认值（§5 app.rs、§6-9）；需要真实桌面的测试一律 `#[ignore]`（§8）。
 > Pass 1a 落地修订（2026-12-19，Orchestrator）：`EverythingClient::version()` 返回四元组（含 build）；`HotkeyThread` 增加 `stop_timeout(&mut self, Duration) -> bool`（`stop()` = 3 秒）；`filesearch` 增加纯函数 `split_terms` / `rank_file_hits`；`PaletteModel::PAGE_SIZE = 8`；`Painter` 缓存 GDI 资源（不再 `Copy`），另加 `paint_to_memory` 供快照测试；托盘按 `NOTIFYICON_VERSION_4` 语义回调（左键 `lParam = WM_LBUTTONUP`，右键 `lParam = WM_CONTEXTMENU`，坐标在 `wParam`，与 Python 的 legacy 语义不同，见 §5 tray.rs 备注）。
+> Pass 2 契约（R2，2026-12-21，Orchestrator）：写入 Pass 2 跨 lane 契约（§5.1）、归属（§3）、索引线程模型（§4）、不变量 17（§6）与 Pass 2 计划补项（§9）；对应桩与编译探针已落盘。
 
 ## 1. 目标
 
@@ -30,11 +31,17 @@
 | `src/win/mod.rs`、`error.rs`、`handle.rs`、`msg.rs`、`dpi.rs` | Win32 基础：错误文本、句柄 RAII、消息循环与带保护的分发、DPI | SYS |
 | `src/win/window.rs` | `WindowItem`、窗口枚举、前台切换、显示器定位 | SYS |
 | `src/tray.rs`、`src/single_instance.rs`、`src/app.rs` | 托盘图标与菜单（回调窗口 = 控制窗口）、互斥量、控制窗口与主线程控制器 | SYS |
-| `src/hotkey.rs`、`config.rs`、`logging.rs`、`cli.rs`、`src/autostart.rs` | 热键与钩子线程、配置与状态、日志、CLI、自启 | INPUT |
+| `src/hotkey.rs`、`config.rs`、`logging.rs`、`src/autostart.rs` | 热键与钩子线程、配置与状态、日志、自启 | INPUT |
+| `src/cli.rs` | 控制台 CLI（全部子命令、输出与退出码） | cli |
 | `src/ui/mod.rs`、`src/ui/model.rs`、`src/search.rs` | 面板窗口与输入、面板模型、打分 | PALETTE |
 | `src/ui/theme.rs`、`src/ui/layout.rs`、`src/ui/paint.rs`、`tests/visual_snap.rs` | 主题、布局（纯函数）、GDI 绘制、视觉快照 | VISUAL |
 | `src/everything.rs`、`src/filesearch.rs`、`src/launcher.rs` | Everything IPC、文件搜索与后台线程、打开/定位 | FILES |
-| `src/indexer.rs`、`src/watcher.rs`、`src/index_service.rs`、`src/win/icon.rs`、`src/win/foreground_hook.rs`、`src/ui/settings.rs` | Pass 2/3 | 届时指定 |
+| `src/indexer.rs` | 自建文件索引与 SQLite 存储 | indexer |
+| `src/watcher.rs` | `ReadDirectoryChangesW` 监听与变更合并 | watcher |
+| `src/index_service.rs` | 索引服务：扫描、watcher 与维护线程的协调 | index-service |
+| `src/settings_form.rs` | 设置表单校验与合并（纯逻辑） | settings-form |
+| `src/ui/settings.rs` | Win32 设置对话框 | settings-ui |
+| `src/win/icon.rs`、`src/win/foreground_hook.rs` | Pass 3 | 届时指定 |
 
 **并行纪律**：每个 lane 在自己的 git worktree 和子分支（Pass 1 用 `p1/<lane>`，如 `p1/sys`；`rust` 本身是分支名，不能用 `rust/<lane>`）上工作，只改归属表里自己的文件；需要动别人的文件或冻结文件时停下报给 Orchestrator。完成后在子分支提交（不推送），由 Orchestrator 合并进 `rust`。
 
@@ -45,13 +52,15 @@
 | 主线程（UI） | **控制窗口**（隐藏顶层窗口，兼作托盘回调窗口；类名 `omlTrayWindow`、标题 `oh-my-listary-tray`）、面板窗口、设置窗口；`GetMessageW` 循环 | 窗口枚举、绘制、配置读写、前台切换都在这里。热键、托盘、文件结果、外部控制消息**一律投递控制窗口**，由主线程直接路由给当前面板。Python 的 `after()` 轮询一律换成消息（`PostMessageW` / `PostThreadMessageW`）和 `SetTimer`。 |
 | 钩子线程 | `WH_KEYBOARD_LL` 钩子、`RegisterHotKey(hwnd=NULL)`；自带消息循环 | **回调里只做双击判定和入队** `PostMessageW(控制窗口, WM_APP_HOTKEY, source, 0)`，不做任何可能阻塞的事。就绪 / 失败原因经 `mpsc` 回传，不依赖主线程的消息循环；停止 = `PostThreadMessageW(tid, WM_QUIT)` + join。 |
 | 文件搜索线程 | 防抖、查询序号、`FileSearch::search`、Everything 查询窗口与消息泵 | 结果 `Box::into_raw` 后 `PostMessageW(控制窗口, WM_APP_FILE_RESULT, 0, ptr)` 回传；所有权规则见下。 |
-| 索引线程（Pass 2） | 扫描线程、每个根目录一个 watcher 线程（overlapped）、维护线程 | 状态放 `Arc<Mutex<..>>`，变化时给托盘窗口投递通知消息。 |
+| 索引线程（Pass 2） | 扫描线程（`FileIndex` 内）、每个根目录一个 watcher 线程（overlapped `ReadDirectoryChangesW`）、维护线程（`IndexService` 内，1 秒一轮） | 三者只通过 `Arc<Mutex<..>>` 与闭包回调通信，不持有 HWND；扫描进度回调在扫描线程上执行，不得阻塞；watcher 变更经合并队列交维护线程处理。 |
 | 前台事件钩子（Pass 3） | `SetWinEventHook(EVENT_SYSTEM_FOREGROUND, WINEVENT_OUTOFCONTEXT)`，装在主线程 | 回调只记录「exe → 最近激活时间」，写入内存，定期落盘。 |
 
 约定：
 - 所有 `extern "system"` 回调（WndProc、钩子、定时器）统一经过 `win::msg` 的分发包装：内部 `std::panic::catch_unwind`，记日志后返回安全默认值，**绝不让 panic 穿过 FFI**（Rust 会直接 abort）。这对应 P0 复核的阻塞 1。
 - 跨线程只传 POD、`Box` 裸指针或 `Arc`；HWND 一律用 `isize`，不跨 lane 暴露 `windows` crate 类型。
 - 不用 `SMTO_NOTIMEOUTIFNOTHUNG`；对外部进程发消息一律带超时且保证生效。
+
+**索引线程（Pass 2）**：扫描线程在 `FileIndex` 内运行（全量扫描或单目录重扫），进度回调就在该扫描线程上调用且不得阻塞；每个索引根目录各有一个 watcher 线程，用 overlapped `ReadDirectoryChangesW` 监听；`IndexService` 内的维护线程每 1 秒一轮，批量消费变更队列、重启死掉的 watcher。这些线程不持有 HWND，只通过 `Arc<Mutex<..>>` 共享状态并用闭包回调通信，不直接触碰面板或设置窗口。
 
 **启动顺序（`app::run`）**：DPI 感知 → 日志 → 读配置与热键解析 → 单实例互斥量 → **创建控制窗口**（登记 `TaskbarCreated`）→ 热键线程（`notify_hwnd` = 控制窗口，等就绪）→ 托盘（1s / 2s / 4s 重试）→ 文件搜索线程（目标 = 控制窗口）→ 面板（owner = 控制窗口）→ 消息循环。热键和文件结果都只认控制窗口，所以不依赖面板是否已创建。DPI 感知必须先于任何窗口创建；日志与配置先于互斥量，是为了让重复实例退出的那条 info 也能落盘（互斥量仍在最后释放，见下）。
 
@@ -71,6 +80,7 @@ pub const WM_CONTROL: u32 = WM_APP + 1;          // wParam: ControlAction；CLI 
 pub const WM_APP_TRAY: u32 = WM_APP + 2;         // lParam: 鼠标消息（托盘回调）
 pub const WM_APP_FILE_RESULT: u32 = WM_APP + 11; // lParam: *mut FileResults（所有权规则见 §4）
 pub const WM_APP_HOTKEY: u32 = WM_APP + 12;      // wParam: HotkeySource（仅本进程：钩子线程 → 控制窗口）
+pub const WM_APP_PROBE_RESULT: u32 = WM_APP + 13; // wParam: 1 = 可用，0 = 不可用（仅本进程：Everything 探测结果）
 pub const CONTROL_TITLE: &str = "oh-my-listary-tray";
 pub enum HotkeySource { Hotkey = 1, DoubleCtrl = 2 }
 pub enum ControlAction { Toggle = 1, Exit = 2, Settings = 3, Pause = 4, Resume = 5, ToggleAutostart = 6, RebuildIndex = 7 }
@@ -112,6 +122,7 @@ pub fn select_backend(mode: &str, everything_available: bool, builtin_available:
 // src/launcher.rs
 pub fn open_file(hit: &FileHit) -> Result<(), String>;
 pub fn locate_file(hit: &FileHit) -> Result<(), String>;
+pub fn launch_detached() -> Result<(), String>;  // 以无控制台方式启动同目录 omlw.exe，继承当前环境变量；找不到返回 Err
 
 // src/everything.rs
 pub struct EverythingClient;  // new() -> Self；is_available(&self) -> bool（Everything 窗口存在且数据库已加载）；version(&self) -> Option<(u32, u32, u32, u32)>（major、minor、revision、build，与 Python 版 `1.4.1.1032` 同源）；search(&self, query: &str, max_results: u32) -> Result<Vec<FileHit>, EverythingError>
@@ -138,7 +149,7 @@ pub struct HotkeyThread;         // start(options, notify_hwnd), wait_ready(time
 pub enum HotkeyError { Timeout, RegistrationFailed(String), Stopped }
 
 // src/autostart.rs
-pub const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run"; pub const RUN_VALUE: &str = "OhMyListary";  // 只写 HKCU
+pub const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run"; pub const RUN_VALUE: &str = "oh-my-listary";  // 只写 HKCU（与 `oml/autostart.py:11` 一致）
 pub fn command_line() -> String;   // 常驻实例的启动命令行，各段带引号：当前 exe 同目录的 omlw.exe，不存在时用当前 exe
 pub fn is_enabled() -> Result<bool, String>; pub fn set_enabled(enabled: bool) -> Result<(), String>;
 
@@ -157,7 +168,7 @@ pub struct PaletteModel { pub query: String, pub entries: Vec<Entry>, pub select
 impl PaletteModel { /* new, set_query(query, &[WindowItem]), set_files(Option<Vec<ScoredFile>>), move_selection(delta), select_index, home, end, page_up, page_down, current() -> Option<&Entry> */ }
 
 // src/ui/theme.rs
-pub struct Theme;  pub fn theme_for(name: &str, dpi: u32) -> Theme;  // dark | light（未知名称回落 dark）；96 DPI 为基准按 dpi/96 缩放
+pub struct Theme;  pub fn theme_for(name: &str, dpi: u32, font_size: i32) -> Theme;  // dark | light（未知名称回落 dark）；96 DPI 为基准按 dpi/96 缩放；font_size 来自配置（默认 14）
 impl Theme { pub fn name(&self) -> &str; pub fn input_font(&self) -> isize /* HFONT */; pub fn input_bg_brush(&self) -> isize /* HBRUSH，WM_CTLCOLOREDIT 返回它 */; pub fn input_text_color(&self) -> u32 /* COLORREF */ }
 // Theme 持有 GDI 句柄并在 Drop 时释放；PALETTE 只通过访问器取句柄，不依赖字段名；Theme 值存活期间句柄有效
 // src/ui/layout.rs
@@ -169,7 +180,7 @@ pub fn preferred_height(width: i32, model: &PaletteModel, theme: &Theme, max_hei
 pub fn row_at(layout: &Layout, x: i32, y: i32) -> Option<usize>;                                     // 返回 entries 下标；组标题 / 空白 / 列表外 → None
 pub fn first_row_to_show(model: &PaletteModel, theme: &Theme, list_height: i32) -> usize;            // 让 selected 可见的最小滚动；已可见则保持 first_visible_row
 // src/ui/paint.rs
-pub struct Painter;  // new(dpi), paint(hwnd, &PaletteModel, &Theme)（处理 WM_PAINT，双缓冲）
+pub struct Painter;  // new(dpi), paint(hwnd, &PaletteModel, &Theme)（处理 WM_PAINT，双缓冲）, paint_to_memory(..), set_show_process(&mut self, show: bool)
 
 // src/logging.rs（INPUT）
 pub fn init(dir: &std::path::Path) -> std::io::Result<()>;  // dir/oml.log，UTF-8，单文件 512 KiB，保留 3 个备份
@@ -200,6 +211,188 @@ pub fn run() -> i32;  // 启动与清理顺序见 §4：DPI → 日志 → 读�
 // 热键规则：配置文件里 `hotkey` 显式写成空白 = 不注册全局热键（与 Python 不同：Python 把空白回落成 ctrl+g）；缺失或类型不是字符串 = 默认值 ctrl+g；字符串原样保留（非法值不回落默认值，与 Python 一致），由应用层 parse_hotkey 解析，失败时记 error、不注册热键、双击 Ctrl 照常。`double_ctrl` 与热键都未启用时不起热键线程。
 ```
 
+### 5.1 Pass 2 契约（R2）
+
+以下签名冻结：实现 lane 只填函数体，不得改名、改参数顺序或返回类型。语义以 Python 版为对照；未列细节处按对应函数实现。
+
+```rust
+// src/indexer.rs
+pub const SCHEMA_VERSION: i32 = 2;
+pub const INDEX_FILENAME: &str = "index.sqlite3";
+pub const CANDIDATE_FACTOR: usize = 20;
+pub const CANDIDATE_CAP: usize = 2000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IndexError { Open(String), Sqlite(String), Rescan { path: String, message: String }, Closed }
+impl std::fmt::Display for IndexError {}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)] // 原契约含 Copy，但含 Option<String> 无法 Copy（R2 校验修正）
+pub struct IndexStats { pub entries: i64, pub dirs: i64, pub files: i64, pub scanning: bool, pub last_scan_iso: Option<String>, pub errors: i64, pub last_scan_errors: i64 }
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ScanProgress { pub entries: u64, pub dirs: u64, pub files: u64, pub errors: u64 }
+/// 扫描进度回调：在扫描线程上调用，不得阻塞。
+pub type ScanProgressCallback = Arc<dyn Fn(ScanProgress) + Send + Sync>;
+
+pub fn is_reparse_point(st_file_attributes: u32) -> bool;
+pub fn default_roots() -> Vec<String>;
+
+impl FileIndex {
+    pub fn open(data_dir: &Path, roots: Option<&[String]>, exclude_names: &[String], exclude_paths: &[String]) -> Result<FileIndex, IndexError>;
+    pub fn start_scan(&self, rebuild: bool, progress: Option<ScanProgressCallback>) -> Result<(), IndexError>;
+    pub fn cancel_scan(&self);
+    pub fn wait_idle(&self, timeout: Option<Duration>) -> bool;
+    pub fn is_path_excluded(&self, path: &str) -> bool;
+    pub fn stats(&self) -> IndexStats;
+    pub fn rescan_dir(&self, path: &str) -> Result<usize, IndexError>;
+    pub fn remove_subtree(&self, path: &str) -> Result<(usize, usize), IndexError>;
+    pub fn rescan_tree(&self, path: &str) -> Result<usize, IndexError>;
+    pub fn search(&self, terms: &[String], limit: usize) -> Vec<crate::filesearch::FileHit>;
+    pub fn close(&self, timeout: Option<Duration>) -> bool;
+}
+
+// src/watcher.rs
+/// 解析 ReadDirectoryChangesW 的缓冲区：返回 (动作, 相对路径)；非法条目跳过。
+pub fn parse_changes(data: &[u8]) -> Vec<(u32, String)>;
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChangeBatch { pub dirs: Vec<String>, pub subtrees: Vec<String>, pub overflow: bool }
+pub type PathPredicate = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+impl ChangeCoalescer {
+    pub fn new(root: Option<&str>, is_excluded: Option<PathPredicate>, max_pending: usize) -> ChangeCoalescer;
+    pub fn overflowed(&self) -> bool;
+    pub fn pending_count(&self) -> usize;
+    pub fn mark_overflow(&self);
+    pub fn add(&self, path: &str);
+    pub fn take_batch(&self, max_dirs: usize) -> ChangeBatch;
+}
+pub type ChangeCallback = Arc<dyn Fn(&str) + Send + Sync>;
+pub type OverflowCallback = Arc<dyn Fn() + Send + Sync>;
+pub type ErrorCallback = Arc<dyn Fn(&str) + Send + Sync>;
+impl DirectoryWatcher {
+    pub fn new(root: &str, on_change: ChangeCallback, is_excluded: Option<PathPredicate>, on_overflow: Option<OverflowCallback>, on_error: Option<ErrorCallback>, buffer_size: usize) -> Result<DirectoryWatcher, String>;
+    pub fn start(&self) -> Result<(), String>;
+    pub fn is_alive(&self) -> bool;
+    pub fn stop(&self, timeout: Duration);
+}
+
+// src/index_service.rs
+pub const FULL_SCAN_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+pub const MAINTENANCE_BATCH: usize = 1000;
+pub const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(1);
+pub const MAX_MAINTENANCE_RETRIES: usize = 3;
+pub const WATCH_RESTART_BACKOFF: Duration = Duration::from_secs(10);
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)] // 同上：去 Copy
+pub struct ServiceStatus { pub entries: i64, pub dirs: i64, pub files: i64, pub scanning: bool, pub watching: bool, pub active: bool, pub last_scan_iso: Option<String>, pub errors: i64 }
+
+impl IndexService {
+    pub fn new(builtin: &crate::config::BuiltinConfig, data_dir: &Path) -> IndexService;
+    pub fn start(&self) -> Result<(), String>;
+    pub fn activate(&self) -> Result<(), String>;
+    pub fn deactivate(&self);
+    pub fn ensure_ready(&self) -> Result<(), String>;
+    pub fn rebuild(&self) -> Result<(), String>;
+    pub fn reconfigure(&self, builtin: &crate::config::BuiltinConfig) -> Result<(), String>;
+    pub fn search(&self, terms: &[String], limit: usize) -> Vec<crate::filesearch::FileHit>;
+    pub fn status(&self) -> ServiceStatus;
+    pub fn shutdown(&self);
+}
+
+// src/settings_form.rs
+pub type FieldErrors = std::collections::BTreeMap<String, String>;
+pub fn validate_settings_input(raw: &serde_json::Value) -> Result<serde_json::Value, FieldErrors>;
+pub fn merge_settings(current: &serde_json::Value, patch: &serde_json::Value) -> serde_json::Value;
+pub const RANGES: [(&str, i64, i64); 4];        // ("double_ctrl_ms",100,1000) ("width",400,1600) ("font_size",8,32) ("max_results",3,50)
+pub const LABELS: [(&str, &str); 4];            // 同上顺序：「双击间隔（毫秒）」「面板宽度」「字体大小」「最多结果数」
+pub const BOOL_FIELDS: [&str; 3];               // "double_ctrl","show_process","topmost"
+pub const FILE_SEARCH_MODE_LABEL: &str = "文件搜索模式";
+pub const FILE_SEARCH_MAX_LABEL: &str = "文件搜索最多显示条数";
+pub const BUILTIN_LIST_LABELS: [(&str, &str); 3]; // ("roots","索引根目录") ("exclude_names","排除目录名") ("exclude_paths","排除路径")
+pub const BUILTIN_RAW_KEYS: [(&str, &str); 3];    // ("roots","file_search_roots") ("exclude_names","file_search_exclude_names") ("exclude_paths","file_search_exclude_paths")
+
+// src/ui/settings.rs
+pub struct SettingsHooks {
+    pub save: Arc<dyn Fn(&crate::config::Config) -> Result<(), String> + Send + Sync>,
+    pub rebuild_index: Arc<dyn Fn() + Send + Sync>,
+    pub index_status: Arc<dyn Fn() -> String + Send + Sync>,
+}
+impl SettingsDialog {
+    pub fn open(owner_hwnd: isize, config: &crate::config::Config, hooks: SettingsHooks) -> Result<SettingsDialog, String>;
+    pub fn hwnd(&self) -> isize;
+    pub fn is_open(&self) -> bool;
+    pub fn focus(&self);
+    pub fn close(&self);
+}
+
+// src/cli.rs
+pub fn main() -> i32;
+pub fn run(args: &[String]) -> i32;
+pub fn usage() -> String;
+// src/launcher.rs 新增
+pub fn launch_detached() -> Result<(), String>;
+// src/messages.rs 新增
+pub const WM_APP_PROBE_RESULT: u32 = WM_APP + 13;
+// src/filesearch.rs 新增
+impl FileSearchWorker { pub fn set_index_service(&self, service: Option<Arc<crate::index_service::IndexService>>); }
+// src/ui/theme.rs 签名变更
+pub fn theme_for(name: &str, dpi: u32, font_size: i32) -> Theme;
+// src/ui/paint.rs 新增
+impl Painter { pub fn set_show_process(&mut self, show: bool); }
+```
+
+**`indexer`**（`FileIndex: Send + Sync`；`Drop` 调 `close(Some(3s))`）
+- `is_reparse_point`：判定 `FILE_ATTRIBUTE_REPARSE_POINT (0x400)` 位，纯函数（`oml/indexer.py:58-62`）。
+- `default_roots`：枚举本机固定盘根（`oml/indexer.py:63-77`）。
+- `FileIndex::open`：在 `data_dir` 打开/初始化 `index.sqlite3`，校验 `SCHEMA_VERSION` 不符时重建 schema；打开失败 `Err(Open)`，SQL 失败 `Err(Sqlite)`，已关闭 `Err(Closed)`（`oml/indexer.py:144-183`）。
+- `start_scan`：起扫描线程，`rebuild=true` 先清旧行，`progress` 在扫描线程回调；失败返回 `Err`（`oml/indexer.py:299-338`）。
+- `cancel_scan`：置取消标志，任意线程可调，不阻塞（`oml/indexer.py:339-342`）。
+- `wait_idle`：等扫描线程结束，超时返回 `false`（`oml/indexer.py:343-352`）。
+- `is_path_excluded`：按配置的目录名/路径排除规则判定（`oml/indexer.py:356-369`）。
+- `stats`：读计数与扫描状态快照（`oml/indexer.py:554-573`）。
+- `rescan_dir`：单目录重扫并替换其直接子项，返回变更条数；失败 `Err(Rescan)`（`oml/indexer.py:574-617`）。
+- `remove_subtree`：删除某子树及其目录项，返回 `(条目数, 目录数)`；失败 `Err(Rescan)`（`oml/indexer.py:618-647`）。
+- `rescan_tree`：重扫目录树并对齐条目，返回插入条数；失败 `Err(Rescan)`（`oml/indexer.py:648-771`）。
+- `search`：按词做候选查询（`CANDIDATE_FACTOR`/`CANDIDATE_CAP`）并排序返回 `FileHit`（`oml/indexer.py:772-815`）。
+- `close`：等在途扫描至超时后关闭 SQLite 连接，成功返回 `true`（`oml/indexer.py:254-283`）。
+
+**`watcher`**（`ChangeCoalescer` 与 `DirectoryWatcher` 均 `Send + Sync`）
+- `parse_changes`：顺序解析 `FILE_NOTIFY_INFORMATION` 记录，非法/截断条目跳过（`oml/watcher.py:15-43`）。
+- `ChangeCoalescer::new/overflowed/pending_count/mark_overflow/add/take_batch`：跨线程合并变更：`add` 归一化相对路径并入队（按目录/子树合并），超过 `max_pending` 置 overflow；`take_batch(max_dirs)` 取一批（含 subtree 则只走子树）；`mark_overflow` 由 watcher 溢出时置位（`oml/watcher.py:54-130`）。
+- `DirectoryWatcher::new/start/is_alive/stop`：为单个根建目录句柄与重叠 I/O；`start` 起监听线程（失败 `Err(String)`）；`stop(timeout)` 先等未完成 overlapped 读再退出；`Drop` 未停止时 `stop(3s)`（`oml/watcher.py:152-209`）。
+
+**`index-service`**（`IndexService: Send + Sync`；`Drop` 调 `shutdown()`）
+- 常量对应 `oml/index_service.py:16-24`（全量扫描最长 24 小时、维护批 1000、维护轮询 1 秒、最大重试 3、watcher 重启退避 10 秒）。
+- `new`：仅保存规范化配置与数据目录，未启动（`oml/index_service.py:44-75`）。
+- `start`：创建数据目录并打开索引；幂等；不扫描、不监听、不起维护线程（`oml/index_service.py:76-85`）。
+- `activate`：启用服务并按需触发扫描/watcher（`oml/index_service.py:87-92`）。
+- `deactivate`：停用；「停用后再次启用必须全量扫描」（`oml/index_service.py:93-101`）。
+- `ensure_ready`：确保索引已打开；若从未扫描、全量扫描超 24 小时或标记强制，则启动全量扫描（`oml/index_service.py:102-139`）。
+- `rebuild`：强制全量重建（`oml/index_service.py:353-364`）。
+- `reconfigure`：配置变化时重建/替换索引与 watcher，保留启动与启用状态（`oml/index_service.py:365-388`）。
+- `search`：索引未打开时先 `ensure_ready()`（这一步会把服务置为启用），仍拿不到索引则返回空；否则转发 `FileIndex::search`（`oml/index_service.py:389-400`）。
+- `status`：汇总统计、扫描中、活跃、至少一个 watcher 存活即 `watching`、错误数（`oml/index_service.py:401-425`）。
+- `shutdown`：停维护线程、watcher 与索引（`oml/index_service.py:459` 起）。
+
+**`settings-form`**（纯逻辑，不碰 Win32；对应 `oml/settings_form.py`）
+- 常量表：`RANGES`/`LABELS` 见 `oml/settings_form.py:14-27`；`BOOL_FIELDS` 见 `:28`；`FILE_SEARCH_MODE_LABEL`/`FILE_SEARCH_MAX_LABEL`/`BUILTIN_LIST_LABELS`/`BUILTIN_RAW_KEYS` 见 `:29-42`。
+- `validate_settings_input`：校验原始表单输入，成功返回配置补丁 JSON 对象，失败返回 `字段名 → 中文错误` 表；形状与 Python 一致（`oml/settings_form.py:57-159`）。
+- `merge_settings`：把补丁浅合并进当前配置（`file_search` 整体替换），返回新对象（`oml/settings_form.py:160` 起）。
+
+**`settings-ui`**（Win32 非模态顶层设置窗口，类名 `omlSettingsWindow`；`Drop` 调 `close()`）
+- `SettingsDialog::open`：在 `owner_hwnd` 所属线程创建并显示对话框（单实例由调用方保证）；失败 `Err(中文原因)`。
+- `SettingsHooks::save`：点击「保存」时在校验通过后调用；`Ok` 关闭窗口，`Err(中文原因)` 显示在窗口内并保持打开。
+- `rebuild_index`：点击「重建索引」时调用。
+- `index_status`：打开窗口时、保存/重建后各调用一次，返回状态行文字。
+- `hwnd/is_open/focus/close`：查询窗口句柄/存活状态、前置、关闭。
+
+**`cli`**（`oml/main.py:803-852`；`run(args)` 等价 Python `main(argv)`，args 不含程序名；无参数 = `run`）
+- `main`：读 `std::env::args()` 并返回退出码；`usage`：中文 `--help` 文本。子命令 run/start/quit/restart/status/list/jump/locate/install/uninstall，输出与退出码对齐 `oml/main.py:650-852`。
+
+**其他增量**
+- `launcher::launch_detached`：以无控制台方式启动同目录 `omlw.exe`（继承环境变量）；找不到返回 `Err`。
+- `messages::WM_APP_PROBE_RESULT = WM_APP + 13`：wParam 1 = Everything 可用，0 = 不可用；仅本进程内部使用。`ControlAction::Pause`/`Resume` 语义为暂停/恢复热键（面板与托盘仍可用，`oml/main.py:499-514`）。
+- `FileSearchWorker::set_index_service`：传入即视自建后端可用（即使仍在扫描），`None` 取消。
+- `theme_for(name, dpi, font_size)`：`font_size` 来自配置（默认 14）；`Painter::set_show_process(show)`：绘制/主题套用处传入 `config.show_process`。
+
 ## 6. 不变量（全部继承自 P0 复核，任何 pass 不得回退）
 
 1. 钩子回调只做判定与入队。
@@ -218,6 +411,7 @@ pub fn run() -> i32;  // 启动与清理顺序见 §4：DPI → 日志 → 读�
 14. 收到 `TaskbarCreated` 后重新添加托盘图标（`oml/main.py:323-326`、611）。
 15. 控制窗口在所有工作线程退出前不得销毁；`PostMessageW` 投递失败的 `Box` 由发送方释放。
 16. 持有窗口状态（`StateCell`）借用期间，不得调用任何可能同步重入窗口过程的 Win32 API（清单见 §5 的窗口状态所有权规则）。回调重入时外层借用必须已经释放：`dispatch` 遇到未释放的借用会丢弃该消息、记警告并累加 `dropped_messages`，正常运行期间这个计数恒为 0（冒烟脚本检查日志里没有「窗口回调重入」和「窗口过程发生 panic」）。
+17. `FileIndex` 内部用一把 `Mutex` 保护 SQLite 连接；文件系统遍历不得持锁；每批写入一个事务。
 
 ## 7. 隔离与冒烟
 
@@ -241,7 +435,7 @@ pub fn run() -> i32;  // 启动与清理顺序见 §4：DPI → 日志 → 读�
 | --- | --- | --- |
 | R0 | 可编译的骨架：工程、全部模块桩、契约类型、冻结文件 | `cargo build`、`cargo test`、`cargo clippy` 全绿 |
 | 1 Sketch | Rust 版能完成核心动作：托盘常驻、两种热键唤出面板、窗口实时筛选与切换、Everything 文件结果打开/定位；读 Python 版同一份配置 | 隔离实例真机走通 9 条冒烟；`cargo test` 全绿 |
-| 2 Structure | 行为对等 P0：自建索引与监听、设置窗口、自启、全部 CLI、日志与 doctor、启动失败可见、restart 竞态。已知待解：CLI 请求确认；`locate → record_use` 与常驻实例之间的丢失更新（文件锁或交由主实例写入） | Python 版冒烟的 Rust 移植全部通过 |
+| 2 Structure | 行为对等 P0：自建索引与监听、设置窗口、自启、全部 CLI、日志、启动失败可见、restart 竞态；`font_size`、`show_process` 生效；`autostart::RUN_VALUE` 统一为 `"oh-my-listary"`（与 `oml/autostart.py:11` 一致）。已知待解：CLI 请求确认；`locate → record_use` 与常驻实例之间的丢失更新（文件锁或交由主实例写入） | Python 版冒烟的 Rust 移植全部通过 |
 | 3 Detail | P1 体验（图标、两行、高亮、最近使用排序、UWP 名称、窗口过滤、IME 组字、右键菜单）与 P2/P3 质量；双击触发前用 `GetAsyncKeyState` 复核修饰键 | Oracle 门禁 + 用户试用 |
 | 切换 | 合并 `rust` → `main`，本机直接覆盖安装 Rust 版（exe 放在现部署目录 `D:\Code\Projects\oh-my-listary`，Run 键改指 `omlw.exe`），Python 版一并归档，README 重写 | 用户确认 |
 

@@ -217,6 +217,7 @@ fn snapshot(name: &str, dpi: u32, width: i32, height: i32, model: PaletteModel) 
             "dark"
         },
         dpi,
+        14,
     );
     let mut painter = Painter::new(dpi);
     let mut surface = Surface::new(width, height);

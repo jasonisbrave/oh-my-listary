@@ -74,3 +74,8 @@ fn hit_path(hit: &FileHit) -> String {
         format!("{}\\{}", hit.parent, hit.name)
     }
 }
+
+/// 以无控制台方式启动常驻实例（omlw.exe），继承当前环境变量；找不到 omlw.exe 返回 Err。
+pub fn launch_detached() -> Result<(), String> {
+    Err("Pass 2 未实现：launcher::launch_detached".to_string())
+}

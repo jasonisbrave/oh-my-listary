@@ -331,7 +331,8 @@ fn create_brush(color: COLORREF) -> Option<OwnedGdiObject> {
 }
 
 /// 按配置主题名与 DPI 创建主题；只有精确的 `"light"` 选择浅色，其余回落 dark。
-pub fn theme_for(name: &str, dpi: u32) -> Theme {
+pub fn theme_for(name: &str, dpi: u32, font_size: i32) -> Theme {
+    let _ = font_size;
     let mut theme = Theme::palette(name, dpi);
     theme.create_resources();
     theme

@@ -49,6 +49,8 @@ impl Drop for OffscreenBuffer {
 pub struct Painter {
     dpi: u32,
     buffer: Option<OffscreenBuffer>,
+    #[allow(dead_code)]
+    show_process: bool,
 }
 
 impl Painter {
@@ -56,7 +58,12 @@ impl Painter {
         Self {
             dpi: dpi.max(1),
             buffer: None,
+            show_process: false,
         }
+    }
+
+    pub fn set_show_process(&mut self, show: bool) {
+        self.show_process = show;
     }
 
     /// WM_PAINT 入口：BeginPaint/EndPaint 成对发生，实际场景先画进离屏位图。

@@ -359,6 +359,221 @@ fn probe_all() {
     probe_extra_feature_apis();
     probe_dependencies();
     probe_crate_types();
+    probe_pass2_contracts();
+    probe_pass2_win32_apis();
+}
+
+/// Pass 2 契约：新模块的公共签名、常量类型与 `Send + Sync`（只编译不调用）。
+fn probe_pass2_contracts() {
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use windows::Win32::UI::WindowsAndMessaging::WM_APP;
+
+    use oml::config::{BuiltinConfig, Config};
+    use oml::filesearch::{FileHit, FileSearchWorker};
+    use oml::index_service::{
+        FULL_SCAN_MAX_AGE, IndexService, MAINTENANCE_BATCH, MAINTENANCE_INTERVAL,
+        MAX_MAINTENANCE_RETRIES, ServiceStatus, WATCH_RESTART_BACKOFF,
+    };
+    use oml::indexer::{
+        CANDIDATE_CAP, CANDIDATE_FACTOR, FileIndex, INDEX_FILENAME, IndexError, IndexStats,
+        SCHEMA_VERSION, ScanProgress, ScanProgressCallback,
+    };
+    use oml::messages::WM_APP_PROBE_RESULT;
+    use oml::settings_form::{
+        BOOL_FIELDS, BUILTIN_LIST_LABELS, BUILTIN_RAW_KEYS, FILE_SEARCH_MAX_LABEL,
+        FILE_SEARCH_MODE_LABEL, FieldErrors, LABELS, RANGES, merge_settings,
+        validate_settings_input,
+    };
+    use oml::ui::settings::{SettingsDialog, SettingsHooks};
+    use oml::watcher::{
+        ChangeBatch, ChangeCallback, ChangeCoalescer, DirectoryWatcher, ErrorCallback,
+        OverflowCallback, PathPredicate, parse_changes,
+    };
+
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<FileIndex>();
+    assert_send_sync::<ChangeCoalescer>();
+    assert_send_sync::<DirectoryWatcher>();
+    assert_send_sync::<IndexService>();
+
+    fn assert_value_traits<T: std::fmt::Debug + Clone + Default + PartialEq + Eq>() {}
+    assert_value_traits::<IndexStats>();
+    assert_value_traits::<ServiceStatus>();
+    fn assert_copy<T: Copy>() {}
+    assert_copy::<ScanProgress>();
+
+    // indexer
+    let _: i32 = SCHEMA_VERSION;
+    let _: &str = INDEX_FILENAME;
+    let _: usize = CANDIDATE_FACTOR;
+    let _: usize = CANDIDATE_CAP;
+    let _: fn(u32) -> bool = oml::indexer::is_reparse_point;
+    let _: fn() -> Vec<String> = oml::indexer::default_roots;
+    let _: fn(&IndexError) -> String = IndexError::to_string;
+    let _: fn(&Path, Option<&[String]>, &[String], &[String]) -> Result<FileIndex, IndexError> =
+        FileIndex::open;
+    let _: fn(&FileIndex, bool, Option<ScanProgressCallback>) -> Result<(), IndexError> =
+        FileIndex::start_scan;
+    let _: fn(&FileIndex) = FileIndex::cancel_scan;
+    let _: fn(&FileIndex, Option<Duration>) -> bool = FileIndex::wait_idle;
+    let _: fn(&FileIndex, &str) -> bool = FileIndex::is_path_excluded;
+    let _: fn(&FileIndex) -> IndexStats = FileIndex::stats;
+    let _: fn(&FileIndex, &str) -> Result<usize, IndexError> = FileIndex::rescan_dir;
+    let _: fn(&FileIndex, &str) -> Result<(usize, usize), IndexError> = FileIndex::remove_subtree;
+    let _: fn(&FileIndex, &str) -> Result<usize, IndexError> = FileIndex::rescan_tree;
+    let _: fn(&FileIndex, &[String], usize) -> Vec<FileHit> = FileIndex::search;
+    let _: fn(&FileIndex, Option<Duration>) -> bool = FileIndex::close;
+    let _: ScanProgressCallback = Arc::new(|_: ScanProgress| {});
+
+    // watcher
+    let _: fn(&[u8]) -> Vec<(u32, String)> = parse_changes;
+    let _: ChangeBatch = ChangeBatch::default();
+    let _: PathPredicate = Arc::new(|_: &str| false);
+    let _: ChangeCallback = Arc::new(|_: &str| {});
+    let _: OverflowCallback = Arc::new(|| {});
+    let _: ErrorCallback = Arc::new(|_: &str| {});
+    let _: fn(Option<&str>, Option<PathPredicate>, usize) -> ChangeCoalescer = ChangeCoalescer::new;
+    let _: fn(&ChangeCoalescer) -> bool = ChangeCoalescer::overflowed;
+    let _: fn(&ChangeCoalescer) -> usize = ChangeCoalescer::pending_count;
+    let _: fn(&ChangeCoalescer) = ChangeCoalescer::mark_overflow;
+    let _: fn(&ChangeCoalescer, &str) = ChangeCoalescer::add;
+    let _: fn(&ChangeCoalescer, usize) -> ChangeBatch = ChangeCoalescer::take_batch;
+    let _: fn(
+        &str,
+        ChangeCallback,
+        Option<PathPredicate>,
+        Option<OverflowCallback>,
+        Option<ErrorCallback>,
+        usize,
+    ) -> Result<DirectoryWatcher, String> = DirectoryWatcher::new;
+    let _: fn(&DirectoryWatcher) -> Result<(), String> = DirectoryWatcher::start;
+    let _: fn(&DirectoryWatcher) -> bool = DirectoryWatcher::is_alive;
+    let _: fn(&DirectoryWatcher, Duration) = DirectoryWatcher::stop;
+
+    // index_service
+    let _: Duration = FULL_SCAN_MAX_AGE;
+    let _: usize = MAINTENANCE_BATCH;
+    let _: Duration = MAINTENANCE_INTERVAL;
+    let _: usize = MAX_MAINTENANCE_RETRIES;
+    let _: Duration = WATCH_RESTART_BACKOFF;
+    let _: fn(&BuiltinConfig, &Path) -> IndexService = IndexService::new;
+    let _: fn(&IndexService) -> Result<(), String> = IndexService::start;
+    let _: fn(&IndexService) -> Result<(), String> = IndexService::activate;
+    let _: fn(&IndexService) = IndexService::deactivate;
+    let _: fn(&IndexService) -> Result<(), String> = IndexService::ensure_ready;
+    let _: fn(&IndexService) -> Result<(), String> = IndexService::rebuild;
+    let _: fn(&IndexService, &BuiltinConfig) -> Result<(), String> = IndexService::reconfigure;
+    let _: fn(&IndexService, &[String], usize) -> Vec<FileHit> = IndexService::search;
+    let _: fn(&IndexService) -> ServiceStatus = IndexService::status;
+    let _: fn(&IndexService) = IndexService::shutdown;
+
+    // settings_form
+    let _: fn(&serde_json::Value) -> Result<serde_json::Value, FieldErrors> =
+        validate_settings_input;
+    let _: fn(&serde_json::Value, &serde_json::Value) -> serde_json::Value = merge_settings;
+    let _: [(&str, i64, i64); 4] = RANGES;
+    let _: [(&str, &str); 4] = LABELS;
+    let _: [&str; 3] = BOOL_FIELDS;
+    let _: &str = FILE_SEARCH_MODE_LABEL;
+    let _: &str = FILE_SEARCH_MAX_LABEL;
+    let _: [(&str, &str); 3] = BUILTIN_LIST_LABELS;
+    let _: [(&str, &str); 3] = BUILTIN_RAW_KEYS;
+
+    // ui/settings.rs
+    fn _hooks_fields(hooks: SettingsHooks) {
+        let _: Arc<dyn Fn(&Config) -> Result<(), String> + Send + Sync> = hooks.save;
+        let _: Arc<dyn Fn() + Send + Sync> = hooks.rebuild_index;
+        let _: Arc<dyn Fn() -> String + Send + Sync> = hooks.index_status;
+    }
+    let _: fn(isize, &Config, SettingsHooks) -> Result<SettingsDialog, String> =
+        SettingsDialog::open;
+    let _: fn(&SettingsDialog) -> isize = SettingsDialog::hwnd;
+    let _: fn(&SettingsDialog) -> bool = SettingsDialog::is_open;
+    let _: fn(&SettingsDialog) = SettingsDialog::focus;
+    let _: fn(&SettingsDialog) = SettingsDialog::close;
+
+    // cli / launcher / filesearch / messages / theme / paint
+    let _: fn() -> i32 = oml::cli::main;
+    let _: fn(&[String]) -> i32 = oml::cli::run;
+    let _: fn() -> String = oml::cli::usage;
+    let _: fn() -> Result<(), String> = oml::launcher::launch_detached;
+    let _: u32 = WM_APP_PROBE_RESULT;
+    let _: fn(&FileSearchWorker, Option<Arc<IndexService>>) = FileSearchWorker::set_index_service;
+    let _: fn(&str, u32, i32) -> oml::ui::theme::Theme = oml::ui::theme::theme_for;
+    let _: fn(&mut oml::ui::paint::Painter, bool) = oml::ui::paint::Painter::set_show_process;
+
+    // 常量取值（仅编译期）
+    const _: () = assert!(SCHEMA_VERSION == 2);
+    const _: () = assert!(CANDIDATE_FACTOR == 20);
+    const _: () = assert!(CANDIDATE_CAP == 2000);
+    const _: () = assert!(INDEX_FILENAME.len() == 13);
+    const _: () = assert!(FULL_SCAN_MAX_AGE.as_secs() == 24 * 60 * 60);
+    const _: () = assert!(MAINTENANCE_BATCH == 1000);
+    const _: () = assert!(MAINTENANCE_INTERVAL.as_secs() == 1);
+    const _: () = assert!(MAX_MAINTENANCE_RETRIES == 3);
+    const _: () = assert!(WATCH_RESTART_BACKOFF.as_secs() == 10);
+    const _: () = assert!(RANGES[0].1 == 100 && RANGES[0].2 == 1000);
+    const _: () = assert!(RANGES[1].1 == 400 && RANGES[1].2 == 1600);
+    const _: () = assert!(RANGES[2].1 == 8 && RANGES[2].2 == 32);
+    const _: () = assert!(RANGES[3].1 == 3 && RANGES[3].2 == 50);
+    const _: () = assert!(BOOL_FIELDS.len() == 3);
+    const _: () = assert!(BUILTIN_LIST_LABELS.len() == 3);
+    const _: () = assert!(BUILTIN_RAW_KEYS.len() == 3);
+    const _: () = assert!(WM_APP_PROBE_RESULT == WM_APP + 13);
+}
+
+/// Pass 2 用到的 Win32 API 与常量（只编译不调用）。
+fn probe_pass2_win32_apis() {
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_NOTIFY_CHANGE_ATTRIBUTES, FILE_NOTIFY_CHANGE_CREATION,
+        FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_ACCESS,
+        FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SECURITY, FILE_NOTIFY_CHANGE_SIZE,
+        ReadDirectoryChangesW,
+    };
+    use windows::Win32::System::Com::CoInitializeEx;
+    use windows::Win32::System::Console::SetConsoleOutputCP;
+    use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+    use windows::Win32::UI::Shell::{BROWSEINFOW, SHBrowseForFolderW};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        BM_GETCHECK, BS_AUTOCHECKBOX, CB_GETCURSEL, CBS_DROPDOWNLIST, CreateWindowExW, GetDlgItem,
+        SendMessageW, WM_GETTEXT,
+    };
+
+    let _ = ReadDirectoryChangesW;
+    let _ = CancelIoEx;
+    let _ = GetOverlappedResult;
+    let _ = CreateEventW::<PCWSTR>;
+    let _ = CreateFileW::<PCWSTR>;
+    let _ = WaitForSingleObject;
+    let _ = size_of::<OVERLAPPED>();
+    let _ = FILE_NOTIFY_CHANGE_FILE_NAME;
+    let _ = FILE_NOTIFY_CHANGE_DIR_NAME;
+    let _ = FILE_NOTIFY_CHANGE_ATTRIBUTES;
+    let _ = FILE_NOTIFY_CHANGE_SIZE;
+    let _ = FILE_NOTIFY_CHANGE_LAST_WRITE;
+    let _ = FILE_NOTIFY_CHANGE_LAST_ACCESS;
+    let _ = FILE_NOTIFY_CHANGE_CREATION;
+    let _ = FILE_NOTIFY_CHANGE_SECURITY;
+    let _ = CoInitializeEx;
+    let _ = SHBrowseForFolderW;
+    let _ = size_of::<BROWSEINFOW>();
+    let _ = SetConsoleOutputCP;
+    let _ = GetDlgItem;
+    let _ = SendMessageW;
+    let _ = BM_GETCHECK;
+    let _ = CB_GETCURSEL;
+    let _ = WM_GETTEXT;
+    let _ = BS_AUTOCHECKBOX;
+    let _ = CBS_DROPDOWNLIST;
+    let _ = CreateWindowExW::<PCWSTR, PCWSTR>;
+    let _: PCWSTR = windows::core::w!("BUTTON");
+    let _: PCWSTR = windows::core::w!("EDIT");
+    let _: PCWSTR = windows::core::w!("STATIC");
+    let _: PCWSTR = windows::core::w!("COMBOBOX");
 }
 
 /// 冻结几何/消息类型可被外部使用。
