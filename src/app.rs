@@ -47,6 +47,8 @@ const TRAY_RETRY_DELAYS: [Duration; 3] = [
     Duration::from_secs(2),
     Duration::from_secs(4),
 ];
+/// 启动阶段托盘最终创建失败时的可见提示（对应 Python `TRAY_FAILURE_MESSAGE`）。
+const TRAY_FAILURE_MESSAGE: &str = "托盘图标添加失败，热键仍可用，可用 oml quit 退出。";
 /// 索引扫描期间每秒刷新托盘提示的定时器 ID。
 const TIMER_TRAY_TIP: usize = 1;
 const TIP_REFRESH_INTERVAL_MS: u32 = 1000;
@@ -61,6 +63,24 @@ const HOTKEY_CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 /// 上一条热键线程尚未确认退出时拒绝启动替代线程的提示。
 #[doc(hidden)]
 pub const RETIRING_HOTKEY_ERROR: &str = "上一条热键线程尚未退出，请稍后重试";
+
+/// 收到 `TaskbarCreated` 后的托盘恢复动作。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayRecovery {
+    /// 已有托盘对象：在原对象上调用 `re_add`。
+    ReAdd,
+    /// 当前没有托盘对象：重新走带重试的 `create_tray`。
+    Recreate,
+}
+
+/// 根据当前是否已有托盘决定 `TaskbarCreated` 后的恢复动作（纯函数）。
+pub fn tray_recovery_action(has_tray: bool) -> TrayRecovery {
+    if has_tray {
+        TrayRecovery::ReAdd
+    } else {
+        TrayRecovery::Recreate
+    }
+}
 
 /// 托盘回调事件（经 `WM_APP_TRAY` 的 `lParam` 低字传递）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -577,6 +597,10 @@ fn run_instance(identity: &InstanceIdentity, config: &Config) -> i32 {
     runtime.hotkey = startup.thread;
 
     runtime.tray = create_tray(control_hwnd);
+    if runtime.tray.is_none() {
+        // create_tray 已记录 error 日志；启动阶段重试耗尽后按 Python 行为给一次可见提示。
+        show_message_box(TRAY_FAILURE_MESSAGE);
+    }
 
     let worker = Arc::new(FileSearchWorker::new(control_hwnd));
     runtime.worker = Some(Arc::clone(&worker));
@@ -1499,6 +1523,32 @@ fn open_tray_menu(cell: &msg::StateCell<ControlState>, control_hwnd: isize) {
     }
 }
 
+/// 收到 `TaskbarCreated` 后恢复托盘：有托盘走 `re_add`，无托盘重新走带重试的 `create_tray`。
+///
+/// `create_tray` 会 `sleep` 并同步调用 Win32，调用前不得持有 `StateCell` 借用或 `TrayLease`（不变量 16）。
+fn recover_tray(cell: &msg::StateCell<ControlState>, control_hwnd: isize) {
+    let has_tray = cell.with(|state| state.runtime.tray.is_some());
+    match tray_recovery_action(has_tray) {
+        TrayRecovery::ReAdd => {
+            if let Some(lease) = TrayLease::take(cell)
+                && !lease.tray().re_add()
+            {
+                logging::warn("TaskbarCreated 后重新添加托盘图标失败");
+            }
+        }
+        TrayRecovery::Recreate => match create_tray(control_hwnd) {
+            Some(tray) => {
+                let previous = cell.with(|state| state.runtime.tray.replace(tray));
+                if let Some(previous) = previous {
+                    drop(previous);
+                }
+                logging::info("TaskbarCreated 后重新创建托盘图标成功");
+            }
+            None => logging::warn("TaskbarCreated 后重新创建托盘图标失败"),
+        },
+    }
+}
+
 fn handle_control_message(
     cell: &msg::StateCell<ControlState>,
     control_hwnd: isize,
@@ -1590,11 +1640,7 @@ fn handle_control_message(
             result
         }
         _ if msg_id == taskbar_created => {
-            if let Some(lease) = TrayLease::take(cell)
-                && !lease.tray().re_add()
-            {
-                logging::warn("TaskbarCreated 后重新添加托盘图标失败");
-            }
+            recover_tray(cell, control_hwnd);
             0
         }
         _ => msg::default_proc(control_hwnd, msg_id, wparam, lparam),
@@ -1891,6 +1937,96 @@ pub mod testing {
 
         pub fn save_settings(&self, new_config: &Config) -> Result<(), String> {
             super::save_settings(&self.cell, new_config)
+        }
+    }
+
+    /// 真实桌面托盘恢复测试接缝：在调用线程创建控制窗口并安装「托盘为空」的应用状态，
+    /// 不创建热键线程、面板或工作线程。
+    pub struct TrayRecoveryHarness {
+        control_hwnd: isize,
+        taskbar_created: u32,
+        cell: std::rc::Rc<msg::StateCell<ControlState>>,
+    }
+
+    impl TrayRecoveryHarness {
+        pub fn new(class_name: &str, title: &str) -> Result<Self, WinError> {
+            let taskbar_created = msg::register_window_message("TaskbarCreated");
+            let control_hwnd = super::create_control_window(class_name, title)?;
+            let cell = msg::install_state::<ControlState>(
+                control_hwnd,
+                ControlState {
+                    config: Config::default(),
+                    taskbar_created,
+                    runtime: Runtime::new(),
+                    menu_open: false,
+                    paused: false,
+                    control_hwnd,
+                    shutting_down: false,
+                    last_index_scanning: false,
+                },
+            );
+            Ok(Self {
+                control_hwnd,
+                taskbar_created,
+                cell,
+            })
+        }
+
+        pub fn control_hwnd(&self) -> isize {
+            self.control_hwnd
+        }
+
+        pub fn taskbar_created(&self) -> u32 {
+            self.taskbar_created
+        }
+
+        pub fn has_tray(&self) -> bool {
+            self.cell.with(|state| state.runtime.tray.is_some())
+        }
+
+        /// 取出并释放托盘对象（Drop 会移除图标），模拟托盘丢失；返回之前是否有托盘。
+        pub fn clear_tray(&self) -> bool {
+            let tray = self.cell.with(|state| state.runtime.tray.take());
+            let had_tray = tray.is_some();
+            drop(tray);
+            had_tray
+        }
+
+        /// 泵送调用线程的消息队列，直到托盘恢复或超时。
+        pub fn pump_until_tray(&self, timeout: Duration) -> bool {
+            let deadline = std::time::Instant::now() + timeout;
+            let mut msg = MSG::default();
+            loop {
+                // SAFETY: `msg` 是有效可写缓冲区；只从当前线程队列取出消息。
+                let has_message =
+                    unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool();
+                if has_message {
+                    // SAFETY: `msg` 由 PeekMessageW 填充；转换和分发只读取该结构。
+                    unsafe {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                }
+                if self.has_tray() {
+                    return true;
+                }
+                if std::time::Instant::now() >= deadline {
+                    return false;
+                }
+                if !has_message {
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+    }
+
+    impl Drop for TrayRecoveryHarness {
+        fn drop(&mut self) {
+            let tray = self.cell.with(|state| state.runtime.tray.take());
+            if let Some(tray) = tray {
+                tray.remove();
+            }
+            super::destroy_control_window(self.control_hwnd);
         }
     }
 }
