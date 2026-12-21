@@ -429,6 +429,7 @@ impl Painter { pub fn set_show_process(&mut self, show: bool); }
 - 需要替换系统调用的逻辑（前台切换重试、钩子线程状态机）通过注入闭包或小 trait 做单测。
 - 真机冒烟移植 `smoke_hotkey.py`、`smoke_tray.py`、`smoke_everything.py`、`smoke_index.py`、`smoke_index_watch.py` 的检查项。
 - 每个 lane 交付前：`cargo test`、`cargo clippy --all-targets -- -D warnings`、`cargo fmt --check`（只对自己的文件）。
+- 性能基准：`tests/index_search_bench.rs` 的 `bench_search_latency_and_recall`（`#[ignore]`）在合成百万行库上测自建索引检索的 p50 / p95 / 最大时延与 recall@50；运行 `cargo test --release --test index_search_bench -- --ignored --nocapture`（`OML_BENCH_ROWS`、`OML_BENCH_ITERS`、`OML_BENCH_DB`、`OML_BENCH_OUT` 可调）。2026-12-21 基线（release，100 万行，候选上限 1000）：`name_cf LIKE '%词%'` 用不上索引，需要扫全表的查询 p50 约 200 ms；命中数超过候选上限时 recall@50 只有 0–0.22（`report` 146472 命中 → 0，`合同` 9808 命中 → 0.10，`budget` 3909 命中 → 0.22），因为候选是按表顺序截取的任意 1000 行，真实 top-50 大多不在其中。
 
 ## 9. Pass 计划
 

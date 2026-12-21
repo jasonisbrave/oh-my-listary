@@ -106,6 +106,8 @@ u.ReleaseDC.argtypes = [wintypes.HWND, ctypes.c_void_p]
 u.FindWindowW.restype = wintypes.HWND
 u.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
 g.CreateCompatibleDC.restype = ctypes.c_void_p
+# 不声明 argtypes 时句柄按 32 位 int 传，HDC 超过 2^31 会抛 OverflowError。
+g.CreateCompatibleDC.argtypes = [ctypes.c_void_p]
 g.CreateCompatibleBitmap.restype = ctypes.c_void_p
 g.CreateCompatibleBitmap.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
 g.SelectObject.restype = ctypes.c_void_p
