@@ -287,6 +287,9 @@ impl IndexService {
             state.active = false;
             // 停用期间监听已停止，此间的变化无人记录：下次启用时必须全量扫描。
             state.force_full_scan = true;
+            // 重新启用时会强制全量扫描，限频与延后状态不再需要。
+            state.last_rescan_success.clear();
+            state.deferred_rescans.clear();
         }
         self.stop_runtime(false);
         let mut state = self.inner.lock_state();
@@ -719,14 +722,16 @@ fn process_changes(inner: &Arc<Inner>) {
     let Some(coalescer) = coalescer else {
         return;
     };
-    // 每个 tick 先处理已到期的延后重扫，即使没有新的变更通知也要补扫一次。
-    process_due_rescans(inner, &handle, &coalescer);
     let batch = coalescer.take_batch(MAINTENANCE_BATCH);
     if batch.overflow {
         let mut state = inner.lock_state();
         state.pending_full_scan = true;
         return;
     }
+    // 先取走本 tick 的变更批，再处理已到期的延后重扫：批里已包含的目录交给下面的批处理
+    // （`defer_rescan_if_throttled` 到期时清掉延后标记并立即重扫），批里没有的目录才在这里补扫。
+    let batch_dir_keys: HashSet<String> = batch.dirs.iter().map(|path| retry_key(path)).collect();
+    process_due_rescans(inner, &handle, &coalescer, &batch_dir_keys);
     for path in batch.subtrees {
         if handle.index.is_path_excluded(&path) {
             clear_retry(inner, &path);
@@ -768,10 +773,14 @@ fn process_changes(inner: &Arc<Inner>) {
 }
 
 /// 处理到期的延后重扫项；调用时不得持有状态锁。
+///
+/// `skip_keys` 是本 tick 变更批 `batch.dirs` 的键：这些目录留给批处理按到期分支立即重扫，
+/// 这里不提前处理，避免批处理后再次被登记延后。
 fn process_due_rescans(
     inner: &Arc<Inner>,
     handle: &Arc<IndexHandle>,
     coalescer: &Arc<ChangeCoalescer>,
+    skip_keys: &HashSet<String>,
 ) {
     let due: Vec<String> = {
         let mut state = inner.lock_state();
@@ -779,7 +788,7 @@ fn process_due_rescans(
         let expired: Vec<String> = state
             .deferred_rescans
             .iter()
-            .filter(|(_, (_, due))| *due <= now)
+            .filter(|(key, (_, due))| *due <= now && !skip_keys.contains(*key))
             .map(|(key, _)| key.clone())
             .collect();
         expired
@@ -874,7 +883,6 @@ fn maybe_start_pending_scan(inner: &Arc<Inner>, handle: &Arc<IndexHandle>, gener
         state.force_full_scan = false;
         state.retry_counts.clear();
         state.last_rescan_success.clear();
-        state.deferred_rescans.clear();
     }
 }
 

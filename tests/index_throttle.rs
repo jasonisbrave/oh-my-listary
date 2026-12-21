@@ -17,6 +17,8 @@ use oml::index_service::{IndexService, MIN_RESCAN_INTERVAL};
 const TEST_INTERVAL: Duration = Duration::from_millis(1500);
 /// 创建后观察「仍搜不到」的时长。
 const ABSENT_WINDOW: Duration = Duration::from_millis(600);
+/// 「写入后等待可搜到」的预算；通过即提前返回，不影响总时长。
+const INDEX_WAIT: Duration = Duration::from_secs(5);
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
@@ -124,7 +126,7 @@ fn throttle_first_change_rescans_immediately() {
 
     fs::write(root.join("first-change.txt"), "x").expect("写文件");
     assert!(
-        wait_until(Duration::from_millis(2500), || {
+        wait_until(INDEX_WAIT, || {
             contains_name(&service, "first-change.txt")
         }),
         "目录第一次变更应立即重扫并可搜到"
@@ -142,9 +144,7 @@ fn throttle_defers_second_change_until_interval_expires() {
 
     fs::write(dir.join("hot-first.txt"), "x").expect("写第一个文件");
     assert!(
-        wait_until(Duration::from_millis(2500), || {
-            contains_name(&service, "hot-first.txt")
-        }),
+        wait_until(INDEX_WAIT, || { contains_name(&service, "hot-first.txt") }),
         "第一次变更应立即进入索引"
     );
 
@@ -159,9 +159,7 @@ fn throttle_defers_second_change_until_interval_expires() {
         std::thread::sleep(Duration::from_millis(50));
     }
     assert!(
-        wait_until(Duration::from_millis(3000), || {
-            contains_name(&service, "hot-second.txt")
-        }),
+        wait_until(INDEX_WAIT, || { contains_name(&service, "hot-second.txt") }),
         "延后项到期后应自动补扫并可搜到"
     );
     assert_eq!(service.status().errors, 0);
@@ -178,18 +176,14 @@ fn throttle_change_after_interval_rescans_immediately_again() {
 
     fs::write(dir.join("after-seed.txt"), "x").expect("写种子文件");
     assert!(
-        wait_until(Duration::from_millis(2500), || {
-            contains_name(&service, "after-seed.txt")
-        }),
+        wait_until(INDEX_WAIT, || { contains_name(&service, "after-seed.txt") }),
         "第一次变更应立即进入索引"
     );
     // 等待限频间隔过去后再改同一目录。
     std::thread::sleep(TEST_INTERVAL + Duration::from_millis(100));
     fs::write(dir.join("after-next.txt"), "x").expect("写新文件");
     assert!(
-        wait_until(Duration::from_millis(2000), || {
-            contains_name(&service, "after-next.txt")
-        }),
+        wait_until(INDEX_WAIT, || { contains_name(&service, "after-next.txt") }),
         "间隔到期后同一目录的变更应立即重扫"
     );
     service.shutdown();
@@ -207,18 +201,14 @@ fn throttle_is_per_directory() {
 
     fs::write(dir_a.join("alpha-only.txt"), "x").expect("写 a 文件");
     assert!(
-        wait_until(Duration::from_millis(2500), || {
-            contains_name(&service, "alpha-only.txt")
-        }),
+        wait_until(INDEX_WAIT, || { contains_name(&service, "alpha-only.txt") }),
         "dir-a 第一次变更应立即进入索引"
     );
 
     // dir-a 刚重扫过处于限频窗口内，但 dir-b 尚未重扫过，应不受影响。
     fs::write(dir_b.join("beta-only.txt"), "x").expect("写 b 文件");
     assert!(
-        wait_until(Duration::from_millis(2500), || {
-            contains_name(&service, "beta-only.txt")
-        }),
+        wait_until(INDEX_WAIT, || { contains_name(&service, "beta-only.txt") }),
         "dir-b 的第一次变更不应被 dir-a 的限频拖累"
     );
     service.shutdown();

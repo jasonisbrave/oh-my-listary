@@ -118,7 +118,9 @@ fn within_key(key: &str, base: &str) -> bool {
 }
 
 /// 真实数据目录 `%APPDATA%\oh-my-listary` 的规范化键。
-fn real_data_dir_key() -> Option<String> {
+///
+/// 无法确认真实数据目录或无法规范化时直接 panic，绝不跳过安全防线。
+fn real_data_dir_key() -> String {
     let appdata = std::env::var("APPDATA")
         .ok()
         .filter(|value| !value.trim().is_empty())
@@ -132,12 +134,17 @@ fn real_data_dir_key() -> Option<String> {
                         profile.trim_end_matches(['\\', '/'])
                     )
                 })
-        })?;
+        })
+        .unwrap_or_else(|| {
+            panic!("无法确认真实数据目录：APPDATA 与 USERPROFILE 均未设置，不能跳过安全防线")
+        });
     let base = PathBuf::from(format!(
         "{}\\oh-my-listary",
         appdata.trim_end_matches(['\\', '/'])
     ));
-    Some(lexical_path_key(&base))
+    let canonical = fs::canonicalize(&base)
+        .unwrap_or_else(|err| panic!("无法规范化真实数据目录 {}：{err}", base.display()));
+    lexical_path_key(&canonical)
 }
 
 #[test]
@@ -149,16 +156,22 @@ fn bench_rescan_dir_on_real_db() {
     };
     let data_dir = PathBuf::from(&data_dir_raw);
 
-    // 安全防线：任何读写之前先做纯路径比较，拒绝指向真实数据目录（或其后代）。
-    if let Some(real_key) = real_data_dir_key() {
-        let candidate_key = lexical_path_key(&data_dir);
-        if within_key(&candidate_key, &real_key) {
-            panic!(
-                "拒绝在真实数据目录上运行：OML_RESCAN_DATA_DIR={} 指向或位于 {} 之内，请改用副本目录",
-                data_dir.display(),
-                real_key
-            );
-        }
+    // 安全防线：任何读写之前先规范化数据目录并做纯路径比较，拒绝指向真实数据目录（或其后代）。
+    // 规范化失败直接 panic：目录不存在时 SQLite 会新建，正是不该发生的情况。
+    let data_dir = fs::canonicalize(&data_dir).unwrap_or_else(|err| {
+        panic!(
+            "无法规范化 OML_RESCAN_DATA_DIR {}：{err}（目录必须已存在）",
+            data_dir.display()
+        )
+    });
+    let real_key = real_data_dir_key();
+    let candidate_key = lexical_path_key(&data_dir);
+    if within_key(&candidate_key, &real_key) {
+        panic!(
+            "拒绝在真实数据目录上运行：OML_RESCAN_DATA_DIR={} 指向或位于 {} 之内，请改用副本目录",
+            data_dir.display(),
+            real_key
+        );
     }
 
     let db_path = data_dir.join(INDEX_FILENAME);
