@@ -102,7 +102,7 @@ pub fn dpi_for_monitor(hmonitor: isize) -> u32;  // 取不到时回落 96
 pub fn scale(value: i32, dpi: u32) -> i32;  // 96 DPI 为基准，四舍五入；所有尺寸换算只走这里
 
 // src/single_instance.rs
-pub struct InstanceLock;  // acquire(identity: &InstanceIdentity) -> Result<InstanceLock, WinError>；已有实例 → Err（ERROR_ALREADY_EXISTS）；被放弃的互斥量视为可获取；Drop 释放
+pub struct InstanceLock;  // acquire(identity: &InstanceIdentity) -> Result<InstanceLock, WinError>；已有实例 → Err（ERROR_ALREADY_EXISTS）；被放弃的互斥量视为可获取；Drop 释放；同名互斥量已存在时用 250ms 超时等待区分瞬时探针/已退出实例与存活实例（Python 版只占名字、不持有所有权）
 
 // src/search.rs
 pub fn normalize_text(text: &str) -> String;   // 去零宽字符 U+200B/200C/200D/2060/FEFF
