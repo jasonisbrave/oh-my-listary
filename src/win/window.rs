@@ -268,12 +268,13 @@ pub fn activate_window(hwnd: isize) -> bool {
     foreground_hwnd() == Some(hwnd)
 }
 
-fn flash_window(hwnd: isize, count: u32) -> bool {
+/// 闪烁指定窗口的任务栏按钮（与 Python `flash_window` 默认行为一致：5 次）。
+pub fn flash_window(hwnd: isize) -> bool {
     let info = FLASHWINFO {
         cbSize: size_of::<FLASHWINFO>() as u32,
         hwnd: to_hwnd(hwnd),
         dwFlags: FLASHW_ALL | FLASHW_TIMERNOFG,
-        uCount: count,
+        uCount: 5,
         dwTimeout: 90,
     };
     // SAFETY: `info` 已完整初始化且在本调用期间存活，`FlashWindowEx` 只读取它。
@@ -326,7 +327,7 @@ pub fn force_foreground(hwnd: isize) -> bool {
     if foreground_hwnd() == Some(hwnd) {
         return true;
     }
-    let _ = flash_window(hwnd, 5);
+    let _ = flash_window(hwnd);
     false
 }
 

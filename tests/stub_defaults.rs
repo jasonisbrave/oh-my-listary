@@ -278,18 +278,13 @@ fn pass2_stubs_fail_per_contract() {
     .expect("桩应返回 Err");
     assert!(dialog_err.contains("Pass 2 未实现"));
 
-    // cli.rs / launcher.rs
-    assert!(panics(|| {
-        let _ = oml::cli::main();
-    }));
-    assert!(panics(|| {
-        let _ = oml::cli::run(&[]);
-    }));
-    assert!(panics(|| {
-        let _ = oml::cli::usage();
-    }));
-    let launch_err = oml::launcher::launch_detached().expect_err("桩应返回 Err");
-    assert!(launch_err.contains("Pass 2 未实现"));
+    // cli.rs / launcher.rs（真实行为；不调用 launch_detached 以免拉起真实进程）
+    assert!(oml::cli::usage().contains("usage: oml"));
+    assert_eq!(oml::cli::run(&["--help".to_string()]), 0);
+    let missing =
+        oml::launcher::resolve_launcher_path(std::path::Path::new("D:\\nonexistent-dir\\oml.exe"))
+            .expect_err("目录中没有 omlw.exe 应返回 Err");
+    assert!(missing.contains("omlw.exe"));
 }
 
 #[test]

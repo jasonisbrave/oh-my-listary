@@ -1,4 +1,4 @@
-//! 开机自启：仅读写 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 的 `OhMyListary` 值。
+//! 开机自启：仅读写 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 的 `oh-my-listary` 值。
 
 use std::ffi::c_void;
 use std::path::PathBuf;
@@ -14,8 +14,8 @@ use windows::core::PCWSTR;
 
 /// 当前用户 Run 键路径。
 pub const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-/// 本应用在 Run 键下的值名。
-pub const RUN_VALUE: &str = "OhMyListary";
+/// 本应用在 Run 键下的值名（与 `oml/autostart.py:11` 一致）。
+pub const RUN_VALUE: &str = "oh-my-listary";
 
 struct KeyGuard(HKEY);
 
