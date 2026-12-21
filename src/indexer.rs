@@ -481,6 +481,28 @@ pub struct FileIndex {
     shared: Arc<Shared>,
 }
 
+/// 测试钩子类型（`#[doc(hidden)]`，仅 `tests/index_gate_*.rs` 使用）。
+#[doc(hidden)]
+pub type IndexTestHook = Arc<dyn Fn() + Send + Sync>;
+
+/// 测试钩子：在 `FileIndex::open` 入口调用，默认 `None` 时零开销。
+#[doc(hidden)]
+pub static OPEN_HOOK: Mutex<Option<IndexTestHook>> = Mutex::new(None);
+
+/// 测试钩子：在 `collect_directory` 入口调用，默认 `None` 时零开销。
+#[doc(hidden)]
+pub static ENUM_HOOK: Mutex<Option<IndexTestHook>> = Mutex::new(None);
+
+fn run_test_hook(hook: &Mutex<Option<IndexTestHook>>) {
+    let callback = hook
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    if let Some(callback) = callback {
+        callback();
+    }
+}
+
 impl FileIndex {
     pub fn open(
         data_dir: &Path,
@@ -488,6 +510,7 @@ impl FileIndex {
         exclude_names: &[String],
         exclude_paths: &[String],
     ) -> Result<FileIndex, IndexError> {
+        run_test_hook(&OPEN_HOOK);
         let resolved_roots: Vec<String> = match roots {
             Some(items) if !items.is_empty() => items
                 .iter()
@@ -666,16 +689,29 @@ impl FileIndex {
 
     pub fn rescan_dir(&self, path: &str) -> Result<usize, IndexError> {
         let directory = expand_path(path);
-        let mut state = self.shared.lock_state();
-        if state.conn.is_none() {
-            return Err(IndexError::Closed);
-        }
+        let (scan_id, stop) = {
+            let state = self.shared.lock_state();
+            if state.conn.is_none() {
+                return Err(IndexError::Closed);
+            }
+            (state.latest_scan_id, Arc::clone(&state.stop))
+        };
         let collected =
             if self.shared.is_path_excluded(&directory) || !Path::new(&directory).is_dir() {
                 Collected::default()
             } else {
-                collect_directory(&self.shared, &directory, None)
+                collect_directory(&self.shared, &directory, Some(&stop))
             };
+        let mut state = self.shared.lock_state();
+        if state.conn.is_none() {
+            return Err(IndexError::Closed);
+        }
+        if state.latest_scan_id != scan_id || stop.load(Ordering::SeqCst) || collected.cancelled {
+            return Err(IndexError::Rescan {
+                path: directory,
+                message: "目录枚举未完成或已取消，已保留旧索引".to_string(),
+            });
+        }
         if !collected.completed {
             return Err(IndexError::Rescan {
                 path: directory,
@@ -685,7 +721,6 @@ impl FileIndex {
         let new_rows = collected.rows;
         let new_count = new_rows.len() as i64;
         let new_dirs = collected.dirs_inc;
-        let scan_id = state.latest_scan_id;
         let (old_count, old_dirs) = {
             let conn = state.conn.as_ref().expect("连接已检查");
             let totals = conn
@@ -746,6 +781,13 @@ impl FileIndex {
             self.remove_subtree(&root_path)?;
             return Ok(0);
         }
+        let (scan_id, stop) = {
+            let state = self.shared.lock_state();
+            if state.conn.is_none() {
+                return Err(IndexError::Closed);
+            }
+            (state.latest_scan_id, Arc::clone(&state.stop))
+        };
 
         let root_key = path_key(&root_path);
         let configured_roots: HashSet<String> = self
@@ -788,9 +830,9 @@ impl FileIndex {
             if self.shared.is_excluded_path(&path_key(&directory)) {
                 continue;
             }
-            let collected = collect_directory(&self.shared, &directory, None);
+            let collected = collect_directory(&self.shared, &directory, Some(&stop));
             errors_found += collected.errors;
-            if !collected.completed {
+            if !collected.completed || collected.cancelled || stop.load(Ordering::SeqCst) {
                 if directory == root_path {
                     return Err(IndexError::Rescan {
                         path: root_path,
@@ -822,8 +864,16 @@ impl FileIndex {
 WHERE entries.path = f.dir \
 OR (entries.path >= f.prefix AND entries.path < f.upper))";
         let mut state = self.shared.lock_state();
-        let conn = state.conn.as_ref().ok_or(IndexError::Closed)?;
-        let scan_id = state.latest_scan_id;
+        if state.conn.is_none() {
+            return Err(IndexError::Closed);
+        }
+        if state.latest_scan_id != scan_id || stop.load(Ordering::SeqCst) {
+            return Err(IndexError::Rescan {
+                path: root_path.clone(),
+                message: "目录枚举未完成或已取消，已保留旧索引".to_string(),
+            });
+        }
+        let conn = state.conn.as_ref().expect("连接已检查");
         let totals_sql = format!(
             "SELECT COUNT(*), \
 COALESCE(SUM(CASE WHEN is_dir=1 THEN 1 ELSE 0 END), 0), \
@@ -1143,6 +1193,7 @@ impl Default for Collected {
 }
 
 fn collect_directory(shared: &Shared, directory: &str, stop: Option<&AtomicBool>) -> Collected {
+    run_test_hook(&ENUM_HOOK);
     let mut collected = Collected::default();
     let iterator = match fs::read_dir(directory) {
         Ok(iterator) => iterator,
