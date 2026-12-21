@@ -9,7 +9,13 @@ fn collect_windows_returns_valid_entries() {
     for item in &windows {
         assert_ne!(item.hwnd, 0, "窗口句柄不应为 0");
         assert!(!item.title.is_empty(), "返回窗口的标题不应为空");
-        assert!(!item.exe_name.is_empty(), "返回窗口应带有 exe_name");
+        // 读不到进程路径时（例如提权进程）exe_name 为空是合法状态，见 oml/windows.py:26。
+        if !item.exe_path.is_empty() {
+            assert!(
+                !item.exe_name.is_empty(),
+                "有 exe_path 的窗口应带有 exe_name"
+            );
+        }
     }
 }
 
