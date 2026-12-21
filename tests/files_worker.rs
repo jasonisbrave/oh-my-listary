@@ -328,10 +328,14 @@ fn worker_posts_result_for_submitted_query() {
         assert_eq!(results.len(), 1);
         let result = &results[0];
         assert_eq!(result.seq, 1);
-        if EverythingClient::new().is_available() {
+        // 后端是 worker 查询时选定的：只有选了 Everything 且没有超时，才要求有命中。
+        // Everything 重载数据库或机器负载很高时，1 秒的查询等待可能超时；超时只说明这次没拿到
+        // 结果，不代表 worker 没有投递（真机命中由 scripts/smoke_isolated.py 覆盖）。
+        // 这里不再第二次探测 Everything 是否可用，避免两个时刻结果不同造成偶发失败。
+        if result.backend == Some(Backend::Everything) && !result.status.contains("超时") {
             assert!(
                 !result.hits.is_empty(),
-                "Everything 可用时应有命中，status={}",
+                "Everything 返回结果时应有命中，status={}",
                 result.status
             );
         }
