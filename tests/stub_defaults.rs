@@ -209,26 +209,6 @@ fn pass2_contract_constants_match_python() {
 
 #[test]
 fn pass2_stubs_fail_per_contract() {
-    use oml::indexer::IndexError;
-
-    // indexer.rs
-    assert!(panics(|| {
-        let _ = oml::indexer::is_reparse_point(0);
-    }));
-    assert!(panics(|| {
-        let _ = oml::indexer::default_roots();
-    }));
-    let err = oml::indexer::FileIndex::open(std::path::Path::new("unused"), None, &[], &[])
-        .err()
-        .expect("桩应返回 Err");
-    assert!(matches!(&err, IndexError::Open(msg) if msg.contains("Pass 2 未实现")));
-    assert_eq!(IndexError::Closed.to_string(), "索引已关闭");
-    assert!(
-        IndexError::Sqlite("x".into())
-            .to_string()
-            .contains("索引数据库错误")
-    );
-
     // watcher.rs
     assert!(panics(|| {
         let _ = oml::watcher::parse_changes(&[]);

@@ -2,18 +2,54 @@
 //!
 //! 契约见 `docs/rust-design.md` §5「Pass 2 契约」；语义对照 `oml/indexer.py`。
 
-use std::path::Path;
-use std::sync::Arc;
-use std::time::Duration;
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::filesearch::FileHit;
-// 实现 lane 会在此模块直接使用 rusqlite 连接；桩阶段先标明依赖被使用。
-use rusqlite as _;
+use rusqlite::types::Value;
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
+use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDriveStringsW};
+use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::core::PCWSTR;
+
+use crate::filesearch::{FileHit, rank_file_hits};
 
 pub const SCHEMA_VERSION: i32 = 2;
 pub const INDEX_FILENAME: &str = "index.sqlite3";
 pub const CANDIDATE_FACTOR: usize = 20;
 pub const CANDIDATE_CAP: usize = 2000;
+
+/// 重启扫描时等待旧线程退出的上限（与 Python 的 `START_JOIN_TIMEOUT` 一致）。
+const START_JOIN_TIMEOUT: Duration = Duration::from_millis(200);
+/// `close(None)` 的默认等待时间（与 Python 的 `DEFAULT_CLOSE_TIMEOUT` 一致）。
+const DEFAULT_CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
+/// Windows `FILE_ATTRIBUTE_REPARSE_POINT`。
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+/// Windows `DRIVE_FIXED`。
+const DRIVE_FIXED: u32 = 3;
+
+const CREATE_ENTRIES_SQL: &str = "CREATE TABLE IF NOT EXISTS entries (\
+path TEXT PRIMARY KEY, \
+name TEXT NOT NULL, \
+parent TEXT NOT NULL, \
+is_dir INTEGER NOT NULL, \
+bucket TEXT NOT NULL, \
+name_cf TEXT NOT NULL, \
+scan_id INTEGER NOT NULL DEFAULT 0)";
+const CREATE_NAME_CF_INDEX_SQL: &str =
+    "CREATE INDEX IF NOT EXISTS idx_entries_name_cf ON entries(name_cf)";
+const CREATE_BUCKET_NAME_INDEX_SQL: &str =
+    "CREATE INDEX IF NOT EXISTS idx_entries_bucket_name ON entries(bucket, name_cf)";
+const CREATE_PARENT_INDEX_SQL: &str =
+    "CREATE INDEX IF NOT EXISTS idx_entries_parent ON entries(parent)";
+const CREATE_META_SQL: &str =
+    "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)";
+const CREATE_FAILED_SUBTREE_SQL: &str = "CREATE TEMP TABLE IF NOT EXISTS failed_subtree (\
+dir TEXT NOT NULL, prefix TEXT NOT NULL, upper TEXT NOT NULL)";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IndexError {
@@ -61,15 +97,389 @@ pub struct ScanProgress {
 pub type ScanProgressCallback = Arc<dyn Fn(ScanProgress) + Send + Sync>;
 
 pub fn is_reparse_point(st_file_attributes: u32) -> bool {
-    let _ = st_file_attributes;
-    todo!("Pass 2 未实现：indexer::is_reparse_point")
+    st_file_attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
 }
 
 pub fn default_roots() -> Vec<String> {
-    todo!("Pass 2 未实现：indexer::default_roots")
+    let mut roots = Vec::new();
+    let mut buffer = Vec::new();
+    // SAFETY: 与 Win32 文档一致：第一次查询所需缓冲区长度，第二次填充 UTF-16 缓冲区。
+    unsafe {
+        let needed = GetLogicalDriveStringsW(None);
+        if needed == 0 {
+            return roots;
+        }
+        buffer.resize(needed as usize + 1, 0);
+        let written = GetLogicalDriveStringsW(Some(&mut buffer)) as usize;
+        for chunk in buffer[..written].split(|unit| *unit == 0) {
+            if chunk.is_empty() {
+                continue;
+            }
+            let drive = String::from_utf16_lossy(chunk);
+            let wide: Vec<u16> = drive.encode_utf16().chain(std::iter::once(0)).collect();
+            if GetDriveTypeW(PCWSTR(wide.as_ptr())) == DRIVE_FIXED {
+                roots.push(drive);
+            }
+        }
+    }
+    roots
 }
 
-pub struct FileIndex;
+fn sqlite_error(error: rusqlite::Error) -> IndexError {
+    IndexError::Sqlite(error.to_string())
+}
+
+fn normalize_text_without_trim(text: &str) -> String {
+    text.chars()
+        .filter(|c| {
+            !matches!(
+                *c,
+                '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{2060}' | '\u{FEFF}'
+            )
+        })
+        .collect()
+}
+
+fn expand_environment_variables(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::new();
+    let mut index = 0;
+    while index < chars.len() {
+        if chars[index] == '%' {
+            if let Some(relative_end) = chars[index + 1..].iter().position(|c| *c == '%') {
+                let end = index + 1 + relative_end;
+                let name: String = chars[index + 1..end].iter().collect();
+                if !name.is_empty()
+                    && let Ok(value) = std::env::var(&name)
+                {
+                    out.push_str(&value);
+                    index = end + 1;
+                    continue;
+                }
+            }
+        } else if chars[index] == '$' {
+            let mut end = index + 1;
+            let mut name = String::new();
+            if end < chars.len() && chars[end] == '{' {
+                let start = end + 1;
+                if let Some(close) = chars[start..].iter().position(|c| *c == '}') {
+                    name = chars[start..start + close].iter().collect();
+                    end = start + close + 1;
+                }
+            } else if end < chars.len() && (chars[end].is_ascii_alphabetic() || chars[end] == '_') {
+                while end < chars.len() && (chars[end].is_ascii_alphanumeric() || chars[end] == '_')
+                {
+                    name.push(chars[end]);
+                    end += 1;
+                }
+            }
+            if !name.is_empty()
+                && let Ok(value) = std::env::var(&name)
+            {
+                out.push_str(&value);
+                index = end;
+                continue;
+            }
+        }
+        out.push(chars[index]);
+        index += 1;
+    }
+    out
+}
+
+fn expand_user(path: &str) -> String {
+    if (path == "~" || path.starts_with("~\\") || path.starts_with("~/"))
+        && let Ok(profile) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME"))
+    {
+        return format!("{}{}", profile, &path[1..]);
+    }
+    path.to_string()
+}
+
+fn absolute_path(text: &str) -> String {
+    let path = Path::new(text);
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path)
+    };
+    let mut normalized = PathBuf::new();
+    for component in joined.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+            Component::RootDir => normalized.push(component.as_os_str()),
+            Component::Normal(part) => normalized.push(part),
+        }
+    }
+    let mut result = normalized.to_string_lossy().into_owned();
+    if result.len() == 2 && result.as_bytes().get(1) == Some(&b':') {
+        result.push('\\');
+    }
+    result
+}
+
+/// 展开环境变量/用户目录，转绝对路径并规范化（对应 Python `_expand_path`）。
+fn expand_path(path: &str) -> String {
+    let expanded = expand_user(&expand_environment_variables(path));
+    absolute_path(&expanded)
+}
+
+/// 用于排除规则比较的规范化路径键（对应 Python `_path_key`）。
+fn path_key(path: &str) -> String {
+    expand_path(path).replace('/', "\\").to_lowercase()
+}
+
+fn path_within(path_key: &str, base_key: &str) -> bool {
+    if path_key == base_key {
+        return true;
+    }
+    let prefix = if base_key.ends_with('\\') || base_key.ends_with('/') {
+        base_key.to_string()
+    } else {
+        format!("{base_key}\\")
+    };
+    path_key.starts_with(&prefix)
+}
+
+fn path_under(path: &str, directory: &str) -> bool {
+    if path == directory {
+        return true;
+    }
+    let prefix = if directory.ends_with('\\') {
+        directory.to_string()
+    } else {
+        format!("{directory}\\")
+    };
+    path.starts_with(&prefix)
+}
+
+fn subtree_bounds(directory: &str) -> (String, String, String) {
+    let directory = absolute_path(directory);
+    let prefix = if directory.ends_with('\\') {
+        directory.clone()
+    } else {
+        format!("{directory}\\")
+    };
+    let upper = format!("{prefix}\u{10ffff}");
+    (directory, prefix, upper)
+}
+
+fn like_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '%' => out.push_str("\\%"),
+            '_' => out.push_str("\\_"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn dirname(path: &str) -> String {
+    let trimmed = path.trim_end_matches(['\\', '/']);
+    if trimmed.len() == 2 && trimmed.as_bytes().get(1) == Some(&b':') {
+        return format!("{trimmed}\\");
+    }
+    match trimmed.rfind(['\\', '/']) {
+        Some(0) => trimmed[..1].to_string(),
+        Some(index) => {
+            let parent = &trimmed[..index];
+            if parent.len() == 2 && parent.as_bytes().get(1) == Some(&b':') {
+                format!("{parent}\\")
+            } else {
+                parent.to_string()
+            }
+        }
+        None => String::new(),
+    }
+}
+
+fn basename(path: &str) -> String {
+    let trimmed = path.trim_end_matches(['\\', '/']);
+    trimmed.rsplit(['\\', '/']).next().unwrap_or("").to_string()
+}
+
+fn first_char(text: &str) -> String {
+    text.chars()
+        .next()
+        .map(|c| c.to_string())
+        .unwrap_or_default()
+}
+
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let year_of_era = year - era * 400;
+    let month_prime = (month + 9) % 12;
+    let day_of_year = (153 * month_prime + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146097 + day_of_era - 719468
+}
+
+/// 返回与 Python `datetime.now().astimezone().isoformat(timespec="seconds")` 同形的本地时间。
+fn local_iso_now() -> String {
+    // SAFETY: GetLocalTime 无参数，返回当前本地 SYSTEMTIME。
+    let local = unsafe { GetLocalTime() };
+    let year = i64::from(local.wYear);
+    let month = i64::from(local.wMonth);
+    let day = i64::from(local.wDay);
+    let hour = i64::from(local.wHour);
+    let minute = i64::from(local.wMinute);
+    let second = i64::from(local.wSecond);
+
+    let local_pseudo_unix =
+        days_from_civil(year, month, day) * 86400 + hour * 3600 + minute * 60 + second;
+    let utc_seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0);
+    let offset_minutes = (((local_pseudo_unix - utc_seconds) as f64) / 60.0).round() as i64;
+    let sign = if offset_minutes < 0 { '-' } else { '+' };
+    let absolute_minutes = offset_minutes.abs();
+    format!(
+        "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}{sign}{:02}:{:02}",
+        absolute_minutes / 60,
+        absolute_minutes % 60
+    )
+}
+
+#[derive(Debug, Clone, Default)]
+struct Counts {
+    entries: i64,
+    dirs: i64,
+    files: i64,
+}
+
+#[derive(Debug, Clone)]
+struct EntryRow {
+    path: String,
+    name: String,
+    parent: String,
+    is_dir: i64,
+    bucket: String,
+    name_cf: String,
+}
+
+struct ScanSignal {
+    done: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl ScanSignal {
+    fn new() -> Self {
+        Self {
+            done: Mutex::new(false),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn finish(&self) {
+        let mut done = self.done.lock().unwrap_or_else(|error| error.into_inner());
+        *done = true;
+        self.changed.notify_all();
+    }
+
+    fn is_done(&self) -> bool {
+        *self.done.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    fn wait_done(&self, timeout: Option<Duration>) -> bool {
+        let mut done = self.done.lock().unwrap_or_else(|error| error.into_inner());
+        match timeout {
+            None => {
+                while !*done {
+                    done = self
+                        .changed
+                        .wait(done)
+                        .unwrap_or_else(|error| error.into_inner());
+                }
+                true
+            }
+            Some(limit) => {
+                let deadline = Instant::now() + limit;
+                while !*done {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return false;
+                    }
+                    let remaining = deadline.saturating_duration_since(now);
+                    let (guard, _) = self
+                        .changed
+                        .wait_timeout(done, remaining)
+                        .unwrap_or_else(|error| error.into_inner());
+                    done = guard;
+                }
+                true
+            }
+        }
+    }
+}
+
+struct ThreadSlot {
+    signal: Arc<ScanSignal>,
+    handle: Option<JoinHandle<()>>,
+}
+
+struct State {
+    conn: Option<Connection>,
+    stop: Arc<AtomicBool>,
+    scanning: bool,
+    errors: i64,
+    last_scan_errors: i64,
+    last_scan_iso: Option<String>,
+    latest_scan_id: i64,
+    counts: Counts,
+    latest_signal: Option<Arc<ScanSignal>>,
+    threads: Vec<ThreadSlot>,
+}
+
+struct Shared {
+    roots: Vec<String>,
+    exclude_names: HashSet<String>,
+    exclude_paths: Vec<String>,
+    state: Mutex<State>,
+}
+
+impl Shared {
+    fn lock_state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    fn is_excluded_path(&self, path_key: &str) -> bool {
+        self.exclude_paths
+            .iter()
+            .any(|base| path_within(path_key, base))
+    }
+
+    fn is_path_excluded(&self, path: &str) -> bool {
+        if self.is_excluded_path(&path_key(path)) {
+            return true;
+        }
+        let normalized = expand_path(path);
+        for part in normalized.replace('/', "\\").split('\\') {
+            if part.is_empty() || (part.chars().count() == 2 && part.ends_with(':')) {
+                continue;
+            }
+            let name_key = normalize_text_without_trim(part).trim().to_lowercase();
+            if !name_key.is_empty() && self.exclude_names.contains(&name_key) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+pub struct FileIndex {
+    shared: Arc<Shared>,
+}
 
 impl FileIndex {
     pub fn open(
@@ -78,10 +488,76 @@ impl FileIndex {
         exclude_names: &[String],
         exclude_paths: &[String],
     ) -> Result<FileIndex, IndexError> {
-        let _ = (data_dir, roots, exclude_names, exclude_paths);
-        Err(IndexError::Open(
-            "Pass 2 未实现：FileIndex::open".to_string(),
-        ))
+        let resolved_roots: Vec<String> = match roots {
+            Some(items) if !items.is_empty() => items
+                .iter()
+                .filter(|root| !root.trim().is_empty())
+                .map(|root| expand_path(root))
+                .collect(),
+            _ => default_roots(),
+        };
+        let resolved_exclude_names: HashSet<String> = exclude_names
+            .iter()
+            .filter(|name| !name.trim().is_empty())
+            .map(|name| normalize_text_without_trim(name).trim().to_lowercase())
+            .collect();
+        let resolved_exclude_paths: Vec<String> = exclude_paths
+            .iter()
+            .filter(|path| !path.trim().is_empty())
+            .map(|path| path_key(path))
+            .collect();
+
+        let shared = Arc::new(Shared {
+            roots: resolved_roots,
+            exclude_names: resolved_exclude_names,
+            exclude_paths: resolved_exclude_paths,
+            state: Mutex::new(State {
+                conn: None,
+                stop: Arc::new(AtomicBool::new(false)),
+                scanning: false,
+                errors: 0,
+                last_scan_errors: 0,
+                last_scan_iso: None,
+                latest_scan_id: 0,
+                counts: Counts::default(),
+                latest_signal: None,
+                threads: Vec::new(),
+            }),
+        });
+
+        fs::create_dir_all(data_dir).map_err(|error| IndexError::Open(error.to_string()))?;
+        let db_path = data_dir.join(INDEX_FILENAME);
+        let conn =
+            Connection::open(&db_path).map_err(|error| IndexError::Open(error.to_string()))?;
+        conn.busy_timeout(Duration::from_secs(30))
+            .map_err(sqlite_error)?;
+        initialize_schema(&conn).map_err(sqlite_error)?;
+
+        let errors = read_meta(&conn, "last_errors")
+            .map_err(sqlite_error)?
+            .and_then(|value| value.parse::<i64>().ok())
+            .unwrap_or(0);
+        let last_scan_errors = read_meta(&conn, "last_scan_errors")
+            .map_err(sqlite_error)?
+            .and_then(|value| value.parse::<i64>().ok())
+            .unwrap_or(0);
+        let latest_scan_id = read_meta(&conn, "scan_id")
+            .map_err(sqlite_error)?
+            .and_then(|value| value.parse::<i64>().ok())
+            .unwrap_or(0);
+        let last_scan_iso = read_meta(&conn, "last_scan_iso").map_err(sqlite_error)?;
+
+        {
+            let mut state = shared.lock_state();
+            state.conn = Some(conn);
+            state.errors = errors;
+            state.last_scan_errors = last_scan_errors;
+            state.latest_scan_id = latest_scan_id;
+            state.last_scan_iso = last_scan_iso;
+            refresh_counts_locked(&mut state).map_err(sqlite_error)?;
+        }
+
+        Ok(FileIndex { shared })
     }
 
     pub fn start_scan(
@@ -89,59 +565,425 @@ impl FileIndex {
         rebuild: bool,
         progress: Option<ScanProgressCallback>,
     ) -> Result<(), IndexError> {
-        let _ = (rebuild, progress);
-        Err(IndexError::Sqlite(
-            "Pass 2 未实现：FileIndex::start_scan".to_string(),
-        ))
+        let _ = rebuild;
+        let old_signal = {
+            let state = self.shared.lock_state();
+            if state.conn.is_none() {
+                return Err(IndexError::Closed);
+            }
+            let old = state.latest_signal.clone();
+            if old.as_ref().is_some_and(|signal| !signal.is_done()) {
+                state.stop.store(true, Ordering::SeqCst);
+            }
+            old
+        };
+        if let Some(signal) = old_signal
+            && !signal.is_done()
+        {
+            signal.wait_done(Some(START_JOIN_TIMEOUT));
+        }
+
+        let mut state = self.shared.lock_state();
+        if state.conn.is_none() {
+            return Err(IndexError::Closed);
+        }
+        state.latest_scan_id += 1;
+        let scan_id = state.latest_scan_id;
+        {
+            let conn = state.conn.as_ref().expect("连接已检查");
+            conn.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('scan_id', ?1)",
+                params![scan_id.to_string()],
+            )
+            .map_err(sqlite_error)?;
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        state.stop = Arc::clone(&stop);
+        state.scanning = true;
+        state.errors = 0;
+        let signal = Arc::new(ScanSignal::new());
+        state.latest_signal = Some(Arc::clone(&signal));
+        reap_finished_threads(&mut state);
+
+        let shared = Arc::clone(&self.shared);
+        let worker_signal = Arc::clone(&signal);
+        let worker_stop = Arc::clone(&stop);
+        let spawned = thread::Builder::new()
+            .name("oml-index-scan".to_string())
+            .spawn(move || {
+                scan_worker_entry(shared, scan_id, progress, worker_stop, worker_signal);
+            });
+        match spawned {
+            Ok(handle) => {
+                state.threads.push(ThreadSlot {
+                    signal,
+                    handle: Some(handle),
+                });
+                Ok(())
+            }
+            Err(error) => {
+                state.scanning = false;
+                signal.finish();
+                Err(IndexError::Sqlite(format!("启动扫描线程失败：{error}")))
+            }
+        }
     }
 
     pub fn cancel_scan(&self) {
-        todo!("Pass 2 未实现：FileIndex::cancel_scan")
+        let state = self.shared.lock_state();
+        state.stop.store(true, Ordering::SeqCst);
     }
 
     pub fn wait_idle(&self, timeout: Option<Duration>) -> bool {
-        let _ = timeout;
-        todo!("Pass 2 未实现：FileIndex::wait_idle")
+        let signal = self.shared.lock_state().latest_signal.clone();
+        if let Some(signal) = signal
+            && !signal.wait_done(timeout)
+        {
+            return false;
+        }
+        !self.shared.lock_state().scanning
     }
 
     pub fn is_path_excluded(&self, path: &str) -> bool {
-        let _ = path;
-        todo!("Pass 2 未实现：FileIndex::is_path_excluded")
+        self.shared.is_path_excluded(path)
     }
 
     pub fn stats(&self) -> IndexStats {
-        todo!("Pass 2 未实现：FileIndex::stats")
+        let state = self.shared.lock_state();
+        if state.conn.is_none() {
+            return IndexStats::default();
+        }
+        IndexStats {
+            entries: state.counts.entries,
+            dirs: state.counts.dirs,
+            files: state.counts.files,
+            scanning: state.scanning,
+            last_scan_iso: state.last_scan_iso.clone(),
+            errors: state.errors,
+            last_scan_errors: state.last_scan_errors,
+        }
     }
 
     pub fn rescan_dir(&self, path: &str) -> Result<usize, IndexError> {
-        Err(IndexError::Rescan {
-            path: path.to_string(),
-            message: "Pass 2 未实现：FileIndex::rescan_dir".to_string(),
-        })
+        let directory = expand_path(path);
+        let mut state = self.shared.lock_state();
+        if state.conn.is_none() {
+            return Err(IndexError::Closed);
+        }
+        let collected =
+            if self.shared.is_path_excluded(&directory) || !Path::new(&directory).is_dir() {
+                Collected::default()
+            } else {
+                collect_directory(&self.shared, &directory, None)
+            };
+        if !collected.completed {
+            return Err(IndexError::Rescan {
+                path: directory,
+                message: "目录枚举未完成，已保留旧索引".to_string(),
+            });
+        }
+        let new_rows = collected.rows;
+        let new_count = new_rows.len() as i64;
+        let new_dirs = collected.dirs_inc;
+        let scan_id = state.latest_scan_id;
+        let (old_count, old_dirs) = {
+            let conn = state.conn.as_ref().expect("连接已检查");
+            let totals = conn
+                .query_row(
+                    "SELECT COUNT(*), COALESCE(SUM(CASE WHEN is_dir=1 THEN 1 ELSE 0 END), 0) FROM entries WHERE parent=?1",
+                    params![directory],
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+                )
+                .map_err(sqlite_error)?;
+            let tx = conn.unchecked_transaction().map_err(sqlite_error)?;
+            tx.execute("DELETE FROM entries WHERE parent=?1", params![directory])
+                .map_err(sqlite_error)?;
+            if !new_rows.is_empty() {
+                insert_entries(&tx, &new_rows, scan_id).map_err(sqlite_error)?;
+            }
+            tx.commit().map_err(sqlite_error)?;
+            totals
+        };
+        state.counts.entries += new_count - old_count;
+        state.counts.dirs += new_dirs - old_dirs;
+        state.counts.files += (new_count - new_dirs) - (old_count - old_dirs);
+        Ok(new_count as usize)
     }
 
     pub fn remove_subtree(&self, path: &str) -> Result<(usize, usize), IndexError> {
-        Err(IndexError::Rescan {
-            path: path.to_string(),
-            message: "Pass 2 未实现：FileIndex::remove_subtree".to_string(),
-        })
+        let directory = expand_path(path);
+        let prefix = if directory.ends_with('\\') {
+            directory.clone()
+        } else {
+            format!("{directory}\\")
+        };
+        let upper = format!("{prefix}\u{10ffff}");
+        let mut state = self.shared.lock_state();
+        let conn = state.conn.as_ref().ok_or(IndexError::Closed)?;
+        let (old_count, old_dirs) = conn
+            .query_row(
+                "SELECT COUNT(*), COALESCE(SUM(CASE WHEN is_dir=1 THEN 1 ELSE 0 END), 0) FROM entries WHERE path = ?1 OR (path >= ?2 AND path < ?3)",
+                params![directory, prefix, upper],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .map_err(sqlite_error)?;
+        let tx = conn.unchecked_transaction().map_err(sqlite_error)?;
+        tx.execute(
+            "DELETE FROM entries WHERE path = ?1 OR (path >= ?2 AND path < ?3)",
+            params![directory, prefix, upper],
+        )
+        .map_err(sqlite_error)?;
+        tx.commit().map_err(sqlite_error)?;
+        state.counts.entries = (state.counts.entries - old_count).max(0);
+        state.counts.dirs = (state.counts.dirs - old_dirs).max(0);
+        state.counts.files = (state.counts.files - (old_count - old_dirs)).max(0);
+        Ok((old_count as usize, old_dirs as usize))
     }
 
     pub fn rescan_tree(&self, path: &str) -> Result<usize, IndexError> {
-        Err(IndexError::Rescan {
-            path: path.to_string(),
-            message: "Pass 2 未实现：FileIndex::rescan_tree".to_string(),
-        })
+        let root_path = expand_path(path);
+        if self.shared.is_path_excluded(&root_path) || !Path::new(&root_path).is_dir() {
+            self.remove_subtree(&root_path)?;
+            return Ok(0);
+        }
+
+        let root_key = path_key(&root_path);
+        let configured_roots: HashSet<String> = self
+            .shared
+            .roots
+            .iter()
+            .map(|root| path_key(root))
+            .collect();
+        let mut root_row: Option<EntryRow> = None;
+        if !configured_roots.contains(&root_key) {
+            let metadata = fs::symlink_metadata(&root_path).map_err(|_| IndexError::Rescan {
+                path: root_path.clone(),
+                message: "无法读取子树根目录信息，已保留旧索引".to_string(),
+            })?;
+            use std::os::windows::fs::MetadataExt;
+            if is_reparse_point(metadata.file_attributes()) {
+                self.remove_subtree(&root_path)?;
+                return Ok(0);
+            }
+            let name = basename(&root_path);
+            let name_key = normalize_text_without_trim(&name).to_lowercase();
+            if !name.is_empty() && !self.shared.exclude_names.contains(&name_key) {
+                let parent = dirname(&root_path);
+                root_row = Some(EntryRow {
+                    path: root_path.clone(),
+                    name,
+                    parent,
+                    is_dir: 1,
+                    bucket: first_char(&name_key),
+                    name_cf: name_key,
+                });
+            }
+        }
+
+        let mut new_rows: Vec<EntryRow> = Vec::new();
+        let mut failed_dirs: Vec<String> = Vec::new();
+        let mut errors_found: i64 = 0;
+        let mut stack = vec![root_path.clone()];
+        while let Some(directory) = stack.pop() {
+            if self.shared.is_excluded_path(&path_key(&directory)) {
+                continue;
+            }
+            let collected = collect_directory(&self.shared, &directory, None);
+            errors_found += collected.errors;
+            if !collected.completed {
+                if directory == root_path {
+                    return Err(IndexError::Rescan {
+                        path: root_path,
+                        message: "目录枚举未完成，已保留旧索引".to_string(),
+                    });
+                }
+                failed_dirs.push(directory);
+                continue;
+            }
+            new_rows.extend(collected.rows);
+            stack.extend(collected.subdirs);
+        }
+
+        if !failed_dirs.is_empty() {
+            new_rows.retain(|row| {
+                !failed_dirs
+                    .iter()
+                    .any(|failed| path_under(&row.path, failed))
+            });
+        }
+        let mut all_new: Vec<EntryRow> = Vec::new();
+        if let Some(row) = root_row {
+            all_new.push(row);
+        }
+        all_new.extend(new_rows);
+
+        let (directory, prefix, upper) = subtree_bounds(&root_path);
+        let failed_exists = "EXISTS (SELECT 1 FROM failed_subtree f \
+WHERE entries.path = f.dir \
+OR (entries.path >= f.prefix AND entries.path < f.upper))";
+        let mut state = self.shared.lock_state();
+        let conn = state.conn.as_ref().ok_or(IndexError::Closed)?;
+        let scan_id = state.latest_scan_id;
+        let totals_sql = format!(
+            "SELECT COUNT(*), \
+COALESCE(SUM(CASE WHEN is_dir=1 THEN 1 ELSE 0 END), 0), \
+COALESCE(SUM(CASE WHEN {failed_exists} THEN 1 ELSE 0 END), 0), \
+COALESCE(SUM(CASE WHEN is_dir=1 AND {failed_exists} THEN 1 ELSE 0 END), 0) \
+FROM entries WHERE path = ?1 OR (path >= ?2 AND path < ?3)"
+        );
+        let (old_count, old_dirs, preserved_count, preserved_dirs) = {
+            let tx = conn.unchecked_transaction().map_err(sqlite_error)?;
+            set_failed_subtrees(&tx, &failed_dirs).map_err(sqlite_error)?;
+            let totals = tx
+                .query_row(&totals_sql, params![directory, prefix, upper], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, i64>(3)?,
+                    ))
+                })
+                .map_err(sqlite_error)?;
+            if failed_dirs.is_empty() {
+                tx.execute(
+                    "DELETE FROM entries WHERE path = ?1 OR (path >= ?2 AND path < ?3)",
+                    params![directory, prefix, upper],
+                )
+                .map_err(sqlite_error)?;
+            } else {
+                let delete_sql = format!(
+                    "DELETE FROM entries WHERE (path = ?1 OR (path >= ?2 AND path < ?3)) AND NOT {failed_exists}"
+                );
+                tx.execute(&delete_sql, params![directory, prefix, upper])
+                    .map_err(sqlite_error)?;
+            }
+            if !all_new.is_empty() {
+                insert_entries(&tx, &all_new, scan_id).map_err(sqlite_error)?;
+            }
+            tx.commit().map_err(sqlite_error)?;
+            totals
+        };
+        let deleted_count = old_count - preserved_count;
+        let deleted_dirs = old_dirs - preserved_dirs;
+        let inserted_count = all_new.len() as i64;
+        let inserted_dirs = all_new.iter().filter(|row| row.is_dir != 0).count() as i64;
+        state.counts.entries = (state.counts.entries + inserted_count - deleted_count).max(0);
+        state.counts.dirs = (state.counts.dirs + inserted_dirs - deleted_dirs).max(0);
+        state.counts.files = (state.counts.files + (inserted_count - inserted_dirs)
+            - (deleted_count - deleted_dirs))
+            .max(0);
+        if !failed_dirs.is_empty() || errors_found > 0 {
+            state.errors += errors_found.max(1);
+        }
+        Ok(inserted_count as usize)
     }
 
     pub fn search(&self, terms: &[String], limit: usize) -> Vec<FileHit> {
-        let _ = (terms, limit);
-        todo!("Pass 2 未实现：FileIndex::search")
+        if limit == 0 {
+            return Vec::new();
+        }
+        let clean_terms: Vec<String> = terms
+            .iter()
+            .map(|term| normalize_text_without_trim(term).trim().to_lowercase())
+            .filter(|term| !term.is_empty())
+            .collect();
+        if clean_terms.is_empty() {
+            return Vec::new();
+        }
+
+        let clauses = vec!["name_cf LIKE ? ESCAPE '\\'"; clean_terms.len()].join(" AND ");
+        let candidate_limit = limit.saturating_mul(CANDIDATE_FACTOR).min(CANDIDATE_CAP);
+        let sql = format!("SELECT path, name, parent, is_dir FROM entries WHERE {clauses} LIMIT ?");
+        let mut query_params: Vec<Value> = clean_terms
+            .iter()
+            .map(|term| Value::Text(format!("%{}%", like_escape(term))))
+            .collect();
+        query_params.push(Value::Integer(
+            i64::try_from(candidate_limit).unwrap_or(i64::MAX),
+        ));
+
+        let state = self.shared.lock_state();
+        let mut hits = Vec::new();
+        {
+            let Some(conn) = state.conn.as_ref() else {
+                return Vec::new();
+            };
+            let mut statement = match conn.prepare(&sql) {
+                Ok(statement) => statement,
+                Err(error) => {
+                    crate::logging::error(&format!("文件索引检索准备失败：{error}"));
+                    return Vec::new();
+                }
+            };
+            let rows = statement.query_map(params_from_iter(query_params.iter()), |row| {
+                Ok(FileHit {
+                    name: row.get(1)?,
+                    parent: row.get(2)?,
+                    is_dir: row.get::<_, i64>(3)? != 0,
+                    is_drive: false,
+                })
+            });
+            match rows {
+                Ok(iter) => {
+                    for row in iter {
+                        match row {
+                            Ok(hit) => hits.push(hit),
+                            Err(error) => {
+                                crate::logging::error(&format!("文件索引检索读取失败：{error}"));
+                                return Vec::new();
+                            }
+                        }
+                    }
+                }
+                Err(error) => {
+                    crate::logging::error(&format!("文件索引检索失败：{error}"));
+                    return Vec::new();
+                }
+            }
+        }
+        drop(state);
+
+        let query = clean_terms.join(" ");
+        rank_file_hits(&query, &hits, limit)
+            .into_iter()
+            .map(|scored| scored.hit)
+            .collect()
     }
 
     pub fn close(&self, timeout: Option<Duration>) -> bool {
-        let _ = timeout;
-        todo!("Pass 2 未实现：FileIndex::close")
+        let wait = timeout.unwrap_or(DEFAULT_CLOSE_TIMEOUT);
+        let deadline = Instant::now() + wait;
+        self.cancel_scan();
+        let signals: Vec<Arc<ScanSignal>> = {
+            let state = self.shared.lock_state();
+            let mut signals: Vec<Arc<ScanSignal>> = state
+                .threads
+                .iter()
+                .map(|slot| Arc::clone(&slot.signal))
+                .collect();
+            if let Some(latest) = &state.latest_signal
+                && !signals.iter().any(|signal| Arc::ptr_eq(signal, latest))
+            {
+                signals.push(Arc::clone(latest));
+            }
+            signals
+        };
+        for signal in &signals {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            signal.wait_done(Some(remaining));
+        }
+        let alive = signals.iter().any(|signal| !signal.is_done());
+        let mut state = self.shared.lock_state();
+        let conn = state.conn.take();
+        state.scanning = false;
+        if let Some(conn) = conn {
+            let _ = conn.close();
+        }
+        reap_finished_threads(&mut state);
+        !alive
     }
 }
 
@@ -149,4 +991,403 @@ impl Drop for FileIndex {
     fn drop(&mut self) {
         let _ = self.close(Some(Duration::from_secs(3)));
     }
+}
+
+fn initialize_schema(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version != i64::from(SCHEMA_VERSION) {
+        conn.execute_batch("DROP TABLE IF EXISTS entries; DROP TABLE IF EXISTS meta;")?;
+        create_schema(conn)?;
+        conn.execute_batch(&format!("PRAGMA user_version={SCHEMA_VERSION}"))?;
+    } else {
+        create_schema(conn)?;
+    }
+    Ok(())
+}
+
+fn create_schema(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(CREATE_ENTRIES_SQL)?;
+    conn.execute_batch(CREATE_NAME_CF_INDEX_SQL)?;
+    conn.execute_batch(CREATE_BUCKET_NAME_INDEX_SQL)?;
+    conn.execute_batch(CREATE_PARENT_INDEX_SQL)?;
+    conn.execute_batch(CREATE_META_SQL)?;
+    conn.execute_batch(CREATE_FAILED_SUBTREE_SQL)?;
+    Ok(())
+}
+
+fn read_meta(conn: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
+    conn.query_row("SELECT value FROM meta WHERE key=?1", params![key], |row| {
+        row.get::<_, String>(0)
+    })
+    .optional()
+}
+
+fn refresh_counts_locked(state: &mut State) -> rusqlite::Result<()> {
+    let Some(conn) = state.conn.as_ref() else {
+        return Ok(());
+    };
+    let counts = conn.query_row(
+        "SELECT COUNT(*), \
+COALESCE(SUM(CASE WHEN is_dir=1 THEN 1 ELSE 0 END), 0), \
+COALESCE(SUM(CASE WHEN is_dir=0 THEN 1 ELSE 0 END), 0) \
+FROM entries",
+        [],
+        |row| {
+            Ok(Counts {
+                entries: row.get(0)?,
+                dirs: row.get(1)?,
+                files: row.get(2)?,
+            })
+        },
+    )?;
+    state.counts = counts;
+    Ok(())
+}
+
+fn set_failed_subtrees(conn: &Connection, failed_dirs: &[String]) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM failed_subtree", [])?;
+    if failed_dirs.is_empty() {
+        return Ok(());
+    }
+    let mut statement =
+        conn.prepare("INSERT INTO failed_subtree (dir, prefix, upper) VALUES (?1, ?2, ?3)")?;
+    for directory in failed_dirs {
+        let (dir, prefix, upper) = subtree_bounds(directory);
+        statement.execute(params![dir, prefix, upper])?;
+    }
+    Ok(())
+}
+
+fn insert_entries(conn: &Connection, rows: &[EntryRow], scan_id: i64) -> rusqlite::Result<()> {
+    let mut statement = conn.prepare(
+        "INSERT OR REPLACE INTO entries (path, name, parent, is_dir, bucket, name_cf, scan_id) \
+VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+    )?;
+    for row in rows {
+        statement.execute(params![
+            row.path,
+            row.name,
+            row.parent,
+            row.is_dir,
+            row.bucket,
+            row.name_cf,
+            scan_id
+        ])?;
+    }
+    Ok(())
+}
+
+fn write_batch(conn: &Connection, rows: &[EntryRow], scan_id: i64) -> rusqlite::Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    insert_entries(&tx, rows, scan_id)?;
+    tx.commit()
+}
+
+fn finish_full_scan(
+    conn: &Connection,
+    scan_id: i64,
+    failed_dirs: &[String],
+    errors: i64,
+) -> rusqlite::Result<String> {
+    let tx = conn.unchecked_transaction()?;
+    set_failed_subtrees(&tx, failed_dirs)?;
+    if failed_dirs.is_empty() {
+        tx.execute("DELETE FROM entries WHERE scan_id < ?1", params![scan_id])?;
+    } else {
+        tx.execute(
+            "DELETE FROM entries WHERE scan_id < ?1 AND NOT EXISTS (\
+SELECT 1 FROM failed_subtree f \
+WHERE entries.path = f.dir \
+OR (entries.path >= f.prefix AND entries.path < f.upper))",
+            params![scan_id],
+        )?;
+    }
+    let finished = local_iso_now();
+    for (key, value) in [
+        ("last_scan_iso", finished.clone()),
+        ("last_errors", errors.to_string()),
+        ("last_scan_errors", failed_dirs.len().to_string()),
+    ] {
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+            params![key, value],
+        )?;
+    }
+    tx.commit()?;
+    Ok(finished)
+}
+
+struct Collected {
+    rows: Vec<EntryRow>,
+    subdirs: Vec<String>,
+    dirs_inc: i64,
+    files_inc: i64,
+    errors: i64,
+    completed: bool,
+    cancelled: bool,
+}
+
+impl Default for Collected {
+    fn default() -> Self {
+        Self {
+            rows: Vec::new(),
+            subdirs: Vec::new(),
+            dirs_inc: 0,
+            files_inc: 0,
+            errors: 0,
+            completed: true,
+            cancelled: false,
+        }
+    }
+}
+
+fn collect_directory(shared: &Shared, directory: &str, stop: Option<&AtomicBool>) -> Collected {
+    let mut collected = Collected::default();
+    let iterator = match fs::read_dir(directory) {
+        Ok(iterator) => iterator,
+        Err(_) => {
+            collected.errors += 1;
+            collected.completed = false;
+            return collected;
+        }
+    };
+    use std::os::windows::fs::MetadataExt;
+    for item in iterator {
+        if stop.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+            collected.completed = false;
+            collected.cancelled = true;
+            break;
+        }
+        let entry = match item {
+            Ok(entry) => entry,
+            Err(_) => {
+                collected.errors += 1;
+                collected.completed = false;
+                break;
+            }
+        };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let name_key = normalize_text_without_trim(&name).to_lowercase();
+        let entry_path = entry.path().to_string_lossy().into_owned();
+        if shared.is_excluded_path(&path_key(&entry_path)) {
+            continue;
+        }
+        let file_type = match entry.file_type() {
+            Ok(file_type) => file_type,
+            Err(_) => {
+                collected.errors += 1;
+                continue;
+            }
+        };
+        if file_type.is_symlink() {
+            // 符号链接文件不收录，链接目录不进入。
+            continue;
+        }
+        if file_type.is_dir() {
+            if shared.exclude_names.contains(&name_key) {
+                // 目录名命中排除规则：整棵子树不进。
+                continue;
+            }
+            let attributes = match entry.metadata() {
+                Ok(metadata) => metadata.file_attributes(),
+                Err(_) => {
+                    collected.errors += 1;
+                    continue;
+                }
+            };
+            if is_reparse_point(attributes) {
+                // junction / 卷挂载点等不进入，避免循环和重复索引。
+                continue;
+            }
+            let parent = dirname(&entry_path);
+            let bucket = first_char(&name_key);
+            collected.rows.push(EntryRow {
+                path: entry_path.clone(),
+                name,
+                parent,
+                is_dir: 1,
+                bucket,
+                name_cf: name_key,
+            });
+            collected.subdirs.push(entry_path);
+            collected.dirs_inc += 1;
+        } else if file_type.is_file() {
+            let parent = dirname(&entry_path);
+            let bucket = first_char(&name_key);
+            collected.rows.push(EntryRow {
+                path: entry_path,
+                name,
+                parent,
+                is_dir: 0,
+                bucket,
+                name_cf: name_key,
+            });
+            collected.files_inc += 1;
+        }
+    }
+    collected
+}
+
+fn reap_finished_threads(state: &mut State) {
+    let mut kept = Vec::new();
+    for mut slot in state.threads.drain(..) {
+        if slot.signal.is_done() {
+            if let Some(handle) = slot.handle.take() {
+                let _ = handle.join();
+            }
+        } else {
+            kept.push(slot);
+        }
+    }
+    state.threads = kept;
+}
+
+fn scan_worker_entry(
+    shared: Arc<Shared>,
+    scan_id: i64,
+    progress: Option<ScanProgressCallback>,
+    stop: Arc<AtomicBool>,
+    signal: Arc<ScanSignal>,
+) {
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        scan_worker(&shared, scan_id, progress.as_deref(), &stop)
+    }));
+    match outcome {
+        Ok(Ok(())) => {}
+        Ok(Err(errors_before_failure)) => {
+            let mut state = shared.lock_state();
+            if scan_id == state.latest_scan_id {
+                state.errors = errors_before_failure + 1;
+                if state.conn.is_some() {
+                    let _ = refresh_counts_locked(&mut state);
+                }
+            }
+        }
+        Err(_) => {
+            let mut state = shared.lock_state();
+            if scan_id == state.latest_scan_id {
+                state.errors += 1;
+                if state.conn.is_some() {
+                    let _ = refresh_counts_locked(&mut state);
+                }
+            }
+        }
+    }
+    {
+        let mut state = shared.lock_state();
+        if scan_id == state.latest_scan_id {
+            state.scanning = false;
+        }
+    }
+    signal.finish();
+}
+
+fn scan_worker(
+    shared: &Shared,
+    scan_id: i64,
+    progress: Option<&(dyn Fn(ScanProgress) + Send + Sync)>,
+    stop: &AtomicBool,
+) -> Result<(), i64> {
+    let mut dirs_count: i64 = 0;
+    let mut files_count: i64 = 0;
+    let mut errors: i64 = 0;
+    let mut cancelled = false;
+    let mut failed_dirs: Vec<String> = Vec::new();
+
+    let mut stack: Vec<String> = shared.roots.iter().rev().cloned().collect();
+    while !stack.is_empty() && !stop.load(Ordering::SeqCst) {
+        let directory = stack.pop().expect("栈非空");
+        if shared.is_excluded_path(&path_key(&directory)) {
+            continue;
+        }
+        let collected = collect_directory(shared, &directory, Some(stop));
+        dirs_count += collected.dirs_inc;
+        files_count += collected.files_inc;
+        errors += collected.errors;
+        if collected.cancelled || stop.load(Ordering::SeqCst) {
+            cancelled = true;
+            break;
+        }
+        if !collected.completed {
+            failed_dirs.push(directory);
+        }
+        if collected.completed && !collected.rows.is_empty() {
+            let mut state = shared.lock_state();
+            let allowed = state.conn.as_ref().is_some() && scan_id == state.latest_scan_id;
+            if !allowed {
+                cancelled = true;
+                break;
+            }
+            let conn = state.conn.as_ref().expect("连接已检查");
+            if write_batch(conn, &collected.rows, scan_id).is_err() {
+                return Err(errors);
+            }
+            state.errors = errors;
+            state.counts = Counts {
+                entries: dirs_count + files_count,
+                dirs: dirs_count,
+                files: files_count,
+            };
+        } else if !collected.completed {
+            let mut state = shared.lock_state();
+            if scan_id == state.latest_scan_id {
+                state.errors = errors;
+            }
+        }
+        stack.extend(collected.subdirs);
+        if let Some(callback) = progress {
+            callback(ScanProgress {
+                entries: (dirs_count + files_count) as u64,
+                dirs: dirs_count as u64,
+                files: files_count as u64,
+                errors: errors as u64,
+            });
+        }
+    }
+    if stop.load(Ordering::SeqCst) {
+        cancelled = true;
+    }
+
+    let finished_iso = {
+        let mut state = shared.lock_state();
+        let latest = scan_id == state.latest_scan_id;
+        if latest {
+            state.errors = errors;
+        }
+        let can_finish =
+            state.conn.is_some() && !cancelled && !stop.load(Ordering::SeqCst) && latest;
+        if can_finish {
+            let finished = {
+                let conn = state.conn.as_ref().expect("连接已检查");
+                match finish_full_scan(conn, scan_id, &failed_dirs, errors) {
+                    Ok(finished) => finished,
+                    Err(_) => return Err(errors),
+                }
+            };
+            state.last_scan_errors = failed_dirs.len() as i64;
+            state.last_scan_iso = Some(finished.clone());
+            if refresh_counts_locked(&mut state).is_err() {
+                return Err(errors);
+            }
+            Some(finished)
+        } else {
+            if state.conn.is_some() && refresh_counts_locked(&mut state).is_err() {
+                return Err(errors);
+            }
+            None
+        }
+    };
+
+    if finished_iso.is_some()
+        && let Some(callback) = progress
+    {
+        callback(ScanProgress {
+            entries: (dirs_count + files_count) as u64,
+            dirs: dirs_count as u64,
+            files: files_count as u64,
+            errors: errors as u64,
+        });
+    }
+    Ok(())
 }
