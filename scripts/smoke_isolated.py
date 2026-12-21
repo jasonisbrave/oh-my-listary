@@ -283,8 +283,23 @@ class Smoke:
         u.PostMessageW(self.control, WM_CONTROL, action, 0)
 
     def cli_run(self, *args, env=None):
-        return subprocess.run([self.cli] + list(args), env=env or self.env, capture_output=True,
-                              text=True, encoding="utf-8", errors="replace", timeout=30)
+        # 输出写进临时文件而不是管道：`start`/`restart` 拉起的常驻实例会继承调用者的句柄，
+        # 用管道收集时要等它退出才能读到结尾，脚本会被卡住。
+        command = [self.cli] + list(args)
+        out_path = os.path.join(self.data_dir, "cli-out.txt")
+        err_path = os.path.join(self.data_dir, "cli-err.txt")
+        with open(out_path, "wb") as out, open(err_path, "wb") as err:
+            try:
+                code = subprocess.run(command, env=env or self.env, stdin=subprocess.DEVNULL,
+                                      stdout=out, stderr=err, timeout=30).returncode
+            except subprocess.TimeoutExpired:
+                code = -1
+
+        def read(path):
+            with open(path, "rb") as handle:
+                return handle.read().decode("utf-8", "replace")
+
+        return subprocess.CompletedProcess(command, code, read(out_path), read(err_path))
 
     def start(self):
         self.proc = subprocess.Popen([self.exe], env=self.env)
