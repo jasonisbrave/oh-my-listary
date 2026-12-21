@@ -210,6 +210,18 @@ fn write_bmp(path: &Path, width: i32, height: i32, pixels: &[u8]) {
 }
 
 fn snapshot(name: &str, dpi: u32, width: i32, height: i32, model: PaletteModel) {
+    snapshot_with_options(name, dpi, width, height, model, 14, true);
+}
+
+fn snapshot_with_options(
+    name: &str,
+    dpi: u32,
+    width: i32,
+    height: i32,
+    model: PaletteModel,
+    font_size: i32,
+    show_process: bool,
+) {
     let theme = theme_for(
         if name.starts_with("light") {
             "light"
@@ -217,9 +229,10 @@ fn snapshot(name: &str, dpi: u32, width: i32, height: i32, model: PaletteModel) 
             "dark"
         },
         dpi,
-        14,
+        font_size,
     );
     let mut painter = Painter::new(dpi);
+    painter.set_show_process(show_process);
     let mut surface = Surface::new(width, height);
     painter.paint_to_memory(surface.memory.0 as isize, width, height, &model, &theme);
     let pixels = surface.pixels_24();
@@ -287,4 +300,43 @@ fn dark_192_windows_files_notice() {
     model.status = "Everything · 搜索完成".to_string();
     model.file_pending = true;
     snapshot("dark_192_windows_files_notice", 192, 1440, 840, model);
+}
+
+#[test]
+fn dark_96_font18_windows_files() {
+    snapshot_with_options(
+        "dark_96_font18_windows_files",
+        96,
+        720,
+        420,
+        windows_files_model(),
+        18,
+        true,
+    );
+}
+
+#[test]
+fn dark_96_font10_windows() {
+    snapshot_with_options(
+        "dark_96_font10_windows",
+        96,
+        720,
+        420,
+        windows_model(),
+        10,
+        true,
+    );
+}
+
+#[test]
+fn dark_96_show_process_off_windows_files() {
+    snapshot_with_options(
+        "dark_96_show_process_off_windows_files",
+        96,
+        720,
+        420,
+        windows_files_model(),
+        14,
+        false,
+    );
 }

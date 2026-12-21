@@ -38,6 +38,24 @@ fn model(entries: Vec<Entry>) -> PaletteModel {
     }
 }
 
+fn theme_metrics(theme: &Theme) -> [i32; 13] {
+    [
+        theme.border_width(),
+        theme.padding_x(),
+        theme.padding_top(),
+        theme.padding_bottom(),
+        theme.input_height(),
+        theme.section_gap(),
+        theme.status_height(),
+        theme.entry_row_height(),
+        theme.group_header_height(),
+        theme.empty_row_height(),
+        theme.text_padding(),
+        theme.text_gap(),
+        theme.chrome_height(),
+    ]
+}
+
 #[test]
 fn empty_query_has_chinese_prompt_and_one_row() {
     let theme = Theme::default();
@@ -220,4 +238,38 @@ fn theme_falls_back_to_dark_and_scales_metrics() {
     assert!(dark.input_bg_brush() != 0);
     assert_eq!(light.entry_row_height(), 60);
     assert_eq!(light.padding_x(), 18);
+}
+
+#[test]
+fn larger_font_size_increases_row_and_chrome_heights() {
+    let default = theme_for("dark", 96, 14);
+    let larger = theme_for("dark", 96, 20);
+    assert!(larger.entry_row_height() > default.entry_row_height());
+    assert!(larger.input_height() > default.input_height());
+    assert!(larger.group_header_height() > default.group_header_height());
+    assert!(larger.status_height() > default.status_height());
+    assert!(larger.chrome_height() > default.chrome_height());
+}
+
+#[test]
+fn font_size_is_clamped_to_supported_range() {
+    let minimum = theme_for("dark", 96, 8);
+    let maximum = theme_for("dark", 96, 32);
+    assert_eq!(
+        theme_metrics(&theme_for("dark", 96, 2)),
+        theme_metrics(&minimum)
+    );
+    assert_eq!(
+        theme_metrics(&theme_for("dark", 96, 99)),
+        theme_metrics(&maximum)
+    );
+}
+
+#[test]
+fn default_font_size_preserves_original_metrics() {
+    let theme = theme_for("dark", 96, 14);
+    assert_eq!(
+        theme_metrics(&theme),
+        [1, 12, 10, 8, 40, 8, 20, 40, 24, 40, 10, 12, 96]
+    );
 }

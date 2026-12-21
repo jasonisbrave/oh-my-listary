@@ -49,7 +49,6 @@ impl Drop for OffscreenBuffer {
 pub struct Painter {
     dpi: u32,
     buffer: Option<OffscreenBuffer>,
-    #[allow(dead_code)]
     show_process: bool,
 }
 
@@ -115,7 +114,7 @@ impl Painter {
         let Some(buffer) = self.buffer.as_ref() else {
             return;
         };
-        draw_scene(buffer.hdc, width, height, model, theme);
+        draw_scene(buffer.hdc, width, height, model, theme, self.show_process);
         // SAFETY: 两个 DC 在调用期间均有效，源位图尺寸与复制区域一致。
         let _ = unsafe { BitBlt(target, 0, 0, width, height, Some(buffer.hdc), 0, 0, SRCCOPY) };
     }
@@ -195,7 +194,14 @@ fn fill_rect(hdc: HDC, rect: Rect, brush: isize) {
     }
 }
 
-fn draw_scene(hdc: HDC, width: i32, height: i32, model: &PaletteModel, theme: &Theme) {
+fn draw_scene(
+    hdc: HDC,
+    width: i32,
+    height: i32,
+    model: &PaletteModel,
+    theme: &Theme,
+    show_process: bool,
+) {
     let panel = layout(width, height, model, theme);
     let full = Rect {
         left: 0,
@@ -251,7 +257,14 @@ fn draw_scene(hdc: HDC, width: i32, height: i32, model: &PaletteModel, theme: &T
                 ),
                 RowKind::Entry { index } => {
                     if let Some(entry) = model.entries.get(*index) {
-                        draw_entry(hdc, row.rect, entry, model.selected == *index, theme);
+                        draw_entry(
+                            hdc,
+                            row.rect,
+                            entry,
+                            model.selected == *index,
+                            theme,
+                            show_process,
+                        );
                     }
                 }
             }
@@ -304,7 +317,14 @@ fn draw_input(hdc: HDC, panel: &Layout, model: &PaletteModel, theme: &Theme) {
     }
 }
 
-fn draw_entry(hdc: HDC, rect: Rect, entry: &Entry, selected: bool, theme: &Theme) {
+fn draw_entry(
+    hdc: HDC,
+    rect: Rect,
+    entry: &Entry,
+    selected: bool,
+    theme: &Theme,
+    show_process: bool,
+) {
     if selected {
         fill_rect(hdc, rect, theme.selected_bg_brush());
     }
@@ -326,7 +346,11 @@ fn draw_entry(hdc: HDC, rect: Rect, entry: &Entry, selected: bool, theme: &Theme
     let (primary, secondary, primary_hits, secondary_hits) = match entry {
         Entry::Window { item, scored } => (
             item.title.as_str(),
-            item.exe_name.as_str(),
+            if show_process {
+                item.exe_name.as_str()
+            } else {
+                ""
+            },
             scored.title_hits.as_slice(),
             scored.exe_hits.as_slice(),
         ),

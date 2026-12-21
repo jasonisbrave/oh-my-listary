@@ -70,12 +70,12 @@ pub struct Theme {
 
 impl Default for Theme {
     fn default() -> Self {
-        Self::palette("dark", 96)
+        Self::palette("dark", 96, INPUT_FONT_SIZE)
     }
 }
 
 impl Theme {
-    fn palette(name: &str, dpi: u32) -> Self {
+    fn palette(name: &str, dpi: u32, font_size: i32) -> Self {
         let dark = name != "light";
         let (background, input, list, selected, border, accent) = if dark {
             (0x1e1e24, 0x2b2b33, 0x25252d, 0x3a6ea5, 0x44444f, 0x75a7d8)
@@ -103,7 +103,7 @@ impl Theme {
         let (text, secondary, group, selected_text) =
             (rgb(text), rgb(secondary), rgb(group), rgb(selected_text));
         let (hit, selected_hit, notice) = (rgb(hit), rgb(selected_hit), rgb(notice));
-        let scaled = |value| dpi::scale(value, dpi).max(1);
+        let scaled = |value| dpi::scale(scaled_size(value, font_size), dpi).max(1);
         Self {
             name: if dark { "dark" } else { "light" }.to_string(),
             dpi,
@@ -146,11 +146,11 @@ impl Theme {
         }
     }
 
-    fn create_resources(&mut self) {
-        self.input_font = create_font(self.dpi, INPUT_FONT_SIZE);
-        self.list_font = create_font(self.dpi, LIST_FONT_SIZE);
-        self.group_font = create_font(self.dpi, GROUP_FONT_SIZE);
-        self.status_font = create_font(self.dpi, STATUS_FONT_SIZE);
+    fn create_resources(&mut self, font_size: i32) {
+        self.input_font = create_font(self.dpi, font_size);
+        self.list_font = create_font(self.dpi, scaled_size(LIST_FONT_SIZE, font_size));
+        self.group_font = create_font(self.dpi, scaled_size(GROUP_FONT_SIZE, font_size));
+        self.status_font = create_font(self.dpi, scaled_size(STATUS_FONT_SIZE, font_size));
         self.background_brush = create_brush(self.background_color);
         self.input_bg_brush = create_brush(self.input_bg_color);
         self.list_bg_brush = create_brush(self.list_bg_color);
@@ -298,6 +298,10 @@ fn raw(resource: Option<&OwnedGdiObject>) -> isize {
     resource.map_or(0, OwnedGdiObject::raw)
 }
 
+fn scaled_size(value: i32, font_size: i32) -> i32 {
+    (value * font_size + INPUT_FONT_SIZE / 2) / INPUT_FONT_SIZE
+}
+
 fn create_font(dpi_value: u32, point_size: i32) -> Option<OwnedGdiObject> {
     let face = wide(FONT_FACE);
     // 契约使用 96 DPI 逻辑像素字号；负值表示字符高度而非单元格高度。
@@ -332,8 +336,8 @@ fn create_brush(color: COLORREF) -> Option<OwnedGdiObject> {
 
 /// 按配置主题名与 DPI 创建主题；只有精确的 `"light"` 选择浅色，其余回落 dark。
 pub fn theme_for(name: &str, dpi: u32, font_size: i32) -> Theme {
-    let _ = font_size;
-    let mut theme = Theme::palette(name, dpi);
-    theme.create_resources();
+    let font_size = font_size.clamp(8, 32);
+    let mut theme = Theme::palette(name, dpi, font_size);
+    theme.create_resources(font_size);
     theme
 }
