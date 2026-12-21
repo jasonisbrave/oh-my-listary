@@ -7,11 +7,12 @@ use oml::ui::settings::{self, SettingsHooks};
 use serde_json::json;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Controls::{BST_CHECKED, BST_UNCHECKED};
+use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus, VK_ESCAPE, VK_TAB};
 use windows::Win32::UI::WindowsAndMessaging::{
-    BM_GETCHECK, BM_SETCHECK, CB_GETCURSEL, CB_SETCURSEL, GWL_STYLE, GetDlgCtrlID, GetDlgItem,
-    GetScrollInfo, GetWindowLongW, SB_VERT, SCROLLINFO, SIF_RANGE, SendMessageW, WM_COMMAND,
-    WM_GETTEXT, WM_GETTEXTLENGTH, WM_KEYDOWN, WS_VISIBLE,
+    BM_GETCHECK, BM_SETCHECK, BN_CLICKED, CB_GETCURSEL, CB_SETCURSEL, GWL_STYLE, GetDlgCtrlID,
+    GetDlgItem, GetScrollInfo, GetWindowLongW, SB_VERT, SCROLLINFO, SIF_RANGE, SendMessageW,
+    WM_COMMAND, WM_GETTEXT, WM_GETTEXTLENGTH, WM_KEYDOWN, WS_VISIBLE,
 };
 
 #[derive(Default)]
@@ -36,9 +37,10 @@ fn hooks() -> (SettingsHooks, Arc<Recorder>) {
                 save_recorder.saves.lock().unwrap().push(config.clone());
                 Ok(())
             }),
-            rebuild_index: Arc::new(move || {
+            rebuild_index: Some(Arc::new(move || {
                 *rebuild_recorder.rebuilds.lock().unwrap() += 1;
-            }),
+                Ok(())
+            })),
             index_status: Arc::new(move || {
                 let mut calls = status_recorder.status_calls.lock().unwrap();
                 *calls += 1;
@@ -279,6 +281,7 @@ fn py_test_rebuild_button_calls_callback_and_refreshes_status() {
     assert_eq!(*recorder.rebuilds.lock().unwrap(), 1);
     assert_eq!(*recorder.status_calls.lock().unwrap(), 2);
     assert_eq!(text(&dialog, settings::IDC_INDEX_STATUS), "索引状态 2");
+    assert_eq!(text(&dialog, settings::IDC_SAVE_ERROR), "");
 }
 
 #[test]
@@ -495,7 +498,7 @@ fn py_builtin_controls_visible_by_mode_and_save_mapping_unchanged() {
 fn py_test_rebuild_button_error_is_shown_inline() {
     let hooks = SettingsHooks {
         save: Arc::new(|_| Ok(())),
-        rebuild_index: Arc::new(|| panic!("扫描失败")),
+        rebuild_index: Some(Arc::new(|| Err("扫描失败".to_string()))),
         index_status: Arc::new(String::new),
     };
     let dialog =
@@ -506,6 +509,49 @@ fn py_test_rebuild_button_error_is_shown_inline() {
     let message = text(&dialog, settings::IDC_SAVE_ERROR);
     assert!(message.contains("重建文件索引失败"), "{message}");
     assert!(message.contains("扫描失败"), "{message}");
+}
+
+#[test]
+fn py_test_rebuild_button_disabled_when_no_callback() {
+    let no_callback = SettingsHooks {
+        save: Arc::new(|_| Ok(())),
+        rebuild_index: None,
+        index_status: Arc::new(|| "初始状态".to_string()),
+    };
+    let dialog =
+        settings::SettingsDialog::open_with_visibility(0, &config(), no_callback, false).unwrap();
+    let rebuild = item(&dialog, settings::IDC_REBUILD);
+    assert!(!unsafe { IsWindowEnabled(rebuild) }.as_bool());
+    // 向禁用按钮发送 BN_CLICKED 不应触发任何动作，也不显示错误。
+    unsafe {
+        SendMessageW(
+            HWND(dialog.hwnd() as *mut std::ffi::c_void),
+            WM_COMMAND,
+            Some(WPARAM(
+                ((BN_CLICKED as usize) << 16) | settings::IDC_REBUILD as usize,
+            )),
+            Some(LPARAM(rebuild.0 as isize)),
+        )
+    };
+    assert!(dialog.is_open());
+    assert_eq!(text(&dialog, settings::IDC_INDEX_STATUS), "初始状态");
+    assert_eq!(text(&dialog, settings::IDC_SAVE_ERROR), "");
+    // 禁用的重建按钮在 Tab 导航中也被跳过。
+    let previous = item(&dialog, settings::IDC_BUILTIN_EXCLUDE_PATHS);
+    unsafe { SetFocus(Some(previous)) }.unwrap();
+    press_key(&dialog, settings::IDC_BUILTIN_EXCLUDE_PATHS, VK_TAB.0);
+    assert_eq!(focused_id(), settings::IDC_SAVE);
+
+    // 提供回调后按钮启用；回调返回 Ok 时刷新状态行且不显示错误。
+    let (hooks, recorder) = hooks();
+    let dialog =
+        settings::SettingsDialog::open_with_visibility(0, &config(), hooks, false).unwrap();
+    let rebuild = item(&dialog, settings::IDC_REBUILD);
+    assert!(unsafe { IsWindowEnabled(rebuild) }.as_bool());
+    click(&dialog, settings::IDC_REBUILD);
+    assert_eq!(*recorder.rebuilds.lock().unwrap(), 1);
+    assert_eq!(text(&dialog, settings::IDC_INDEX_STATUS), "索引状态 2");
+    assert_eq!(text(&dialog, settings::IDC_SAVE_ERROR), "");
 }
 
 mod visual {

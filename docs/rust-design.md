@@ -312,7 +312,7 @@ pub const BUILTIN_RAW_KEYS: [(&str, &str); 3];    // ("roots","file_search_roots
 // src/ui/settings.rs
 pub struct SettingsHooks {
     pub save: Arc<dyn Fn(&crate::config::Config) -> Result<(), String> + Send + Sync>,
-    pub rebuild_index: Arc<dyn Fn() + Send + Sync>,
+    pub rebuild_index: Option<Arc<dyn Fn() -> Result<(), String> + Send + Sync>>,
     pub index_status: Arc<dyn Fn() -> String + Send + Sync>,
 }
 impl SettingsDialog {
@@ -380,7 +380,7 @@ impl Painter { pub fn set_show_process(&mut self, show: bool); }
 **`settings-ui`**（Win32 非模态顶层设置窗口，类名 `omlSettingsWindow`；`Drop` 调 `close()`）
 - `SettingsDialog::open`：在 `owner_hwnd` 所属线程创建并显示对话框（单实例由调用方保证）；失败 `Err(中文原因)`。
 - `SettingsHooks::save`：点击「保存」时在校验通过后调用；`Ok` 关闭窗口，`Err(中文原因)` 显示在窗口内并保持打开。
-- `rebuild_index`：点击「重建索引」时调用。
+- `rebuild_index`：点击「重建索引」时调用；`None` 时按钮禁用，`Err(中文原因)` 在窗口内显示。
 - `index_status`：打开窗口时、保存/重建后各调用一次，返回状态行文字。
 - `hwnd/is_open/focus/close`：查询窗口句柄/存活状态、前置、关闭。
 
