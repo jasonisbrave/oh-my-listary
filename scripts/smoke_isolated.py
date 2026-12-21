@@ -596,8 +596,8 @@ class Smoke:
         k.GetExitCodeProcess(self.remote, ctypes.byref(code))
         return code.value
 
-    def step_exit(self, via_cli=False):
-        name = "10 %s 后干净退出" % ("oml quit" if via_cli else "Exit 消息")
+    def step_exit(self, via_cli=False, number="10"):
+        name = "%s %s 后干净退出" % (number, "oml quit" if via_cli else "Exit 消息")
         if via_cli:
             done = self.cli_run("quit")
             if done.returncode != 0:
@@ -683,7 +683,7 @@ class Smoke:
                 time.sleep(0.5)
             self.record("17 自建索引收录启动后新建的文件", found is not None,
                         "" if found is not None else "15 秒内查询「%s」没有出现选中行" % stem)
-            self.step_exit()
+            self.step_exit(number="20")
             self.step_log("19 自建索引阶段日志无回调重入与 panic")
             try:
                 import sqlite3
