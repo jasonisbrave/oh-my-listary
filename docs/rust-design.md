@@ -441,6 +441,8 @@ impl Painter { pub fn set_show_process(&mut self, show: bool); }
 | 3 Detail | P1 体验（图标、两行、高亮、最近使用排序、UWP 名称、窗口过滤、IME 组字、右键菜单）与 P2/P3 质量；双击触发前用 `GetAsyncKeyState` 复核修饰键 | Oracle 门禁 + 用户试用 |
 | 切换 | 合并 `rust` → `main`，本机直接覆盖安装 Rust 版（exe 放在现部署目录 `D:\Code\Projects\oh-my-listary`，Run 键改指 `omlw.exe`），Python 版一并归档，README 重写 | 用户确认 |
 
+已知问题（改造前就有的、Python 版也有同类做法的）单独记在 `docs/known-issues.md`，留给后续阶段一并修复；Pass 3 开工前先过一遍。
+
 ## 10. 部署、推送与归档（用户 2026-12-19 决定）
 
 - **推送**：`rust` 分支按里程碑推送到 origin；合并到 `main` 之前仍须用户确认（对等并试用）。
