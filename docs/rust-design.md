@@ -446,3 +446,4 @@ impl Painter { pub fn set_show_process(&mut self, show: bool); }
 - **部署**：不另建 `%LOCALAPPDATA%` 安装目录；切换时在现部署目录原地覆盖——放 `omlw.exe` / `oml.exe`，Run 键从 `pythonw.exe omlw.pyw` 改为 `omlw.exe`（命令行各段带引号，不变量 6）；数据目录 `%APPDATA%\oh-my-listary\` 不变，配置与状态直接沿用。
 - **归档**：切换后本机 Python 版一并归档，不再保留可运行的 Python 入口；具体形式（移入 `legacy/python/` 或只留标签）切换时由用户定。
 - 覆盖安装与归档替换了开机自启项和现用文件，执行前独立复核并覆盖真实启动路径（Run 键 → `omlw.exe` → 托盘 → 热键唤出）。
+- **发布包**：免安装 zip `dist/oml-<版本>-win-x64.zip`，平铺 `omlw.exe`、`oml.exe`、`LICENSE`、`THIRD_PARTY_NOTICES.md`；打包命令 `powershell -ExecutionPolicy Bypass -File scripts\package_release.ps1`（加 `-SkipBuild` 可跳过 release 构建）；第三方许可见 `THIRD_PARTY_NOTICES.md`。
