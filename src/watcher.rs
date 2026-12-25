@@ -240,6 +240,29 @@ impl ChangeCoalescer {
         }
     }
 
+    /// 只把路径放回待重扫子树集合（不登记父目录），用于根目录重试等需要整树重扫的路径。
+    pub fn add_subtree(&self, path: &str) {
+        if path.is_empty() {
+            return;
+        }
+        let absolute = self.normalize(path);
+        if let Some(is_excluded) = &self.is_excluded
+            && is_excluded(&absolute)
+        {
+            return;
+        }
+        let mut pending = lock(&self.pending);
+        if pending.overflow_all {
+            return;
+        }
+        pending.subtrees.insert(absolute);
+        if pending.dirs.len() + pending.subtrees.len() > self.max_pending {
+            pending.overflow_all = true;
+            pending.dirs.clear();
+            pending.subtrees.clear();
+        }
+    }
+
     /// 只把目录放回待重扫集合（不登记子树），用于整批维护失败后原样放回目录项。
     pub fn add_dir(&self, path: &str) {
         if path.is_empty() {

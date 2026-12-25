@@ -11,7 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use oml::config::BuiltinConfig;
-use oml::index_service::IndexService;
+use oml::index_service::{IndexService, MAX_MAINTENANCE_RETRIES};
 use oml::indexer::{ENUM_HOOK, INDEX_FILENAME, IndexTestHook};
 use oml::logging;
 use oml::watcher::DirectoryWatcher;
@@ -435,5 +435,231 @@ fn ensure_ready_during_scan_does_not_queue_second_scan() {
         thread::sleep(Duration::from_millis(50));
     }
     assert!(!service.status().scanning);
+    service.shutdown();
+}
+
+#[test]
+fn fresh_ensure_ready_arms_watcher_before_scan_starts() {
+    let _lock = lock_tests();
+    let _guard = HookGuard::clear();
+    let temp = TempDir::new("armed-before-scan");
+    let root = temp.root();
+    fs::write(root.join("armed_scan.txt"), "x").expect("写入测试文件");
+    let data = temp.data();
+
+    let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let release_rx = Arc::new(Mutex::new(release_rx));
+    let first = Arc::new(AtomicBool::new(true));
+    let armed_at_scan_start = Arc::new(AtomicUsize::new(0));
+    let service = Arc::new(IndexService::new(&builtin(&root), &data));
+    let service_for_hook = Arc::clone(&service);
+    let armed_for_hook = Arc::clone(&armed_at_scan_start);
+    let hook: IndexTestHook = Arc::new(move || {
+        if first.swap(false, Ordering::SeqCst) {
+            armed_for_hook.store(service_for_hook.armed_watcher_count(), Ordering::SeqCst);
+            let _ = entered_tx.send(());
+            let guard = release_rx.lock().unwrap_or_else(|error| error.into_inner());
+            let _ = guard.recv_timeout(Duration::from_secs(10));
+        }
+    });
+    *ENUM_HOOK.lock().unwrap_or_else(|error| error.into_inner()) = Some(hook);
+
+    service.ensure_ready().expect("ensure_ready");
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("扫描线程应进入目录枚举钩子");
+    let armed = armed_at_scan_start.load(Ordering::SeqCst);
+    release_tx.send(()).expect("释放枚举钩子");
+    assert!(
+        armed >= 1,
+        "全新数据目录 ensure_ready 后，全量扫描线程开始时至少应有一个已武装监听，实际 {armed}"
+    );
+    assert!(
+        wait_scanned(&service, Duration::from_secs(10)),
+        "初始扫描应完成"
+    );
+    service.shutdown();
+}
+
+#[test]
+fn overflow_rescan_failure_requeues_root_and_retries() {
+    let _lock = lock_tests();
+    let temp = TempDir::new("overflow-retry");
+    let root = temp.root();
+    let root_text = path_string(&root);
+    let data = temp.data();
+    let service = IndexService::new(&builtin(&root), &data);
+    service
+        .set_watch_buffer_size(1024)
+        .expect("start 之前应可注入监听缓冲区大小");
+    service.start().expect("start");
+    service.activate().expect("activate");
+    assert!(
+        wait_scanned(&service, Duration::from_secs(10)),
+        "初始扫描应完成"
+    );
+    assert!(
+        wait_until(Duration::from_secs(5), || service.status().watching),
+        "监听应已启动"
+    );
+    let before_scan_id = read_scan_id(&data).expect("初始扫描后应有 scan_id");
+    service.set_root_rescan_failures_for_test(1);
+    thread::sleep(Duration::from_millis(200));
+
+    let total = create_parallel_burst(&root, 0) as i64;
+    assert!(
+        wait_until(Duration::from_secs(15), || {
+            service.maintenance_retry_count(&root_text) > 0
+        }),
+        "溢出后根目录重扫失败应重新入队并记录重试计数"
+    );
+    assert!(
+        wait_until(Duration::from_secs(20), || {
+            count_entries_with_prefix(&data, "overflowneedle-") == Some(total)
+                && service.maintenance_retry_count(&root_text) == 0
+        }),
+        "重新入队后的根目录重扫应最终索引全部 {total} 个文件并清除重试计数，剩余重试计数 {}",
+        service.maintenance_retry_count(&root_text)
+    );
+    assert_eq!(
+        service.maintenance_retry_count(&root_text),
+        0,
+        "重试成功后应清除重试计数"
+    );
+    assert!(
+        service.root_rescan_attempts() >= 2,
+        "应有首次失败与后续重试尝试，实际 {}",
+        service.root_rescan_attempts()
+    );
+    assert_eq!(
+        read_scan_id(&data).as_deref(),
+        Some(before_scan_id.as_str()),
+        "根目录重试不应触发全量扫描"
+    );
+    service.shutdown();
+}
+
+#[test]
+fn overflow_rescan_failure_is_capped_after_max_retries() {
+    let _lock = lock_tests();
+    let temp = TempDir::new("overflow-retry-cap");
+    let root = temp.root();
+    let root_text = path_string(&root);
+    let data = temp.data();
+    let service = IndexService::new(&builtin(&root), &data);
+    service
+        .set_watch_buffer_size(1024)
+        .expect("start 之前应可注入监听缓冲区大小");
+    service.start().expect("start");
+    service.activate().expect("activate");
+    assert!(
+        wait_scanned(&service, Duration::from_secs(10)),
+        "初始扫描应完成"
+    );
+    assert!(
+        wait_until(Duration::from_secs(5), || service.status().watching),
+        "监听应已启动"
+    );
+    assert_eq!(service.status().errors, 0);
+    service.set_root_rescan_failures_for_test(MAX_MAINTENANCE_RETRIES + 1);
+    thread::sleep(Duration::from_millis(200));
+
+    let _total = create_parallel_burst(&root, 0);
+    let max_attempts = (MAX_MAINTENANCE_RETRIES + 1) as u64;
+    assert!(
+        wait_until(Duration::from_secs(15), || {
+            service.root_rescan_attempts() >= max_attempts
+                && service.maintenance_retry_count(&root_text) == 0
+        }),
+        "根目录重扫失败应重试到上限 {max_attempts} 次尝试并清除重试计数，实际尝试 {}、剩余重试计数 {}",
+        service.root_rescan_attempts(),
+        service.maintenance_retry_count(&root_text)
+    );
+    assert!(
+        wait_until(Duration::from_secs(5), || service.status().errors >= 1),
+        "超过重试上限后应计入维护错误"
+    );
+    assert_eq!(
+        service.maintenance_retry_count(&root_text),
+        0,
+        "超过重试上限后应清除重试计数"
+    );
+    let attempts = service.root_rescan_attempts();
+    thread::sleep(Duration::from_millis(2500));
+    assert_eq!(
+        service.root_rescan_attempts(),
+        attempts,
+        "超过重试上限后不应再重新入队根目录"
+    );
+    assert_eq!(service.maintenance_retry_count(&root_text), 0);
+    service.shutdown();
+}
+
+#[test]
+fn watcher_restart_rescan_failure_requeues_root_until_cap() {
+    let _lock = lock_tests();
+    let temp = TempDir::new("restart-retry-cap");
+    let root = temp.root();
+    let root_text = path_string(&root);
+    fs::write(root.join("restart_initial.txt"), "x").expect("写入初始文件");
+    let data = temp.data();
+    let service = IndexService::new(&builtin(&root), &data);
+    service.start().expect("start");
+    service.activate().expect("activate");
+    assert!(
+        wait_scanned(&service, Duration::from_secs(10)),
+        "初始扫描应完成"
+    );
+    assert!(
+        wait_until(Duration::from_secs(5), || service.status().watching),
+        "监听应已启动"
+    );
+    assert!(service.armed_watcher_count() >= 1);
+    let errors_before = service.status().errors;
+    service.set_root_rescan_failures_for_test(MAX_MAINTENANCE_RETRIES + 1);
+
+    fs::remove_dir_all(&root).expect("删除根目录");
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            service.status().errors > errors_before
+        }),
+        "根目录删除后监听应报告错误并退出"
+    );
+    fs::create_dir_all(&root).expect("重建根目录");
+    assert!(
+        wait_until(Duration::from_secs(20), || {
+            service.maintenance_retry_count(&root_text) > 0
+        }),
+        "监听重启后的根目录重扫失败应重新入队"
+    );
+    let max_attempts = (MAX_MAINTENANCE_RETRIES + 1) as u64;
+    assert!(
+        wait_until(Duration::from_secs(20), || {
+            service.root_rescan_attempts() >= max_attempts
+                && service.maintenance_retry_count(&root_text) == 0
+        }),
+        "监听重启后的根目录重扫失败应重试到上限 {max_attempts} 次尝试并清除重试计数，实际尝试 {}、剩余重试计数 {}",
+        service.root_rescan_attempts(),
+        service.maintenance_retry_count(&root_text)
+    );
+    assert_eq!(
+        service.maintenance_retry_count(&root_text),
+        0,
+        "超过重试上限后应清除重试计数"
+    );
+    let attempts = service.root_rescan_attempts();
+    thread::sleep(Duration::from_millis(2500));
+    assert_eq!(
+        service.root_rescan_attempts(),
+        attempts,
+        "超过重试上限后不应再重新入队根目录"
+    );
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            service.armed_watcher_count() >= 1
+        }),
+        "根目录重建后监听应重新武装"
+    );
     service.shutdown();
 }
