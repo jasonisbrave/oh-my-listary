@@ -2080,6 +2080,7 @@ fn scan_worker(
     progress: Option<&(dyn Fn(ScanProgress) + Send + Sync)>,
     stop: &AtomicBool,
 ) -> Result<(), i64> {
+    let started = std::time::Instant::now();
     let mut dirs_count: i64 = 0;
     let mut files_count: i64 = 0;
     let mut errors: i64 = 0;
@@ -2154,11 +2155,22 @@ fn scan_worker(
     };
     let finished_iso = if can_finish {
         match finish_full_scan(shared, scan_id, &failed_dirs, errors, stop) {
-            Ok(Some(finished)) => Some(finished),
+            Ok(Some(finished)) => {
+                crate::logging::info(&format!(
+                    "自建索引全量扫描完成：用时 {} 秒，条目 {}（目录 {} / 文件 {}），读不了的目录 {} 个",
+                    started.elapsed().as_secs(),
+                    dirs_count + files_count,
+                    dirs_count,
+                    files_count,
+                    failed_dirs.len()
+                ));
+                Some(finished)
+            }
             Ok(None) => None,
             Err(_) => return Err(errors),
         }
     } else {
+        crate::logging::info("自建索引全量扫描没有跑完（配置变更、停用或退出），已扫到的部分保留");
         None
     };
 
