@@ -418,8 +418,9 @@ fn py_test_full_scan_uses_new_scan_id_and_removes_old_rows_after_success() {
     started_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("全量扫描未开始");
-    // 扫描尚未完成时旧条目仍可见，不是先清空再扫描。
-    assert_eq!(names(&search(&index, "old", 10)), vec!["old.txt"]);
+    // 按目录写差量：首目录（根）处理完即已删旧增新；扫描尚未结束，但不是整库清空。
+    assert!(search(&index, "old", 10).is_empty());
+    assert_eq!(names(&search(&index, "new", 10)), vec!["new.txt"]);
     assert!(index.stats().scanning);
     let _ = release_tx.send(());
     assert!(index.wait_idle(Some(Duration::from_secs(10))));
@@ -770,7 +771,8 @@ fn py_test_rescan_tree_success_uses_latest_scan_id() {
         .unwrap()
         .map(Result::unwrap)
         .collect();
-    assert_eq!(ids, [7].into_iter().collect());
+    // 未变化的子树根行保留原扫描号 1，只给新增的 b.txt 写入当前扫描号 7。
+    assert_eq!(ids, [1, 7].into_iter().collect());
 }
 
 #[test]
