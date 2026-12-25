@@ -521,9 +521,23 @@ fn rebuild_interleave_new_scan_failure_keeps_flag_until_next_success() {
         "没有成功完成的扫描时确认不得清除补扫标志"
     );
 
-    // 下一次成功扫描完成后才清标志。
+    // 没跑完后的重试有 10 秒退避：维护线程确认到「扫描已结束但没成功完成」之后，
+    // 退避期内再来 ensure_ready 也不应重新开始扫描。钩子从第三次枚举起不再捣乱，
+    // 重扫一旦发生就会成功，所以看完成号是否推进。
+    std::thread::sleep(Duration::from_millis(2500));
+    service.ensure_ready().expect("退避期内的 ensure_ready");
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!service.status().scanning, "退避期内不应重新开始全量扫描");
+    assert_eq!(
+        service.completed_scan_id(),
+        0,
+        "扫描没跑完后的重试应先退避 10 秒，不应立刻重新扫描"
+    );
+    assert!(service.force_full_scan(), "退避期内补扫标志必须保留");
+
+    // 用户再次点「重建索引」不受退避影响；下一次成功扫描完成后才清标志。
     clear_enum_hook();
-    service.ensure_ready().expect("ensure_ready");
+    service.rebuild().expect("再次 rebuild");
     assert!(
         wait_until(Duration::from_secs(10), || {
             service.completed_scan_id() > 0 && !service.status().scanning

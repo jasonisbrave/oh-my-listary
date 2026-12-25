@@ -1162,7 +1162,8 @@ fn process_pending_post_scan_rescans(
 ///
 /// 前三条规定「看的是哪一次扫描」：被分离的旧维护轮次带着旧句柄 / 旧代次进入时直接返回，
 /// 不会读到（更不会误清）新句柄的登记。第四条区分「成功完成」与「取消 / 被取代 / 出错」：
-/// 后三者不推进扫描号，标志保留，下一轮 `ensure_initial_scan` 按 10 秒退避重试。
+/// 后三者不推进扫描号，标志保留；第一次看到「扫描已结束但没成功完成」时安排 10 秒退避，
+/// 之后由 `ensure_initial_scan_for` 重试。
 fn reconcile_full_scan_request(inner: &Arc<Inner>, handle: &Arc<IndexHandle>, generation: u64) {
     let request = {
         let state = inner.lock_state();
@@ -1189,6 +1190,13 @@ fn reconcile_full_scan_request(inner: &Arc<Inner>, handle: &Arc<IndexHandle>, ge
         return;
     }
     if handle.index.completed_scan_id() <= request.before {
+        // 扫描已经结束却没有成功完成（出错，或被取代后没有后继）：标志保留，之后由
+        // `ensure_initial_scan_for` 重新启动。重试同样要退避——否则索引库持续出错时，
+        // 每一轮维护都会重新扫一遍盘。`scan_start_retry_at` 在各重置点清空，扫描成功启动时也清空。
+        let mut state = inner.lock_state();
+        if state.generation == generation && state.scan_start_retry_at.is_none() {
+            state.scan_start_retry_at = Some(Instant::now() + SCAN_START_RETRY_BACKOFF);
+        }
         return;
     }
     let mut state = inner.lock_state();
