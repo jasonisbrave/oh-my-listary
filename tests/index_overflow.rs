@@ -269,12 +269,19 @@ fn service_overflow_rescans_only_root_without_full_scan() {
     assert_eq!(before_scan_id, "1");
     thread::sleep(Duration::from_millis(200));
 
-    let total = create_parallel_burst(&root, 0) as i64;
-    let overflowed = wait_until(Duration::from_secs(5), || {
-        fs::read_to_string(log_dir.join("oml.log"))
-            .unwrap_or_default()
-            .contains("监听缓冲区溢出")
-    });
+    let mut total = 0i64;
+    let mut overflowed = false;
+    for attempt in 0..4 {
+        total += create_parallel_burst(&root, attempt) as i64;
+        overflowed = wait_until(Duration::from_secs(2), || {
+            fs::read_to_string(log_dir.join("oml.log"))
+                .unwrap_or_default()
+                .contains("监听缓冲区溢出")
+        });
+        if overflowed {
+            break;
+        }
+    }
     assert!(
         overflowed,
         "1024 字节缓冲区并发生成 {total} 个长文件名文件应触发监听缓冲区溢出并写入 warn 日志"
@@ -493,6 +500,9 @@ fn overflow_rescan_failure_requeues_root_and_retries() {
     service
         .set_watch_buffer_size(1024)
         .expect("start 之前应可注入监听缓冲区大小");
+    service
+        .set_min_rescan_interval(Duration::from_secs(3600))
+        .expect("start 之前应可调整最小重扫间隔");
     service.start().expect("start");
     service.activate().expect("activate");
     assert!(
@@ -508,24 +518,35 @@ fn overflow_rescan_failure_requeues_root_and_retries() {
     thread::sleep(Duration::from_millis(200));
 
     let total = create_parallel_burst(&root, 0) as i64;
+    // 真实缓冲区溢出依赖调度时序；这里直接注入同一根的溢出事件，
+    // 确保服务层一定走到「溢出根重扫失败 → 重新入队 → 重试成功」路径。
+    service
+        .inject_overflow_for_test(&root_text)
+        .expect("注入溢出事件");
+    // 突发创建可能跨过多个维护 tick：首次失败、重新入队、重试成功都可能
+    // 在 create_parallel_burst 返回前完成，因此不观察瞬时的重试计数，
+    // 只等待最终状态（全部索引、计数清零、至少重新入队一次）。
     assert!(
-        wait_until(Duration::from_secs(15), || {
-            service.maintenance_retry_count(&root_text) > 0
-        }),
-        "溢出后根目录重扫失败应重新入队并记录重试计数"
-    );
-    assert!(
-        wait_until(Duration::from_secs(20), || {
+        wait_until(Duration::from_secs(30), || {
             count_entries_with_prefix(&data, "overflowneedle-") == Some(total)
-                && service.maintenance_retry_count(&root_text) == 0
+                && service.root_retry_count(&root_text) == 0
+                && service.root_retry_requeues() >= 1
+                && service.root_rescan_attempts() >= 2
         }),
-        "重新入队后的根目录重扫应最终索引全部 {total} 个文件并清除重试计数，剩余重试计数 {}",
-        service.maintenance_retry_count(&root_text)
+        "重新入队后的根目录重扫应最终索引全部 {total} 个文件、清除重试计数并至少重新入队一次，剩余重试计数 {}，入队次数 {}，尝试 {}",
+        service.root_retry_count(&root_text),
+        service.root_retry_requeues(),
+        service.root_rescan_attempts()
     );
     assert_eq!(
-        service.maintenance_retry_count(&root_text),
+        service.root_retry_count(&root_text),
         0,
         "重试成功后应清除重试计数"
+    );
+    assert!(
+        service.root_retry_requeues() >= 1,
+        "根目录重扫失败后应重新入队，实际入队次数 {}",
+        service.root_retry_requeues()
     );
     assert!(
         service.root_rescan_attempts() >= 2,
@@ -551,6 +572,9 @@ fn overflow_rescan_failure_is_capped_after_max_retries() {
     service
         .set_watch_buffer_size(1024)
         .expect("start 之前应可注入监听缓冲区大小");
+    service
+        .set_min_rescan_interval(Duration::from_secs(3600))
+        .expect("start 之前应可调整最小重扫间隔");
     service.start().expect("start");
     service.activate().expect("activate");
     assert!(
@@ -565,23 +589,23 @@ fn overflow_rescan_failure_is_capped_after_max_retries() {
     service.set_root_rescan_failures_for_test(MAX_MAINTENANCE_RETRIES + 1);
     thread::sleep(Duration::from_millis(200));
 
-    let _total = create_parallel_burst(&root, 0);
+    service
+        .inject_overflow_for_test(&root_text)
+        .expect("注入溢出事件");
     let max_attempts = (MAX_MAINTENANCE_RETRIES + 1) as u64;
     assert!(
-        wait_until(Duration::from_secs(15), || {
+        wait_until(Duration::from_secs(30), || {
             service.root_rescan_attempts() >= max_attempts
-                && service.maintenance_retry_count(&root_text) == 0
+                && service.root_retry_count(&root_text) == 0
+                && service.status().errors >= 1
         }),
-        "根目录重扫失败应重试到上限 {max_attempts} 次尝试并清除重试计数，实际尝试 {}、剩余重试计数 {}",
+        "根目录重扫失败应重试到上限 {max_attempts} 次尝试、清除重试计数并计入维护错误，实际尝试 {}、剩余重试计数 {}、错误数 {}",
         service.root_rescan_attempts(),
-        service.maintenance_retry_count(&root_text)
-    );
-    assert!(
-        wait_until(Duration::from_secs(5), || service.status().errors >= 1),
-        "超过重试上限后应计入维护错误"
+        service.root_retry_count(&root_text),
+        service.status().errors
     );
     assert_eq!(
-        service.maintenance_retry_count(&root_text),
+        service.root_retry_count(&root_text),
         0,
         "超过重试上限后应清除重试计数"
     );
@@ -592,7 +616,7 @@ fn overflow_rescan_failure_is_capped_after_max_retries() {
         attempts,
         "超过重试上限后不应再重新入队根目录"
     );
-    assert_eq!(service.maintenance_retry_count(&root_text), 0);
+    assert_eq!(service.root_retry_count(&root_text), 0);
     service.shutdown();
 }
 
@@ -605,6 +629,9 @@ fn watcher_restart_rescan_failure_requeues_root_until_cap() {
     fs::write(root.join("restart_initial.txt"), "x").expect("写入初始文件");
     let data = temp.data();
     let service = IndexService::new(&builtin(&root), &data);
+    service
+        .set_min_rescan_interval(Duration::from_secs(3600))
+        .expect("start 之前应可调整最小重扫间隔");
     service.start().expect("start");
     service.activate().expect("activate");
     assert!(
@@ -626,25 +653,24 @@ fn watcher_restart_rescan_failure_requeues_root_until_cap() {
         }),
         "根目录删除后监听应报告错误并退出"
     );
+    let errors_after_delete = service.status().errors;
     fs::create_dir_all(&root).expect("重建根目录");
-    assert!(
-        wait_until(Duration::from_secs(20), || {
-            service.maintenance_retry_count(&root_text) > 0
-        }),
-        "监听重启后的根目录重扫失败应重新入队"
-    );
+    // 监听重启退避、四次失败尝试与最终放弃都可能跨较长时间，
+    // 不观察瞬时的重试计数，直接等待最终状态。
     let max_attempts = (MAX_MAINTENANCE_RETRIES + 1) as u64;
     assert!(
-        wait_until(Duration::from_secs(20), || {
+        wait_until(Duration::from_secs(40), || {
             service.root_rescan_attempts() >= max_attempts
-                && service.maintenance_retry_count(&root_text) == 0
+                && service.root_retry_count(&root_text) == 0
+                && service.status().errors > errors_after_delete
         }),
-        "监听重启后的根目录重扫失败应重试到上限 {max_attempts} 次尝试并清除重试计数，实际尝试 {}、剩余重试计数 {}",
+        "监听重启后的根目录重扫失败应重试到上限 {max_attempts} 次尝试、清除重试计数并计入维护错误，实际尝试 {}、剩余重试计数 {}、错误数 {}",
         service.root_rescan_attempts(),
-        service.maintenance_retry_count(&root_text)
+        service.root_retry_count(&root_text),
+        service.status().errors
     );
     assert_eq!(
-        service.maintenance_retry_count(&root_text),
+        service.root_retry_count(&root_text),
         0,
         "超过重试上限后应清除重试计数"
     );

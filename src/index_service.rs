@@ -82,6 +82,8 @@ struct State {
     /// 服务层调用 `FileIndex::run_maintenance` 的次数（仅供测试统计批提交）。
     maintenance_batches: u64,
     retry_counts: HashMap<String, usize>,
+    /// 配置根目录整树重扫的失败计数，与普通目录重试分开，避免普通目录成功重扫清零它。
+    root_retry_counts: HashMap<String, usize>,
     /// 各目录上一次成功重扫完成的时间，键为 `retry_key(path)`。
     last_rescan_success: HashMap<String, Instant>,
     /// 因限频被跳过的目录：键为 `retry_key(path)`，值为（原始路径，到期时间）。
@@ -94,6 +96,8 @@ struct State {
     root_rescan_failures: usize,
     /// 根目录重扫尝试次数（仅供测试统计重试次数）。
     root_rescan_attempts: u64,
+    /// 根目录重扫失败后重新入队的次数（仅供测试确认入队确实发生）。
+    root_retry_requeues: u64,
     watch_restart_times: HashMap<String, Instant>,
     watchers: Vec<WatcherEntry>,
     coalescer: Option<Arc<ChangeCoalescer>>,
@@ -245,12 +249,14 @@ impl IndexService {
             maintenance_errors: 0,
             maintenance_batches: 0,
             retry_counts: HashMap::new(),
+            root_retry_counts: HashMap::new(),
             last_rescan_success: HashMap::new(),
             deferred_rescans: HashMap::new(),
             min_rescan_interval: MIN_RESCAN_INTERVAL,
             watch_buffer_size: WATCH_BUFFER_SIZE,
             root_rescan_failures: 0,
             root_rescan_attempts: 0,
+            root_retry_requeues: 0,
             watch_restart_times: HashMap::new(),
             watchers: Vec::new(),
             coalescer: None,
@@ -327,6 +333,22 @@ impl IndexService {
         self.inner.lock_state().root_rescan_attempts
     }
 
+    /// 仅供测试统计根目录重扫失败后重新入队的次数。
+    #[doc(hidden)]
+    pub fn root_retry_requeues(&self) -> u64 {
+        self.inner.lock_state().root_retry_requeues
+    }
+
+    /// 仅供测试：直接向合并器注入一次指定根的缓冲区溢出事件，
+    /// 走与真实监听溢出相同的服务层处理路径，避免依赖真实缓冲区调度时序。
+    #[doc(hidden)]
+    pub fn inject_overflow_for_test(&self, root: &str) -> Result<(), String> {
+        let coalescer = self.inner.lock_state().coalescer.clone();
+        let coalescer = coalescer.ok_or_else(|| "合并器尚未启动，不能注入溢出事件".to_string())?;
+        coalescer.mark_overflow(root);
+        Ok(())
+    }
+
     /// 仅供测试读取某路径当前的重试计数。
     #[doc(hidden)]
     pub fn maintenance_retry_count(&self, path: &str) -> usize {
@@ -334,6 +356,18 @@ impl IndexService {
         self.inner
             .lock_state()
             .retry_counts
+            .get(&key)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// 仅供测试读取某配置根目录当前的重试计数。
+    #[doc(hidden)]
+    pub fn root_retry_count(&self, path: &str) -> usize {
+        let key = retry_key(path);
+        self.inner
+            .lock_state()
+            .root_retry_counts
             .get(&key)
             .copied()
             .unwrap_or(0)
@@ -355,7 +389,9 @@ impl IndexService {
             state.active = false;
             // 停用期间监听已停止，此间的变化无人记录：下次启用时必须全量扫描。
             state.force_full_scan = true;
-            // 重新启用时会强制全量扫描，限频与延后状态不再需要。
+            // 重新启用时会强制全量扫描，限频、重试与延后状态不再需要。
+            state.retry_counts.clear();
+            state.root_retry_counts.clear();
             state.last_rescan_success.clear();
             state.deferred_rescans.clear();
         }
@@ -435,6 +471,7 @@ impl IndexService {
         if state.generation == generation && !state.stopping {
             state.force_full_scan = false;
             state.retry_counts.clear();
+            state.root_retry_counts.clear();
             state.last_rescan_success.clear();
             state.deferred_rescans.clear();
         }
@@ -466,6 +503,10 @@ impl IndexService {
             state.started = false;
             state.index = None;
             state.stopping = false;
+            state.retry_counts.clear();
+            state.root_retry_counts.clear();
+            state.last_rescan_success.clear();
+            state.deferred_rescans.clear();
         }
         self.start()?;
         if was_active {
@@ -556,6 +597,7 @@ impl IndexService {
             state.watch_errors = 0;
             state.maintenance_errors = 0;
             state.retry_counts.clear();
+            state.root_retry_counts.clear();
             state.last_rescan_success.clear();
             state.deferred_rescans.clear();
             state.watch_restart_times.clear();
@@ -650,6 +692,7 @@ impl IndexService {
                 if state.generation == generation && !state.stopping {
                     state.force_full_scan = false;
                     state.retry_counts.clear();
+                    state.root_retry_counts.clear();
                     state.last_rescan_success.clear();
                     state.deferred_rescans.clear();
                 }
@@ -820,7 +863,11 @@ fn process_changes(inner: &Arc<Inner>) {
 
     for path in &batch.subtrees {
         if handle.index.is_path_excluded(path) {
-            clear_retry(inner, path);
+            if is_configured_root(&handle, path) {
+                clear_root_retry(inner, path);
+            } else {
+                clear_retry(inner, path);
+            }
             continue;
         }
         let target = Path::new(path);
@@ -876,6 +923,8 @@ fn process_changes(inner: &Arc<Inner>) {
                 for path in &outcome.done {
                     if dir_op_keys.contains(&retry_key(path)) {
                         record_rescan_success(inner, path);
+                    } else if is_configured_root(&handle, path) {
+                        clear_root_retry(inner, path);
                     } else {
                         clear_retry(inner, path);
                     }
@@ -895,7 +944,13 @@ fn process_changes(inner: &Arc<Inner>) {
                 }
                 for path in &outcome.deferred {
                     match handle.index.rescan_tree(path) {
-                        Ok(_) => clear_retry(inner, path),
+                        Ok(_) => {
+                            if is_configured_root(&handle, path) {
+                                clear_root_retry(inner, path);
+                            } else {
+                                clear_retry(inner, path);
+                            }
+                        }
                         Err(err) => {
                             if is_configured_root(&handle, path) {
                                 handle_root_maintenance_failure(
@@ -938,7 +993,7 @@ fn process_changes(inner: &Arc<Inner>) {
     for root in overflow_roots {
         crate::logging::warn(&format!("监听缓冲区溢出，重扫根目录：{root}"));
         match rescan_root_once(inner, &handle, &root) {
-            Ok(_) => clear_retry(inner, &root),
+            Ok(_) => {}
             Err(err) => handle_root_maintenance_failure(
                 inner,
                 &coalescer,
@@ -1058,6 +1113,13 @@ fn clear_retry(inner: &Arc<Inner>, path: &str) {
     state.retry_counts.remove(&key);
 }
 
+/// 清除配置根目录整树重扫的重试计数；普通目录重扫成功不应调用它。
+fn clear_root_retry(inner: &Arc<Inner>, path: &str) {
+    let key = retry_key(path);
+    let mut state = inner.lock_state();
+    state.root_retry_counts.remove(&key);
+}
+
 fn handle_maintenance_failure(inner: &Arc<Inner>, coalescer: &Arc<ChangeCoalescer>, path: &str) {
     let key = retry_key(path);
     let requeue = {
@@ -1099,13 +1161,15 @@ fn rescan_root_once(inner: &Arc<Inner>, handle: &IndexHandle, root: &str) -> Res
     if let Some(err) = take_injected_root_rescan_failure(inner) {
         return Err(err);
     }
-    handle
+    let count = handle
         .index
         .rescan_tree(root)
-        .map_err(|err| err.to_string())
+        .map_err(|err| err.to_string())?;
+    clear_root_retry(inner, root);
+    Ok(count)
 }
 
-/// 配置根目录重扫失败：与普通维护失败共用重试上限和计数，但按子树重新入队，
+/// 配置根目录重扫失败：使用独立的根目录重试计数，按子树重新入队，
 /// 避免把根目录的父目录（可能不在索引根列表内）一起纳入重扫。
 fn handle_root_maintenance_failure(
     inner: &Arc<Inner>,
@@ -1117,13 +1181,14 @@ fn handle_root_maintenance_failure(
     let key = retry_key(path);
     let (requeue, attempt) = {
         let mut state = inner.lock_state();
-        let count = state.retry_counts.get(&key).copied().unwrap_or(0);
+        let count = state.root_retry_counts.get(&key).copied().unwrap_or(0);
         if count < MAX_MAINTENANCE_RETRIES {
             let next = count + 1;
-            state.retry_counts.insert(key, next);
+            state.root_retry_counts.insert(key, next);
+            state.root_retry_requeues = state.root_retry_requeues.saturating_add(1);
             (true, next)
         } else {
-            state.retry_counts.remove(&key);
+            state.root_retry_counts.remove(&key);
             state.maintenance_errors = state.maintenance_errors.saturating_add(1);
             (false, count)
         }
@@ -1354,7 +1419,7 @@ fn ensure_watchers(
     let mut failures = Vec::new();
     for root in restart_roots {
         match rescan_root_once(inner, handle, &root) {
-            Ok(_) => clear_retry(inner, &root),
+            Ok(_) => {}
             Err(err) => failures.push((root, err)),
         }
     }
