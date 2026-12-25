@@ -411,12 +411,18 @@ fn worker_loop(
             }
         }
 
-        let service = {
+        let (service, request_epoch) = {
             let mut guard = state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard.latest_mode.clone_from(&latest.mode);
-            guard.index_service.clone()
+            let service = guard.index_service.clone();
+            // 执行本次查询之前先记下生命周期纪元：查询期间只要有人启用、重配或重建过索引
+            // （Everything 掉线后回落、控制窗口收到探测结果后启用、用户手动启用），纪元就会变，
+            // 基于这次查询的自动停用任务必须作废。不能等查询结束再取——那时取到的可能已是
+            // 激活之后的新纪元，会停掉刚启用的索引。
+            let request_epoch = service.as_ref().map(|service| service.lifecycle_epoch());
+            (service, request_epoch)
         };
         let outcome = execute(client.as_ref(), &latest, service.as_deref());
         let now = Instant::now();
@@ -467,9 +473,10 @@ fn worker_loop(
         {
             last_auto_switch = Some(now);
             everything_streak = 0;
-            // 记下决定停用那一刻的生命周期纪元：之后只要有人启用、重配或重建过索引
-            // （回落自建索引、用户手动启用、改配置），这个任务就作废，不能停掉刚启用的索引。
-            let epoch = index_service.lifecycle_epoch();
+            // 用请求开始前记下的生命周期纪元：查询期间或之后只要有人启用、重配或重建过索引
+            // （回落自建索引、控制窗口启用、用户手动启用、改配置），这个任务就作废，
+            // 不能停掉刚启用的索引。拿不到快照时用一个不可能相等的值，让条件停用必然落空。
+            let epoch = request_epoch.unwrap_or(u64::MAX);
             let mode_state = Arc::clone(&state);
             let gate = {
                 let guard = mode_state

@@ -3,6 +3,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -97,10 +98,14 @@ fn index_status_text_distinguishes_states() {
 
 // ---------- 可控 Everything 替身 ----------
 
+/// 查询进行中执行一次的动作：用来在「请求开始之后、决定停用之前」制造并发事件。
+type DuringSearch = Arc<Mutex<Option<Box<dyn Fn() + Send>>>>;
+
 struct FakeEverything {
     available: Arc<AtomicBool>,
     fail_search: Arc<AtomicBool>,
     empty_results: Arc<AtomicBool>,
+    during_search: DuringSearch,
 }
 
 impl FakeEverything {
@@ -109,6 +114,7 @@ impl FakeEverything {
             available: Arc::clone(available),
             fail_search: Arc::new(AtomicBool::new(false)),
             empty_results: Arc::new(AtomicBool::new(false)),
+            during_search: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -135,6 +141,14 @@ impl EverythingOps for FakeEverything {
         }
         if self.empty_results.load(Ordering::SeqCst) {
             return Ok(Vec::new());
+        }
+        let action = self
+            .during_search
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(action) = action {
+            action();
         }
         Ok(vec![FileHit {
             name: "needle_report.txt".to_string(),
@@ -342,13 +356,30 @@ fn auto_worker_flags(
     Arc<AtomicBool>,
     Arc<AtomicBool>,
 ) {
+    let (window, worker, fail_search, empty_results, _during_search) =
+        build_worker(available, service);
+    (window, worker, fail_search, empty_results)
+}
+
+/// 返回 `(窗口, worker, 查询失败开关, 空结果开关, 查询进行中的动作)`。
+fn build_worker(
+    available: &Arc<AtomicBool>,
+    service: &Arc<IndexService>,
+) -> (
+    TestWindow,
+    FileSearchWorker,
+    Arc<AtomicBool>,
+    Arc<AtomicBool>,
+    DuringSearch,
+) {
     let window = TestWindow::new();
     let fake = FakeEverything::new(available);
     let fail_search = Arc::clone(&fake.fail_search);
     let empty_results = Arc::clone(&fake.empty_results);
+    let during_search = Arc::clone(&fake.during_search);
     let worker = FileSearchWorker::new_with_everything(window.raw, Box::new(fake));
     worker.set_index_service(Some(Arc::clone(service)));
-    (window, worker, fail_search, empty_results)
+    (window, worker, fail_search, empty_results, during_search)
 }
 
 fn wait_inactive(service: &IndexService, timeout: Duration) -> bool {
@@ -702,6 +733,56 @@ fn worker_auto_falls_back_immediately_during_cooldown() {
         !fallback[0].status.contains("不可用"),
         "回落成功不应提示文件索引不可用：{}",
         fallback[0].status
+    );
+
+    worker.stop();
+    drop(worker);
+    service.shutdown();
+}
+
+#[test]
+fn worker_auto_activation_during_query_voids_auto_deactivate() {
+    let temp = TestTemp::new("activate-during-query");
+    let service = temp.service(true);
+    let available = Arc::new(AtomicBool::new(true));
+    let (mut window, worker, _fail_search, _empty_results, during_search) =
+        build_worker(&available, &service);
+
+    worker.submit(81, "needle", "auto", 8);
+    assert!(window.pump_until_results(1, Duration::from_secs(5)));
+    assert_eq!(window.take_results()[0].backend, Some(Backend::Everything));
+
+    // 第二次查询进行中，索引被重新启用（模拟控制窗口在这期间收到 Everything 不可用的
+    // 探测结果并启用索引）。停用任务如果用查询之后的纪元，就会停掉刚启用的索引。
+    let epoch_before = service.lifecycle_epoch();
+    {
+        let service = Arc::clone(&service);
+        *during_search
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Box::new(move || {
+            service.deactivate();
+            service.activate().expect("重新启用");
+        }));
+    }
+    worker.submit(82, "needle", "auto", 8);
+    assert!(window.pump_until_results(1, Duration::from_secs(5)));
+    assert_eq!(window.take_results()[0].backend, Some(Backend::Everything));
+
+    assert!(
+        service.lifecycle_epoch() != epoch_before,
+        "查询进行中应已重新启用过索引"
+    );
+    let epoch_after = service.lifecycle_epoch();
+    // 后台停用任务会在这段时间内跑完；它用的是查询之前的纪元，必须作废。
+    window.pump_for(Duration::from_millis(500));
+    assert!(
+        service.status().active,
+        "查询期间被重新启用的索引不能被这次查询的自动停用任务停掉"
+    );
+    assert_eq!(
+        service.lifecycle_epoch(),
+        epoch_after,
+        "停用任务作废后不应再改动索引的启停状态"
     );
 
     worker.stop();
