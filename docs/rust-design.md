@@ -236,6 +236,14 @@ pub type ScanProgressCallback = Arc<dyn Fn(ScanProgress) + Send + Sync>;
 pub fn is_reparse_point(st_file_attributes: u32) -> bool;
 pub fn default_roots() -> Vec<String>;
 
+/// 批量维护操作（Pass 2h 增，与 Python 不同）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MaintOp { RescanDir(String), RemoveSubtree(String), RescanTree(String) }
+/// `done` / `failed` / `deferred` 里是操作中的路径；`deferred` 只会是超过 `BATCH_TREE_DIR_LIMIT` 的 `RescanTree`。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MaintOutcome { pub done: Vec<String>, pub failed: Vec<String>, pub deferred: Vec<String> }
+pub const BATCH_TREE_DIR_LIMIT: usize = 200;
+
 impl FileIndex {
     pub fn open(data_dir: &Path, roots: Option<&[String]>, exclude_names: &[String], exclude_paths: &[String]) -> Result<FileIndex, IndexError>;
     pub fn start_scan(&self, rebuild: bool, progress: Option<ScanProgressCallback>) -> Result<(), IndexError>;
@@ -246,6 +254,7 @@ impl FileIndex {
     pub fn rescan_dir(&self, path: &str) -> Result<usize, IndexError>;
     pub fn remove_subtree(&self, path: &str) -> Result<(usize, usize), IndexError>;
     pub fn rescan_tree(&self, path: &str) -> Result<usize, IndexError>;
+    pub fn run_maintenance(&self, ops: &[MaintOp]) -> Result<MaintOutcome, IndexError>;
     pub fn search(&self, terms: &[String], limit: usize) -> Vec<crate::filesearch::FileHit>;
     pub fn close(&self, timeout: Option<Duration>) -> bool;
 }
@@ -254,23 +263,25 @@ impl FileIndex {
 /// 解析 ReadDirectoryChangesW 的缓冲区：返回 (动作, 相对路径)；非法条目跳过。
 pub fn parse_changes(data: &[u8]) -> Vec<(u32, String)>;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ChangeBatch { pub dirs: Vec<String>, pub subtrees: Vec<String>, pub overflow: bool }
+pub struct ChangeBatch { pub dirs: Vec<String>, pub subtrees: Vec<String>, pub overflow_roots: Vec<String>, pub overflow_all: bool }
 pub type PathPredicate = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 impl ChangeCoalescer {
     pub fn new(root: Option<&str>, is_excluded: Option<PathPredicate>, max_pending: usize) -> ChangeCoalescer;
     pub fn overflowed(&self) -> bool;
     pub fn pending_count(&self) -> usize;
-    pub fn mark_overflow(&self);
+    pub fn mark_overflow(&self, root: &str);
     pub fn add(&self, path: &str);
+    pub fn add_dir(&self, path: &str); // 只放回目录：整批维护失败后重新入队用
     pub fn take_batch(&self, max_dirs: usize) -> ChangeBatch;
 }
 pub type ChangeCallback = Arc<dyn Fn(&str) + Send + Sync>;
-pub type OverflowCallback = Arc<dyn Fn() + Send + Sync>;
+pub type OverflowCallback = Arc<dyn Fn(&str) + Send + Sync>; // 入参是发生溢出的根目录
 pub type ErrorCallback = Arc<dyn Fn(&str) + Send + Sync>;
 impl DirectoryWatcher {
     pub fn new(root: &str, on_change: ChangeCallback, is_excluded: Option<PathPredicate>, on_overflow: Option<OverflowCallback>, on_error: Option<ErrorCallback>, buffer_size: usize) -> Result<DirectoryWatcher, String>;
     pub fn start(&self) -> Result<(), String>;
     pub fn is_alive(&self) -> bool;
+    pub fn is_armed(&self) -> bool;
     pub fn stop(&self, timeout: Duration);
 }
 
@@ -280,12 +291,17 @@ pub const MAINTENANCE_BATCH: usize = 1000;
 pub const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(1);
 pub const MAX_MAINTENANCE_RETRIES: usize = 3;
 pub const WATCH_RESTART_BACKOFF: Duration = Duration::from_secs(10);
+pub const MIN_RESCAN_INTERVAL: Duration = Duration::from_secs(5);
+// 私有常量：WATCH_BUFFER_SIZE = 1 MiB、WATCH_ARM_GRACE = 5 秒、MAX_CONSECUTIVE_BATCH_FAILURES = 3。
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)] // 同上：去 Copy
 pub struct ServiceStatus { pub entries: i64, pub dirs: i64, pub files: i64, pub scanning: bool, pub watching: bool, pub active: bool, pub last_scan_iso: Option<String>, pub errors: i64 }
 
 impl IndexService {
     pub fn new(builtin: &crate::config::BuiltinConfig, data_dir: &Path) -> IndexService;
+    #[doc(hidden)] pub fn set_min_rescan_interval(&self, interval: Duration) -> Result<(), String>; // 仅 start() 前
+    #[doc(hidden)] pub fn set_watch_buffer_size(&self, size: usize) -> Result<(), String>; // 仅 start() 前
+    #[doc(hidden)] pub fn maintenance_batches(&self) -> u64;
     pub fn start(&self) -> Result<(), String>;
     pub fn activate(&self) -> Result<(), String>;
     pub fn deactivate(&self);
@@ -343,21 +359,22 @@ impl Painter { pub fn set_show_process(&mut self, show: bool); }
 - `is_reparse_point`：判定 `FILE_ATTRIBUTE_REPARSE_POINT (0x400)` 位，纯函数（`oml/indexer.py:58-62`）。
 - `default_roots`：枚举本机固定盘根（`oml/indexer.py:63-77`）。
 - `FileIndex::open`：在 `data_dir` 打开/初始化 `index.sqlite3`，校验 `SCHEMA_VERSION` 不符时重建 schema；打开失败 `Err(Open)`，SQL 失败 `Err(Sqlite)`，已关闭 `Err(Closed)`（`oml/indexer.py:144-183`）。
-- `start_scan`：起扫描线程；`rebuild=true` 与 `false` 相同，均执行非破坏性的全量重扫（不删库，写入新 `scan_id` 并在扫描完成后清理旧 `scan_id` 行，失败子树保留旧行）；`progress` 在扫描线程回调；失败返回 `Err`（`oml/indexer.py:299-338`）。
+- `start_scan`：起扫描线程；`rebuild=true` 与 `false` 相同，均执行非破坏性的全量重扫，**按目录差量**（Pass 2h 起，与 Python 不同）：每个目录枚举到的行与库里的旧行比较，只写增删，没变的行不动它的 `rowid` / `scan_id`；扫描期间每累计 50,000 行或 256 个目录提交一次（空库第一次建索引同样按组提交，不再每个目录一个事务），取消时先提交已扫完的目录；扫描结束后流式清理「父目录已不存在」的失效行（只写一行日志：删除条数与其中目录数），读不了的目录保留旧行；`progress` 在扫描线程回调；完成与没跑完各写一行日志；失败返回 `Err`（`oml/indexer.py:299-338`）。
 - `cancel_scan`：置取消标志，任意线程可调，不阻塞（`oml/indexer.py:339-342`）。
 - `wait_idle`：等扫描线程结束，超时返回 `false`（`oml/indexer.py:343-352`）。
 - `is_path_excluded`：按配置的目录名/路径排除规则判定（`oml/indexer.py:356-369`）。
 - `stats`：读计数与扫描状态快照（`oml/indexer.py:554-573`）。
-- `rescan_dir`：单目录重扫并替换其直接子项，返回变更条数；失败 `Err(Rescan)`（`oml/indexer.py:574-617`）。
+- `rescan_dir`：单目录重扫并对齐其直接子项，返回变更条数；差量提交（只写增删，没变的行不动 `rowid` / `scan_id`），目录枚举在锁外、写库前复查扫描号与停止标志；失败 `Err(Rescan)`（`oml/indexer.py:574-617`）。
 - `remove_subtree`：删除某子树及其目录项，返回 `(条目数, 目录数)`；失败 `Err(Rescan)`（`oml/indexer.py:618-647`）。
-- `rescan_tree`：重扫目录树并对齐条目，返回插入条数；失败 `Err(Rescan)`（`oml/indexer.py:648-771`）。
+- `rescan_tree`：重扫目录树并对齐条目，返回插入条数；流式差量：边枚举边按目录提交，不先把整棵子树读进内存，收尾时流式清理子树内的失效行；失败 `Err(Rescan)`（`oml/indexer.py:648-771`）。
+- `run_maintenance`（Pass 2h 增）：一轮维护里的全部操作合成一次调用，常规情况只提交一个事务（实测：一行改动单独提交约 42 KB，合成后约 0.7 KB）。文件系统枚举全部在锁外完成，锁内只读旧行、写差异、提交（不变量 17）；准备阶段累计行数超过 500,000 时先提交再继续。单个操作失败不影响同批其他操作（进 `failed`，它的行保持原样）；`RescanTree` 超过 `BATCH_TREE_DIR_LIMIT`（200）个目录时不动它的行并进 `deferred`，由调用方单独 `rescan_tree`。遇到停止标志或扫描号变化时整批回滚并返回 `Err`，调用方重新入队。准备与写入之间到达的变化由监听送进下一批。
 - `search`：按词做候选查询（`CANDIDATE_FACTOR`/`CANDIDATE_CAP`）并排序返回 `FileHit`（`oml/indexer.py:772-815`）。
 - `close`：等在途扫描至超时后关闭 SQLite 连接，成功返回 `true`（`oml/indexer.py:254-283`）。
 
 **`watcher`**（`ChangeCoalescer` 与 `DirectoryWatcher` 均 `Send + Sync`）
 - `parse_changes`：顺序解析 `FILE_NOTIFY_INFORMATION` 记录，非法/截断条目跳过（`oml/watcher.py:15-43`）。
-- `ChangeCoalescer::new/overflowed/pending_count/mark_overflow/add/take_batch`：跨线程合并变更：`add` 归一化相对路径并入队（按目录/子树合并），超过 `max_pending` 置 overflow；`take_batch(max_dirs)` 取一批（含 subtree 则只走子树）；`mark_overflow` 由 watcher 溢出时置位（`oml/watcher.py:54-130`）。
-- `DirectoryWatcher::new/start/is_alive/stop`：为单个根建目录句柄与重叠 I/O；`start` 起监听线程（失败 `Err(String)`）；`stop(timeout)` 先等未完成 overlapped 读再退出；`Drop` 未停止时 `stop(3s)`（`oml/watcher.py:152-209`）。
+- `ChangeCoalescer::new/overflowed/pending_count/mark_overflow/add/add_dir/take_batch`：跨线程合并变更：`add` 归一化相对路径并入队（按目录/子树合并），超过 `max_pending` 置 `overflow_all`；`take_batch(max_dirs)` 取一批，溢出时 `dirs` / `subtrees` 为空并带回 `overflow_roots`（来源不明时 `overflow_all`，视为全部根）；`mark_overflow(root)` 由 watcher 溢出时调用，**只丢弃该根下已登记未处理的项**（所有监听根共用一个合并队列，不能整体清空，否则别的盘的变化会丢）；`add_dir` 只放回目录，供整批失败后重新入队（`oml/watcher.py:54-130`）。
+- `DirectoryWatcher::new/start/is_alive/is_armed/stop`：为单个根建目录句柄与重叠 I/O；`start` 在调用线程上同步发出第一次 `ReadDirectoryChangesW` 再起监听线程（失败 `Err(String)`），`is_armed()` 表示第一次读已在途、此后该根的变化不会漏；`stop(timeout)` 先等未完成 overlapped 读再退出；`Drop` 未停止时 `stop(3s)`（`oml/watcher.py:152-209`）。
 
 **`index-service`**（`IndexService: Send + Sync`；`Drop` 调 `shutdown()`）
 - 常量对应 `oml/index_service.py:16-24`（全量扫描最长 24 小时、维护批 1000、维护轮询 1 秒、最大重试 3、watcher 重启退避 10 秒）；另有 `MIN_RESCAN_INTERVAL`（5 秒）对 `process_changes` 中同一目录的成功重扫限频，跳过项登记为延后并在每个维护 tick 到期补扫。`set_min_rescan_interval`（`#[doc(hidden)]`，仅 `start()` 前有效）供测试注入间隔。已知取舍：延后重扫只保存在内存里，应用在间隔窗口（默认 5 秒）内退出时，那次变更要等该目录下一次变更或下一次全量扫描才进索引（Python 版同类窗口是 1 秒）；全量扫描期间到期的延后项会被幂等地补扫一次。
@@ -371,6 +388,10 @@ impl Painter { pub fn set_show_process(&mut self, show: bool); }
 - `search`：索引未打开时先 `ensure_ready()`（这一步会把服务置为启用），仍拿不到索引则返回空；否则转发 `FileIndex::search`（`oml/index_service.py:389-400`）。
 - `status`：汇总统计、扫描中、活跃、至少一个 watcher 存活即 `watching`、错误数（`oml/index_service.py:401-425`）。
 - `shutdown`：停维护线程、watcher 与索引（`oml/index_service.py:459` 起）。
+- **批量维护**（Pass 2h 增，与 Python 不同）：`process_changes` 每个 tick 把「被删除的路径 → `RemoveSubtree`」「目录事件 → `RescanTree`」「到期延后重扫与本批目录 → `RescanDir`」合成一次 `FileIndex::run_maintenance`，不再每个目录、每个被删文件各提交一个事务。整批 `Err` 时原样放回合并队列（不计入重试次数），连续失败超过 `MAX_CONSECUTIVE_BATCH_FAILURES`（3）次后丢弃该批并记一条 error，避免索引库持续出错时每秒失败一次。
+- **监听溢出**：缓冲区从 64 KiB 加到 1 MiB；溢出时只重扫发生溢出的那个根（`rescan_tree`，记一条 warn），不再排队全量重扫；扫描进行中溢出不重启扫描，同样重扫该根（保证已扫过的目录不丢变化）。
+- **监听武装**：全量扫描开始前最多等 `WATCH_ARM_GRACE`（5 秒）直到各根的监听都已武装（`is_armed()`），消除「扫描已开始、监听还没生效」之间的丢事件窗口；`status().watching` 的含义相应改为「至少一个监听已武装」。
+- **日志**（Pass 2h 增）：启用、停用、全量扫描开始（附原因）、完成（用时、条目、读不了的目录数）或没跑完各一行 info；索引清理删除失效行一行 info。
 
 **`settings-form`**（纯逻辑，不碰 Win32；对应 `oml/settings_form.py`）
 - 常量表：`RANGES`/`LABELS` 见 `oml/settings_form.py:14-27`；`BOOL_FIELDS` 见 `:28`；`FILE_SEARCH_MODE_LABEL`/`FILE_SEARCH_MAX_LABEL`/`BUILTIN_LIST_LABELS`/`BUILTIN_RAW_KEYS` 见 `:29-42`。
@@ -390,6 +411,7 @@ impl Painter { pub fn set_show_process(&mut self, show: bool); }
 **其他增量**
 - `launcher::launch_detached`：以无控制台方式启动同目录 `omlw.exe`（继承环境变量）；找不到返回 `Err`。
 - `messages::WM_APP_PROBE_RESULT = WM_APP + 13`：wParam 1 = Everything 可用，0 = 不可用；仅本进程内部使用。`ControlAction::Pause`/`Resume` 语义为暂停/恢复热键（面板与托盘仍可用，`oml/main.py:499-514`）。
+- **auto 模式自动停用**（Pass 2h 增，用户 2026-12-25 决定）：自建索引启用期间，连续 `AUTO_DEACTIVATE_STREAK`（2）次请求由 Everything 服务、且距上一次自动切换已过 `AUTO_SWITCH_COOLDOWN_SECS`（10 秒）→ 文件搜索线程先投结果，再在后台线程 `IndexService::deactivate()`（info 日志），完成后投 `messages::WM_APP_INDEX_SWITCHED = WM_APP + 14` 刷新托盘提示。Everything 不可用时仍回落自建索引（同样受 10 秒冷却约束，冷却期内返回空结果并提示「文件索引不可用」）。判定是纯函数 `filesearch::should_deactivate_builtin`；`EverythingOps` trait 是测试接缝。`cli::index_status_text_for` 给 `oml.exe status` 与设置窗口提供索引状态行，CLI 在 auto 模式下按 Everything 是否可用推断。
 - `FileSearchWorker::set_index_service`：传入即视自建后端可用（即使仍在扫描），`None` 取消。
 - `theme_for(name, dpi, font_size)`：`font_size` 来自配置（默认 14）；`Painter::set_show_process(show)`：绘制/主题套用处传入 `config.show_process`。
 
@@ -402,7 +424,7 @@ impl Painter { pub fn set_show_process(&mut self, show: bool); }
 5. 对外部进程的消息带超时且保证生效；启动路径不同步探测 Everything。
 6. 自启只写 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`，命令行各段带引号。
 7. `restart` 等控制窗口消失且互斥量释放后再启动新实例，最多等 5 秒（沿用 `oml/main.py:760-775`）。
-8. 索引（Pass 2）：扫描失败不删旧行；全表 `COUNT` 不进热路径；watcher 停止先等未完成的 overlapped 读；扫描进行中溢出只置标志不重启；停用后重新启用全量扫描。
+8. 索引（Pass 2）：扫描失败不删旧行；全表 `COUNT` 不进热路径；watcher 停止先等未完成的 overlapped 读；监听溢出只丢弃该根的待处理变化并重扫该根（其他根不受影响，不全量重扫；扫描进行中溢出不重启扫描）；停用后重新启用全量扫描。
 9. 配置写入原子化（临时文件 + rename），保留文件里的未知键；非法值回落默认并记日志（`hotkey` 除外：非法的热键字符串原样保留，由应用层解析失败后记 error 并禁用热键，不得回落成默认的 Ctrl+G 被意外注册）。
 10. 启动常驻实例的 shell 命令必须以 0 退出（操作纪律：OpenCode 会清理非零退出命令的进程树）。
 11. Everything 回复上限 16 MiB，且只接受 `dwData` 等于本次查询 cookie 的回复（`oml/everything.py:62`、473-526）。
@@ -413,6 +435,7 @@ impl Painter { pub fn set_show_process(&mut self, show: bool); }
 16. 持有窗口状态（`StateCell`）借用期间，不得调用任何可能同步重入窗口过程的 Win32 API（清单见 §5 的窗口状态所有权规则）。回调重入时外层借用必须已经释放：`dispatch` 遇到未释放的借用会丢弃该消息、记警告并累加 `dropped_messages`，正常运行期间这个计数恒为 0（冒烟脚本检查日志里没有「窗口回调重入」和「窗口过程发生 panic」）。
 17. `FileIndex` 内部用一把 `Mutex` 保护 SQLite 连接；文件系统遍历不得持锁；每批写入一个事务。
 18. `reconfigure` / `deactivate` / `shutdown` 必须使在途的 `ensure_open` / `ensure_ready` 失效，旧句柄不得在它们返回后被安装（以单调递增的 `generation` 校验，打开后的句柄仅在代际未变且未处于 stopping 时安装，否则在锁外关闭并返回错误）。
+19. `auto` 模式下 Everything 恢复后，自建索引必须自动停用：不能让用户看不见的维护开销（监听、重扫、写入）在 Everything 可用时继续跑。
 
 ## 7. 隔离与冒烟
 
@@ -430,6 +453,7 @@ impl Painter { pub fn set_show_process(&mut self, show: bool); }
 - 真机冒烟移植 `smoke_hotkey.py`、`smoke_tray.py`、`smoke_everything.py`、`smoke_index.py`、`smoke_index_watch.py` 的检查项。
 - 每个 lane 交付前：`cargo test`、`cargo clippy --all-targets -- -D warnings`、`cargo fmt --check`（只对自己的文件）。
 - 性能基准：`tests/index_search_bench.rs` 的 `bench_search_latency_and_recall`（`#[ignore]`）在合成百万行库上测自建索引检索的 p50 / p95 / 最大时延与 recall@50；运行 `cargo test --release --test index_search_bench -- --ignored --nocapture`（`OML_BENCH_ROWS`、`OML_BENCH_ITERS`、`OML_BENCH_DB`、`OML_BENCH_OUT` 可调）。2026-12-21 基线（release，100 万行，候选上限 1000）：`name_cf LIKE '%词%'` 用不上索引，需要扫全表的查询 p50 约 200 ms；命中数超过候选上限时 recall@50 只有 0–0.22（`report` 146472 命中 → 0，`合同` 9808 命中 → 0.10，`budget` 3909 命中 → 0.22），因为候选是按表顺序截取的任意 1000 行，真实 top-50 大多不在其中。
+- 写入量（Pass 2h）：门槛测试 `tests/index_scan_delta.rs`、`tests/index_scan_group_commit.rs`（空库第一次建索引按组提交 < 2 MB；内容不变再扫只写 meta）、`tests/index_batch_commit.rs`（400 条操作一次调用 WAL < 1 MB，逐条 > 4 MB）、`tests/index_batch_service.rs`、`tests/index_overflow.rs`、`tests/app_auto_mode.rs`；真实库副本上的量测 `tests/index_write_bench.rs`（`bench_scan_rescan_writes_on_real_db_copy`，`#[ignore]`）与 `tests/index_rescan_bench.rs`。整机对照用隔离实例量进程 I/O：真实库副本强制全量扫描，旧构建（24578f4）写 36.5 GB、340 秒，新构建写 1.7 GB（对应真实变更）约 70 秒；内容不变时再启动不触发全量扫描，每分钟写约 0.2 MB。
 
 ## 9. Pass 计划
 
