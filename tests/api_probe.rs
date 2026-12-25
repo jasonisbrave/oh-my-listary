@@ -486,6 +486,10 @@ fn probe_pass2_contracts() {
     let _: fn(&IndexService, &[String], usize) -> Vec<FileHit> = IndexService::search;
     let _: fn(&IndexService) -> ServiceStatus = IndexService::status;
     let _: fn(&IndexService) = IndexService::shutdown;
+    let _: fn(&IndexService, Duration) = IndexService::set_scan_start_retry_backoff_for_test;
+    let _: fn(&IndexService, Option<Arc<dyn Fn() + Send + Sync>>) =
+        IndexService::set_deactivate_hook_for_test;
+    let _: fn(&IndexService) -> usize = IndexService::coalescer_pending_count;
 
     // settings_form
     let _: fn(&serde_json::Value) -> Result<serde_json::Value, FieldErrors> =

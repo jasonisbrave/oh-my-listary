@@ -611,3 +611,333 @@ fn stale_handle_and_generation_do_not_clear_current_flag() {
 
     service.shutdown();
 }
+
+// ---------- 第六轮：旧维护轮次不得消费新代次状态、生命周期串行化、退避重试 ----------
+
+type MaintenanceReleases = Arc<Mutex<Vec<(thread::ThreadId, mpsc::Sender<()>)>>>;
+
+/// 只拦截维护线程（`oml-index-maintenance`）的目录枚举：进入时登记线程 id 并阻塞，
+/// 由测试按线程 id 单独放行；扫描线程（`oml-index-scan`）与监听线程的枚举直接通过。
+fn install_maintenance_enum_hook() -> (mpsc::Receiver<thread::ThreadId>, MaintenanceReleases) {
+    let (entered_tx, entered_rx) = mpsc::channel::<thread::ThreadId>();
+    let releases: MaintenanceReleases = Arc::new(Mutex::new(Vec::new()));
+    let hook_releases = Arc::clone(&releases);
+    let hook: IndexTestHook = Arc::new(move || {
+        let current = thread::current();
+        if !current
+            .name()
+            .is_some_and(|name| name.contains("oml-index-maintenance"))
+        {
+            return;
+        }
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        hook_releases
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push((current.id(), release_tx));
+        let _ = entered_tx.send(current.id());
+        let _ = release_rx.recv_timeout(Duration::from_secs(30));
+    });
+    *ENUM_HOOK.lock().unwrap_or_else(|error| error.into_inner()) = Some(hook);
+    (entered_rx, releases)
+}
+
+fn release_maintenance_thread(releases: &MaintenanceReleases, id: thread::ThreadId) {
+    let sender = {
+        let mut guard = releases.lock().unwrap_or_else(|error| error.into_inner());
+        let index = guard
+            .iter()
+            .position(|(thread_id, _)| *thread_id == id)
+            .expect("应登记了被阻塞的维护线程");
+        guard.remove(index).1
+    };
+    let _ = sender.send(());
+}
+
+#[test]
+fn stale_round_does_not_take_new_coalescer_batch() {
+    let _lock = lock_tests();
+    let _guard = HookGuard::clear();
+    let temp = TempDir::new("stale-round-batch");
+    let root = temp.root();
+    fs::write(root.join("alpha.txt"), "x").expect("写入测试文件");
+    let data = temp.data();
+
+    let (entered_rx, releases) = install_maintenance_enum_hook();
+    let service = IndexService::new(&builtin(&root), &data);
+    service.start().expect("start");
+    service.activate().expect("activate");
+    assert!(
+        wait_scanned(&service, Duration::from_secs(10)),
+        "首次全量扫描应完成"
+    );
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            service.armed_watcher_count() == 1
+        }),
+        "首个监听应武装"
+    );
+
+    // 1. 注入一次溢出，把维护线程冻结在溢出重扫的枚举里（避免下面移走根目录时
+    //    维护轮次撞上目录缺失窗口，把监听重启退避时间写进去）。
+    service
+        .inject_overflow_for_test(&path_string(&root))
+        .expect("注入溢出");
+    let old_thread = entered_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("维护线程应进入溢出根重扫");
+
+    // 2. 让旧监听线程退出（根目录改名再改回），制造一个需要重启的根。
+    let renamed = temp.path.join("root-away");
+    fs::rename(&root, &renamed).expect("移走根目录");
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            service.armed_watcher_count() == 0
+        }),
+        "根目录被移走后旧监听应退出"
+    );
+    fs::rename(&renamed, &root).expect("恢复根目录");
+
+    // 3. 放行被冻结的维护线程；下一轮 `ensure_watchers` 会重建监听并重扫根目录，
+    //    这次重扫把维护线程卡在「已捕获本轮、还没取批」的位置。
+    release_maintenance_thread(&releases, old_thread);
+    let blocked_thread = entered_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("重启监听后的根重扫应进入钩子");
+    assert_eq!(blocked_thread, old_thread, "仍是同一维护线程");
+
+    // 4. 重配：旧维护线程 3 秒后被分离；等新代次的全量扫描完成、新监听武装。
+    let old_generation = service.generation();
+    let completed_before = service.completed_scan_id();
+    let mut changed = builtin(&root);
+    changed.exclude_names.push("node_modules".to_string());
+    service.reconfigure(&changed).expect("reconfigure");
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            service.generation() > old_generation
+                && service.completed_scan_id() > completed_before
+                && !service.status().scanning
+        }),
+        "新代次的全量扫描应完成"
+    );
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            service.armed_watcher_count() == 1
+        }),
+        "新监听应武装"
+    );
+
+    // 5. 新代次也注入一次溢出：新的维护线程卡在取批之后（溢出重扫），还没看到新文件。
+    service
+        .inject_overflow_for_test(&path_string(&root))
+        .expect("新代次注入溢出");
+    let new_thread = entered_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("新维护线程应进入溢出根重扫");
+    assert_ne!(new_thread, old_thread, "应是新的维护线程");
+
+    // 6. 新建文件，事件进入新代次的合并器。
+    fs::write(root.join("beta.txt"), "y").expect("写入新文件");
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            service.coalescer_pending_count() > 0
+        }),
+        "新文件事件应进入新合并器"
+    );
+    let pending_before = service.coalescer_pending_count();
+
+    // 7. 只放行旧线程：旧轮次跑完后不得取走新合并器里的事件。
+    release_maintenance_thread(&releases, old_thread);
+    let taken_by_stale = wait_until(Duration::from_secs(2), || {
+        service.coalescer_pending_count() != pending_before
+    });
+    assert!(
+        !taken_by_stale,
+        "被分离的旧维护轮次不得取走新代次合并器的事件（pending_count={pending_before} → {}）",
+        service.coalescer_pending_count()
+    );
+    assert_eq!(
+        service.root_retry_count(&path_string(&root)),
+        0,
+        "旧维护轮次不得写入新代次的重试计数"
+    );
+    assert_eq!(
+        service.root_retry_requeues(),
+        0,
+        "旧维护轮次不得向新代次重新入队"
+    );
+
+    // 8. 撤掉钩子并放行新线程，新文件应被索引。
+    clear_enum_hook();
+    release_maintenance_thread(&releases, new_thread);
+    assert!(
+        wait_until(Duration::from_secs(15), || {
+            search_has(&service, "beta", "beta.txt")
+        }),
+        "新文件应被新代次的维护轮次索引"
+    );
+
+    service.shutdown();
+}
+
+fn install_slow_deactivate_hook(service: &IndexService) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+    let (entered_tx, entered_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let release_rx = Arc::new(Mutex::new(release_rx));
+    service.set_deactivate_hook_for_test(Some(Arc::new(move || {
+        let _ = entered_tx.send(());
+        let guard = release_rx.lock().unwrap_or_else(|error| error.into_inner());
+        let _ = guard.recv_timeout(Duration::from_secs(10));
+    })));
+    (entered_rx, release_tx)
+}
+
+#[test]
+fn activate_during_slow_deactivate_ends_enabled() {
+    let _lock = lock_tests();
+    let _guard = HookGuard::clear();
+    let temp = TempDir::new("slow-deactivate-activate");
+    let root = temp.root();
+    fs::write(root.join("alpha.txt"), "x").expect("写入测试文件");
+    let data = temp.data();
+
+    let service = Arc::new(IndexService::new(&builtin(&root), &data));
+    service.start().expect("start");
+    service.activate().expect("activate");
+    assert!(
+        wait_scanned(&service, Duration::from_secs(10)),
+        "首次全量扫描应完成"
+    );
+    let (entered_rx, release_tx) = install_slow_deactivate_hook(&service);
+
+    let deactivator = {
+        let service = Arc::clone(&service);
+        thread::spawn(move || service.deactivate())
+    };
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("停用应进入钩子");
+    let activator = {
+        let service = Arc::clone(&service);
+        thread::spawn(move || service.activate())
+    };
+    thread::sleep(Duration::from_millis(200));
+    release_tx.send(()).expect("放行停用");
+    deactivator.join().expect("停用线程不应 panic");
+    let activated = activator.join().expect("启用线程不应 panic");
+    assert!(
+        activated.is_ok(),
+        "停用完成后 activate 应成功：{activated:?}"
+    );
+    assert!(service.status().active, "activate 返回后索引应处于启用状态");
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            search_has(&service, "alpha", "alpha.txt")
+        }),
+        "启用后查询应能拿到结果"
+    );
+
+    service.set_deactivate_hook_for_test(None);
+    service.shutdown();
+}
+
+#[test]
+fn deactivate_if_unchanged_racing_activate_keeps_activated() {
+    let _lock = lock_tests();
+    let _guard = HookGuard::clear();
+    let temp = TempDir::new("deactivate-if-unchanged-activate");
+    let root = temp.root();
+    fs::write(root.join("alpha.txt"), "x").expect("写入测试文件");
+    let data = temp.data();
+
+    let service = Arc::new(IndexService::new(&builtin(&root), &data));
+    service.start().expect("start");
+    service.activate().expect("activate");
+    assert!(
+        wait_scanned(&service, Duration::from_secs(10)),
+        "首次全量扫描应完成"
+    );
+    let (entered_rx, release_tx) = install_slow_deactivate_hook(&service);
+    let epoch = service.lifecycle_epoch();
+
+    let deactivator = {
+        let service = Arc::clone(&service);
+        thread::spawn(move || service.deactivate_if_unchanged(epoch))
+    };
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("停用应进入钩子");
+    let activator = {
+        let service = Arc::clone(&service);
+        thread::spawn(move || service.activate())
+    };
+    thread::sleep(Duration::from_millis(200));
+    release_tx.send(()).expect("放行停用");
+    assert!(
+        deactivator.join().expect("停用线程不应 panic"),
+        "纪元未变时 deactivate_if_unchanged 应先完成停用"
+    );
+    let activated = activator.join().expect("启用线程不应 panic");
+    assert!(activated.is_ok(), "随后的 activate 应成功：{activated:?}");
+    assert!(
+        service.status().active,
+        "最终状态以 activate 为准：索引应处于启用状态"
+    );
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            search_has(&service, "alpha", "alpha.txt")
+        }),
+        "启用后查询应能拿到结果"
+    );
+
+    service.set_deactivate_hook_for_test(None);
+    service.shutdown();
+}
+
+#[test]
+fn scan_start_retry_backoff_elapses_and_rescans() {
+    let _lock = lock_tests();
+    let _guard = HookGuard::clear();
+    let temp = TempDir::new("retry-backoff");
+    let root = temp.root();
+    fs::write(root.join("alpha.txt"), "x").expect("写入测试文件");
+    let data = temp.data();
+
+    let (entered_rx, release_tx) = install_block_then_fail_enum();
+    let service = IndexService::new(&builtin(&root), &data);
+    service.set_scan_start_retry_backoff_for_test(Duration::from_millis(200));
+    service.start().expect("start");
+    service.activate().expect("activate");
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("首次全量扫描应进入目录枚举钩子");
+    service.rebuild().expect("扫描中 rebuild 应成功");
+    assert!(
+        wait_until(Duration::from_secs(10), || !service.status().scanning),
+        "失败的新扫描应结束"
+    );
+    assert_eq!(
+        service.completed_scan_id(),
+        0,
+        "被取消 / 出错的扫描不应推进完成扫描号"
+    );
+    assert!(service.force_full_scan(), "扫描失败后补扫标志必须保留");
+
+    // 释放被取代的旧扫描并撤掉失败注入：之后的重试应当成功。
+    release_tx.send(()).expect("释放旧扫描");
+    clear_enum_hook();
+
+    // 退避 200 毫秒到期后，维护轮次应自动开始并成功完成一次新的全量扫描，随后清掉标志。
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            service.completed_scan_id() > 0 && !service.status().scanning
+        }),
+        "退避到期后应自动重试并成功完成全量扫描"
+    );
+    assert!(
+        wait_until(Duration::from_secs(10), || !service.force_full_scan()),
+        "成功完成后应清除补扫标志"
+    );
+
+    service.shutdown();
+}
