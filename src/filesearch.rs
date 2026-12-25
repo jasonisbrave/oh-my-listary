@@ -1,6 +1,7 @@
 //! 文件搜索后端选择、线程调度与结果投递（FILES lane 实现）。
 
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -15,25 +16,29 @@ use crate::win::msg::{WM_APP_INDEX_SWITCHED, post_message};
 /// 搜索请求防抖窗口。
 const DEBOUNCE: Duration = Duration::from_millis(150);
 
-/// 自动停用自建索引所需的连续 Everything 服务次数。
+/// 自动停用自建索引所需的连续 Everything 成功服务次数。
 const AUTO_DEACTIVATE_STREAK: u32 = 2;
 
-/// 自动切换自建索引启停的最小间隔（秒）。
+/// 自动启用自建索引后，距上一次自动切换至少这么久才允许自动停用（秒），
+/// 避免 Everything 重建数据库时短暂不可用造成来回切换。
+///
+/// 冷却只约束「自动停用」方向；Everything 不可用时立即回落自建索引，不受此限制。
 const AUTO_SWITCH_COOLDOWN_SECS: u64 = 10;
 
 /// 判定本次由 Everything 服务的请求之后是否应停用自建索引。
 ///
-/// 仅 `auto` 模式生效；需要连续 2 次请求由 Everything 服务、距上一次自动切换
-/// 至少 10 秒，且自建索引当前处于启用状态。`builtin` / `everything` 模式永不自动切换。
+/// 仅 `auto` 模式生效；需要连续 2 次请求由 Everything 成功服务（查询无错误，空结果也算成功）、
+/// 距上一次自动切换至少 10 秒，且自建索引当前处于启用状态。
+/// `builtin` / `everything` 模式永不自动切换。
 pub fn should_deactivate_builtin(
     mode: &str,
-    served_by_everything: bool,
+    everything_ok: bool,
     builtin_active: bool,
     consecutive_everything: u32,
     seconds_since_last_switch: u64,
 ) -> bool {
     mode.eq_ignore_ascii_case("auto")
-        && served_by_everything
+        && everything_ok
         && builtin_active
         && consecutive_everything >= AUTO_DEACTIVATE_STREAK
         && seconds_since_last_switch >= AUTO_SWITCH_COOLDOWN_SECS
@@ -154,6 +159,10 @@ struct WorkerState {
     backend: Option<Backend>,
     status_text: String,
     index_service: Option<Arc<IndexService>>,
+    /// 工作线程最近一次处理的请求模式，供后台自动停用线程复核。
+    latest_mode: String,
+    /// 测试注入：自动停用线程在复核模式前等待的闸门（true 才继续）；正常为 None。
+    auto_deactivate_gate: Option<Arc<AtomicBool>>,
 }
 
 impl FileSearchWorker {
@@ -208,6 +217,16 @@ impl FileSearchWorker {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.index_service = service;
+    }
+
+    /// 测试注入：自动停用线程在复核模式前先等待 `gate` 变为 true（None 取消注入）。
+    #[doc(hidden)]
+    pub fn set_auto_deactivate_gate_for_test(&self, gate: Option<Arc<AtomicBool>>) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.auto_deactivate_gate = gate;
     }
 
     /// 停止工作线程并释放资源：发送停止信号 + join。可重复调用。
@@ -393,21 +412,17 @@ fn worker_loop(
         }
 
         let service = {
-            let guard = state
+            let mut guard = state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.latest_mode.clone_from(&latest.mode);
             guard.index_service.clone()
         };
+        let outcome = execute(client.as_ref(), &latest, service.as_deref());
         let now = Instant::now();
-        let outcome = execute(
-            client.as_ref(),
-            &latest,
-            service.as_deref(),
-            last_auto_switch,
-            now,
-        );
-        let served_by_everything = outcome.results.backend == Some(Backend::Everything);
-        if served_by_everything {
+        let everything_ok = outcome.everything_ok;
+        // 只有 Everything 查询真正成功（无错误）才累计；出错、回落自建索引、无后端都清零。
+        if everything_ok {
             everything_streak = everything_streak.saturating_add(1);
         } else {
             everything_streak = 0;
@@ -444,7 +459,7 @@ fn worker_loop(
             .is_some_and(|index_service| index_service.status().active);
         if should_deactivate_builtin(
             &latest.mode,
-            served_by_everything,
+            everything_ok,
             builtin_active,
             everything_streak,
             elapsed,
@@ -452,9 +467,32 @@ fn worker_loop(
         {
             last_auto_switch = Some(now);
             everything_streak = 0;
+            let mode_state = Arc::clone(&state);
+            let gate = {
+                let guard = mode_state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.auto_deactivate_gate.clone()
+            };
             let spawned = std::thread::Builder::new()
                 .name("oml-auto-deactivate".to_string())
                 .spawn(move || {
+                    if let Some(gate) = gate {
+                        while !gate.load(Ordering::SeqCst) {
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                    }
+                    // 停用前复核：用户可能已把模式切走，旧任务不能停用刚启用的自建索引。
+                    let still_auto = {
+                        let guard = mode_state
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        guard.latest_mode.eq_ignore_ascii_case("auto")
+                    };
+                    if !still_auto {
+                        crate::logging::info("模式已不是 auto，跳过自动停用自建索引");
+                        return;
+                    }
                     index_service.deactivate();
                     // 停用完成后再通知控制窗口刷新托盘提示。
                     let _ = post_message(notify_hwnd, WM_APP_INDEX_SWITCHED, 0, 0);
@@ -474,34 +512,28 @@ fn worker_loop(
 struct ExecuteOutcome {
     results: FileResults,
     builtin_activated: bool,
+    /// 本次请求是否由 Everything 成功服务（查询无错误；空结果也算成功）。
+    everything_ok: bool,
 }
 
 fn execute(
     client: &dyn EverythingOps,
     request: &Request,
     index_service: Option<&IndexService>,
-    last_auto_switch: Option<Instant>,
-    now: Instant,
 ) -> ExecuteOutcome {
     let everything_available = client.is_available();
     let builtin_configured = index_service.is_some();
     let builtin_active = index_service.is_some_and(|service| service.status().active);
     let auto_mode = request.mode.eq_ignore_ascii_case("auto");
-    let cooldown_elapsed = last_auto_switch.is_none_or(|switched| {
-        now.saturating_duration_since(switched) >= Duration::from_secs(AUTO_SWITCH_COOLDOWN_SECS)
-    });
-    let auto_fallback_blocked = auto_mode
-        && !everything_available
-        && builtin_configured
-        && !builtin_active
-        && !cooldown_elapsed;
-    let builtin_available = builtin_configured && !auto_fallback_blocked;
-    let backend = select_backend(&request.mode, everything_available, builtin_available);
+    // Everything 不可用时立即回落自建索引，冷却不约束这个方向。
+    let backend = select_backend(&request.mode, everything_available, builtin_configured);
     let Some(backend) = backend else {
         let status = if request.mode.eq_ignore_ascii_case("everything") {
             format_status(false, None)
+        } else if everything_available {
+            "文件索引不可用：未配置自建索引".to_string()
         } else {
-            "文件索引不可用：Everything 未运行且自建索引未启用".to_string()
+            "文件索引不可用：Everything 未运行且未配置自建索引".to_string()
         };
         return ExecuteOutcome {
             results: FileResults {
@@ -511,6 +543,7 @@ fn execute(
                 status,
             },
             builtin_activated: false,
+            everything_ok: false,
         };
     };
     let terms = split_terms(&request.query);
@@ -530,33 +563,41 @@ fn execute(
                         status,
                     },
                     builtin_activated: false,
+                    everything_ok: true,
                 };
             }
             let candidate_limit = request.max_results.saturating_mul(4).max(64);
             let candidate_limit = u32::try_from(candidate_limit).unwrap_or(u32::MAX);
-            let results = match client.search(&request.query, candidate_limit) {
+            let (results, everything_ok) = match client.search(&request.query, candidate_limit) {
                 Ok(candidates) => {
                     let hits = rank_file_hits(&request.query, &candidates, request.max_results);
-                    FileResults {
-                        seq: request.seq,
-                        hits,
-                        backend: Some(Backend::Everything),
-                        status,
-                    }
+                    (
+                        FileResults {
+                            seq: request.seq,
+                            hits,
+                            backend: Some(Backend::Everything),
+                            status,
+                        },
+                        true,
+                    )
                 }
                 Err(err) => {
                     crate::logging::error(&format!("文件搜索失败：{err}"));
-                    FileResults {
-                        seq: request.seq,
-                        hits: Vec::new(),
-                        backend: Some(Backend::Everything),
-                        status: err,
-                    }
+                    (
+                        FileResults {
+                            seq: request.seq,
+                            hits: Vec::new(),
+                            backend: Some(Backend::Everything),
+                            status: err,
+                        },
+                        false,
+                    )
                 }
             };
             ExecuteOutcome {
                 results,
                 builtin_activated: false,
+                everything_ok,
             }
         }
         Backend::Builtin => {
@@ -566,9 +607,10 @@ fn execute(
                         seq: request.seq,
                         hits: Vec::new(),
                         backend: None,
-                        status: "文件索引不可用：自建索引未启用".to_string(),
+                        status: "文件索引不可用：未配置自建索引".to_string(),
                     },
                     builtin_activated: false,
+                    everything_ok: false,
                 };
             };
             if let Err(err) = service.ensure_ready() {
@@ -581,6 +623,7 @@ fn execute(
                         status: err,
                     },
                     builtin_activated: false,
+                    everything_ok: false,
                 };
             }
             let builtin_activated = auto_mode && !builtin_active;
@@ -603,6 +646,7 @@ fn execute(
                     status,
                 },
                 builtin_activated,
+                everything_ok: false,
             }
         }
     }

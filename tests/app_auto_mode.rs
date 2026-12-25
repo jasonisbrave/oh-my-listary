@@ -28,7 +28,7 @@ use windows::core::PCWSTR;
 
 #[test]
 fn should_deactivate_table() {
-    // 仅 auto 模式；连续 2 次由 Everything 服务；距上次切换 >= 10 秒；自建索引启用。
+    // 仅 auto 模式；连续 2 次 Everything 查询成功；距上次自动启用 >= 10 秒；自建索引启用。
     assert!(should_deactivate_builtin("auto", true, true, 2, 10));
     assert!(should_deactivate_builtin("AUTO", true, true, 3, 11));
     assert!(should_deactivate_builtin("auto", true, true, 2, u64::MAX));
@@ -99,6 +99,18 @@ fn index_status_text_distinguishes_states() {
 
 struct FakeEverything {
     available: Arc<AtomicBool>,
+    fail_search: Arc<AtomicBool>,
+    empty_results: Arc<AtomicBool>,
+}
+
+impl FakeEverything {
+    fn new(available: &Arc<AtomicBool>) -> Self {
+        Self {
+            available: Arc::clone(available),
+            fail_search: Arc::new(AtomicBool::new(false)),
+            empty_results: Arc::new(AtomicBool::new(false)),
+        }
+    }
 }
 
 impl EverythingOps for FakeEverything {
@@ -117,6 +129,12 @@ impl EverythingOps for FakeEverything {
     fn search(&self, _query: &str, _max_results: u32) -> Result<Vec<FileHit>, String> {
         if !self.is_available() {
             return Err("Everything 未运行".to_string());
+        }
+        if self.fail_search.load(Ordering::SeqCst) {
+            return Err("Everything 查询失败".to_string());
+        }
+        if self.empty_results.load(Ordering::SeqCst) {
+            return Ok(Vec::new());
         }
         Ok(vec![FileHit {
             name: "needle_report.txt".to_string(),
@@ -310,15 +328,27 @@ fn auto_worker(
     available: &Arc<AtomicBool>,
     service: &Arc<IndexService>,
 ) -> (TestWindow, FileSearchWorker) {
-    let window = TestWindow::new();
-    let worker = FileSearchWorker::new_with_everything(
-        window.raw,
-        Box::new(FakeEverything {
-            available: Arc::clone(available),
-        }),
-    );
-    worker.set_index_service(Some(Arc::clone(service)));
+    let (window, worker, _fail_search, _empty_results) = auto_worker_flags(available, service);
     (window, worker)
+}
+
+/// 返回 `(窗口, worker, 查询失败开关, 空结果开关)`，便于注入 Everything 查询失败/空结果。
+fn auto_worker_flags(
+    available: &Arc<AtomicBool>,
+    service: &Arc<IndexService>,
+) -> (
+    TestWindow,
+    FileSearchWorker,
+    Arc<AtomicBool>,
+    Arc<AtomicBool>,
+) {
+    let window = TestWindow::new();
+    let fake = FakeEverything::new(available);
+    let fail_search = Arc::clone(&fake.fail_search);
+    let empty_results = Arc::clone(&fake.empty_results);
+    let worker = FileSearchWorker::new_with_everything(window.raw, Box::new(fake));
+    worker.set_index_service(Some(Arc::clone(service)));
+    (window, worker, fail_search, empty_results)
 }
 
 fn wait_inactive(service: &IndexService, timeout: Duration) -> bool {
@@ -393,7 +423,7 @@ fn worker_auto_switch_cooldown_blocks_redeactivation() {
     assert_eq!(first[0].backend, Some(Backend::Builtin));
     assert!(service.status().active);
 
-    // 10 秒内 Everything 恢复并连续 2 次服务：受冷却保护，不得立即停用。
+    // 10 秒内 Everything 恢复并连续 2 次服务：冷却只约束自动停用方向，不得立即停用。
     available.store(true, Ordering::SeqCst);
     worker.submit(22, "needle", "auto", 8);
     assert!(window.pump_until_results(1, Duration::from_secs(5)));
@@ -434,4 +464,184 @@ fn worker_builtin_mode_never_deactivates() {
     worker.stop();
     drop(worker);
     service.shutdown();
+}
+
+#[test]
+fn worker_auto_failed_everything_queries_do_not_deactivate() {
+    let temp = TestTemp::new("fail");
+    let service = temp.service(true);
+    let available = Arc::new(AtomicBool::new(true));
+    let (mut window, worker, fail_search, _empty_results) = auto_worker_flags(&available, &service);
+    fail_search.store(true, Ordering::SeqCst);
+
+    for seq in [41u64, 42u64, 43u64] {
+        worker.submit(seq, "needle", "auto", 8);
+        assert!(window.pump_until_results(1, Duration::from_secs(5)));
+        let results = window.take_results();
+        // 出错时 execute 仍返回 backend = Some(Everything)，但不得计入成功次数。
+        assert_eq!(results[0].backend, Some(Backend::Everything));
+        assert_eq!(results[0].status, "Everything 查询失败");
+    }
+    window.pump_for(Duration::from_millis(300));
+    assert!(
+        service.status().active,
+        "Everything 查询失败不得累计，连续失败不能停用健康的自建索引"
+    );
+
+    // 失败清零后，恢复成功需要重新累计连续 2 次。
+    fail_search.store(false, Ordering::SeqCst);
+    worker.submit(44, "needle", "auto", 8);
+    assert!(window.pump_until_results(1, Duration::from_secs(5)));
+    let fourth = window.take_results();
+    assert_eq!(fourth[0].backend, Some(Backend::Everything));
+    window.pump_for(Duration::from_millis(200));
+    assert!(service.status().active, "失败清零后仅 1 次成功不应停用");
+
+    worker.submit(45, "needle", "auto", 8);
+    assert!(window.pump_until_results(1, Duration::from_secs(5)));
+    let fifth = window.take_results();
+    assert_eq!(fifth[0].backend, Some(Backend::Everything));
+    assert!(
+        wait_inactive(&service, Duration::from_secs(5)),
+        "连续 2 次成功后应停用自建索引"
+    );
+
+    std::thread::sleep(Duration::from_millis(100));
+    worker.stop();
+    drop(worker);
+    service.shutdown();
+}
+
+#[test]
+fn worker_auto_empty_everything_results_count_as_success() {
+    let temp = TestTemp::new("empty");
+    let service = temp.service(true);
+    let available = Arc::new(AtomicBool::new(true));
+    let (mut window, worker, _fail_search, empty_results) = auto_worker_flags(&available, &service);
+    empty_results.store(true, Ordering::SeqCst);
+
+    for seq in [51u64, 52u64] {
+        worker.submit(seq, "needle", "auto", 8);
+        assert!(window.pump_until_results(1, Duration::from_secs(5)));
+        let results = window.take_results();
+        assert_eq!(results[0].backend, Some(Backend::Everything));
+        assert!(results[0].hits.is_empty());
+    }
+    assert!(
+        wait_inactive(&service, Duration::from_secs(5)),
+        "Everything 返回空结果也算成功，连续 2 次应停用自建索引"
+    );
+
+    std::thread::sleep(Duration::from_millis(100));
+    worker.stop();
+    drop(worker);
+    service.shutdown();
+}
+
+#[test]
+fn worker_auto_rechecks_mode_before_deactivate() {
+    let temp = TestTemp::new("recheck");
+    let service = temp.service(true);
+    let available = Arc::new(AtomicBool::new(true));
+    let (mut window, worker) = auto_worker(&available, &service);
+    let gate = Arc::new(AtomicBool::new(false));
+    worker.set_auto_deactivate_gate_for_test(Some(Arc::clone(&gate)));
+
+    worker.submit(61, "needle", "auto", 8);
+    assert!(window.pump_until_results(1, Duration::from_secs(5)));
+    let first = window.take_results();
+    assert_eq!(first[0].backend, Some(Backend::Everything));
+
+    worker.submit(62, "needle", "auto", 8);
+    assert!(window.pump_until_results(1, Duration::from_secs(5)));
+    let second = window.take_results();
+    assert_eq!(second[0].backend, Some(Backend::Everything));
+    // 后台停用线程卡在 gate 前；用户此时把模式切到 builtin。
+    window.pump_for(Duration::from_millis(100));
+    assert!(service.status().active, "gate 未放行前后台线程不应停用");
+
+    worker.submit(63, "needle", "builtin", 8);
+    assert!(window.pump_until_results(1, Duration::from_secs(5)));
+    let third = window.take_results();
+    assert_eq!(third[0].backend, Some(Backend::Builtin));
+    assert!(service.status().active);
+
+    gate.store(true, Ordering::SeqCst);
+    window.pump_for(Duration::from_millis(400));
+    assert!(
+        service.status().active,
+        "停用前复核发现模式已不是 auto 时应跳过停用"
+    );
+
+    worker.stop();
+    drop(worker);
+    service.shutdown();
+}
+
+#[test]
+fn worker_auto_falls_back_immediately_during_cooldown() {
+    let temp = TestTemp::new("fallback");
+    let service = temp.service(true);
+    let available = Arc::new(AtomicBool::new(true));
+    let (mut window, worker) = auto_worker(&available, &service);
+
+    // 连续 2 次 Everything 成功后自建索引被自动停用（记录切换时间）。
+    for seq in [71u64, 72u64] {
+        worker.submit(seq, "needle", "auto", 8);
+        assert!(window.pump_until_results(1, Duration::from_secs(5)));
+        let results = window.take_results();
+        assert_eq!(results[0].backend, Some(Backend::Everything));
+    }
+    assert!(wait_inactive(&service, Duration::from_secs(5)));
+    // 等后台停用线程完整结束（stop_runtime 完成）后，再模拟 Everything 立刻不可用。
+    window.pump_for(Duration::from_millis(200));
+    assert!(!service.status().active);
+
+    available.store(false, Ordering::SeqCst);
+    worker.submit(73, "needle", "auto", 8);
+    assert!(window.pump_until_results(1, Duration::from_secs(5)));
+    let fallback = window.take_results();
+    assert_eq!(
+        fallback[0].backend,
+        Some(Backend::Builtin),
+        "10 秒冷却内 Everything 不可用也应立即回落自建索引"
+    );
+    assert!(service.status().active, "回落自建索引后应重新处于启用状态");
+    assert!(
+        !fallback[0].status.contains("不可用"),
+        "回落成功不应提示文件索引不可用：{}",
+        fallback[0].status
+    );
+
+    worker.stop();
+    drop(worker);
+    service.shutdown();
+}
+
+#[test]
+fn worker_without_builtin_config_reports_status_text() {
+    let mut window = TestWindow::new();
+    let available = Arc::new(AtomicBool::new(false));
+    let worker = FileSearchWorker::new_with_everything(
+        window.raw,
+        Box::new(FakeEverything::new(&available)),
+    );
+
+    worker.submit(81, "needle", "auto", 8);
+    assert!(window.pump_until_results(1, Duration::from_secs(5)));
+    let auto_missing = window.take_results();
+    assert_eq!(auto_missing[0].backend, None);
+    assert_eq!(
+        auto_missing[0].status,
+        "文件索引不可用：Everything 未运行且未配置自建索引"
+    );
+
+    available.store(true, Ordering::SeqCst);
+    worker.submit(82, "needle", "builtin", 8);
+    assert!(window.pump_until_results(1, Duration::from_secs(5)));
+    let builtin_missing = window.take_results();
+    assert_eq!(builtin_missing[0].backend, None);
+    assert_eq!(builtin_missing[0].status, "文件索引不可用：未配置自建索引");
+
+    worker.stop();
 }
