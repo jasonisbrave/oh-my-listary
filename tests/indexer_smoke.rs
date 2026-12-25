@@ -56,13 +56,16 @@ fn search(index: &FileIndex, query: &str, limit: usize) -> Vec<String> {
         .collect()
 }
 
-fn blocking_callback() -> (ScanProgressCallback, mpsc::Receiver<()>, mpsc::Sender<()>) {
+/// 等到进度报告已枚举条目数达到 `min_entries`（此时第一批已按组提交）后再阻塞回调。
+fn blocking_callback_after_entries(
+    min_entries: u64,
+) -> (ScanProgressCallback, mpsc::Receiver<()>, mpsc::Sender<()>) {
     let (started_tx, started_rx) = mpsc::channel::<()>();
     let (release_tx, release_rx) = mpsc::channel::<()>();
     let release_rx = Arc::new(Mutex::new(release_rx));
-    let first = Arc::new(AtomicBool::new(true));
-    let callback: ScanProgressCallback = Arc::new(move |_progress: ScanProgress| {
-        if first.swap(false, Ordering::SeqCst) {
+    let armed = Arc::new(AtomicBool::new(false));
+    let callback: ScanProgressCallback = Arc::new(move |progress: ScanProgress| {
+        if progress.entries >= min_entries && !armed.swap(true, Ordering::SeqCst) {
             let _ = started_tx.send(());
             let guard = release_rx.lock().unwrap_or_else(|error| error.into_inner());
             let _ = guard.recv_timeout(Duration::from_secs(10));
@@ -355,8 +358,8 @@ fn concurrent_search_and_stats_during_scan_are_not_blocked() {
     let root = temp.path.join("root");
     let data_dir = temp.path.join("indexdata");
     write_file(&root.join("needle.txt"));
-    for directory_index in 0..60 {
-        for file_index in 0..50 {
+    for directory_index in 0..300 {
+        for file_index in 0..10 {
             write_file(
                 &root
                     .join(format!("group-{directory_index:02}"))
@@ -367,7 +370,8 @@ fn concurrent_search_and_stats_during_scan_are_not_blocked() {
     let index = Arc::new(
         FileIndex::open(&data_dir, Some(&[path_string(&root)]), &[], &[]).expect("打开索引"),
     );
-    let (callback, started_rx, release_tx) = blocking_callback();
+    // 第一批（根 + 前 255 个子目录）提交后、扫描尚未结束时阻塞回调，验证搜索不被阻塞且可见已提交行。
+    let (callback, started_rx, release_tx) = blocking_callback_after_entries(2900);
     index.start_scan(false, Some(callback)).unwrap();
     started_rx
         .recv_timeout(Duration::from_secs(5))
@@ -398,7 +402,7 @@ fn concurrent_search_and_stats_during_scan_are_not_blocked() {
     let stats = index.stats();
     assert!(!stats.scanning);
     assert_eq!(stats.errors, 0);
-    assert_eq!((stats.entries, stats.dirs, stats.files), (3061, 60, 3001));
+    assert_eq!((stats.entries, stats.dirs, stats.files), (3301, 300, 3001));
 }
 
 #[test]

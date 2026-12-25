@@ -29,6 +29,10 @@ pub const BATCH_TREE_DIR_LIMIT: usize = 200;
 const START_JOIN_TIMEOUT: Duration = Duration::from_millis(200);
 /// `close(None)` 的默认等待时间（与 Python 的 `DEFAULT_CLOSE_TIMEOUT` 一致）。
 const DEFAULT_CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
+/// 全量扫描/子树重扫攒批提交时，待写缓冲内累计的行数阈值（单位：`EntryRow` 行数，含子树根行）。
+const SCAN_FLUSH_ROWS: usize = 50_000;
+/// 全量扫描/子树重扫攒批提交时，待写缓冲内的目录数阈值（单位：目录个数）。
+const SCAN_FLUSH_DIRS: usize = 256;
 /// Windows `FILE_ATTRIBUTE_REPARSE_POINT`。
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 /// Windows `DRIVE_FIXED`。
@@ -837,7 +841,83 @@ impl FileIndex {
         }
         Ok((old_count, old_dirs))
     }
+}
 
+/// 待写缓冲中的一个目录及其枚举结果；`root_row` 仅保留给 `rescan_tree` 的子树根行。
+struct PendingScanDir {
+    directory: String,
+    rows: Vec<EntryRow>,
+    new_dirs: i64,
+    root_row: Option<EntryRow>,
+}
+
+/// 在一个事务里写完缓冲中的全部目录，提交成功后一次性更新内存计数。
+///
+/// 返回值/计数保持与逐目录调用 `apply_rescan_delta_in_tx`（以及根行差量）一致；
+/// 提交失败时不会修改 `counts`，缓冲会被调用方放弃并由整次扫描报错。
+fn flush_pending_scan_dirs(
+    conn: &Connection,
+    scan_id: i64,
+    pending: &mut Vec<PendingScanDir>,
+    counts: &mut Counts,
+) -> rusqlite::Result<()> {
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let mut next_counts = counts.clone();
+    let tx = conn.unchecked_transaction()?;
+    for item in pending.iter() {
+        let (root_entries_delta, root_dirs_delta) = if let Some(row) = item.root_row.as_ref() {
+            apply_root_row_delta_in_tx(&tx, row, scan_id)?
+        } else {
+            (0, 0)
+        };
+        let new_count = item.rows.len() as i64;
+        let new_dirs = item.new_dirs;
+        let (old_count, old_dirs) =
+            FileIndex::apply_rescan_delta_in_tx(&tx, &item.directory, &item.rows, scan_id)?;
+        next_counts.entries =
+            (next_counts.entries + root_entries_delta + new_count - old_count).max(0);
+        next_counts.dirs = (next_counts.dirs + root_dirs_delta + new_dirs - old_dirs).max(0);
+        next_counts.files =
+            (next_counts.files + (root_entries_delta - root_dirs_delta) + (new_count - new_dirs)
+                - (old_count - old_dirs))
+                .max(0);
+    }
+    tx.commit()?;
+    pending.clear();
+    *counts = next_counts;
+    Ok(())
+}
+
+/// 把 `rescan_tree` 缓冲的目录在一个事务里提交；取消退出前也用它保住已枚举完的部分。
+fn flush_rescan_pending(
+    shared: &Shared,
+    scan_id: i64,
+    pending: &mut Vec<PendingScanDir>,
+    pending_rows: &mut usize,
+) -> Result<(), IndexError> {
+    if pending.is_empty() {
+        *pending_rows = 0;
+        return Ok(());
+    }
+    let mut state = shared.lock_state();
+    if state.conn.is_none() {
+        pending.clear();
+        *pending_rows = 0;
+        return Err(IndexError::Closed);
+    }
+    let mut counts = state.counts.clone();
+    {
+        let conn = state.conn.as_ref().expect("连接已检查");
+        flush_pending_scan_dirs(conn, scan_id, pending, &mut counts).map_err(sqlite_error)?;
+    }
+    state.counts = counts;
+    *pending_rows = 0;
+    Ok(())
+}
+
+impl FileIndex {
     pub fn remove_subtree(&self, path: &str) -> Result<(usize, usize), IndexError> {
         let directory = expand_path(path);
         let mut state = self.shared.lock_state();
@@ -851,14 +931,15 @@ impl FileIndex {
         Ok((old_count as usize, old_dirs as usize))
     }
 
-    /// 重扫一棵子树：按目录流式写差量，结束后只清理该子树中的失效行。
+    /// 重扫一棵子树：枚举在锁外，按组在锁内提交差量，结束后清理该子树的失效行。
     ///
-    /// 每枚举完一个目录就在锁内复查扫描代次/取消标志，并用
-    /// [`Self::apply_rescan_delta`] 只写该目录直接子项的差异；不再攒整棵子树、
-    /// 也不再整棵先删后插。子树根自己的行不存在时插入，存在且各字段相同就不写。
-    /// 失败目录的行保留；排除路径与 reparse point 根仍交给 `remove_subtree`。
-    /// 返回值仍是与改造前相同口径的“本次枚举到的新增/有效行数”（成功完成目录的
-    /// 直接子项行 + 子树根行，减去失败目录自身的行）。
+    /// 完成的目录先攒入待写缓冲；缓冲内行数达到 [`SCAN_FLUSH_ROWS`] 或目录数达到
+    /// [`SCAN_FLUSH_DIRS`]（或枚举结束/取消退出）时，用一个事务把缓冲中的目录逐个
+    /// [`Self::apply_rescan_delta_in_tx`] 写完并更新 `state.counts`。取消（stop 置位或
+    /// 扫描代次变化）时先提交已枚举完的缓冲再退出，枚举到一半的目录丢弃；子树根自己的
+    /// 行不存在时插入，存在且各字段相同就不写。失败目录的行保留；排除路径与 reparse
+    /// point 根仍交给 `remove_subtree`。返回值仍是与改造前相同口径的“本次枚举到的新增/
+    /// 有效行数”（成功完成目录的直接子项行 + 子树根行，减去失败目录自身的行）。
     pub fn rescan_tree(&self, path: &str) -> Result<usize, IndexError> {
         let root_path = expand_path(path);
         if self.shared.is_path_excluded(&root_path) || !Path::new(&root_path).is_dir() {
@@ -905,10 +986,13 @@ impl FileIndex {
                 });
             }
         }
+        let root_row_returned = i64::from(root_row.is_some());
 
         let mut failed_dirs: Vec<String> = Vec::new();
         let mut errors_found: i64 = 0;
         let mut enumerated_rows: i64 = 0;
+        let mut pending: Vec<PendingScanDir> = Vec::new();
+        let mut pending_rows: usize = 0;
         let mut stack = vec![root_path.clone()];
         while let Some(directory) = stack.pop() {
             if self.shared.is_excluded_path(&path_key(&directory)) {
@@ -916,7 +1000,20 @@ impl FileIndex {
             }
             let collected = collect_directory(&self.shared, &directory, Some(&stop));
             errors_found += collected.errors;
-            if !collected.completed || collected.cancelled || stop.load(Ordering::SeqCst) {
+            if collected.cancelled || stop.load(Ordering::SeqCst) {
+                flush_rescan_pending(&self.shared, scan_id, &mut pending, &mut pending_rows)?;
+                if directory == root_path {
+                    return Err(IndexError::Rescan {
+                        path: root_path,
+                        message: "目录枚举未完成，已保留旧索引".to_string(),
+                    });
+                }
+                return Err(IndexError::Rescan {
+                    path: root_path,
+                    message: "目录枚举未完成或已取消，已保留未处理部分旧索引".to_string(),
+                });
+            }
+            if !collected.completed {
                 if directory == root_path {
                     return Err(IndexError::Rescan {
                         path: root_path,
@@ -927,45 +1024,41 @@ impl FileIndex {
                 continue;
             }
 
-            let mut state = self.shared.lock_state();
-            if state.conn.is_none() {
-                return Err(IndexError::Closed);
-            }
-            if state.latest_scan_id != scan_id || stop.load(Ordering::SeqCst) {
+            let allowed = {
+                let state = self.shared.lock_state();
+                if state.conn.is_none() {
+                    return Err(IndexError::Closed);
+                }
+                state.latest_scan_id == scan_id && !stop.load(Ordering::SeqCst)
+            };
+            if !allowed {
+                flush_rescan_pending(&self.shared, scan_id, &mut pending, &mut pending_rows)?;
                 return Err(IndexError::Rescan {
-                    path: root_path.clone(),
+                    path: root_path,
                     message: "目录枚举未完成或已取消，已保留未处理部分旧索引".to_string(),
                 });
             }
             let new_count = collected.rows.len() as i64;
             let new_dirs = collected.dirs_inc;
-            let (root_entries_delta, root_dirs_delta, old_count, old_dirs) = {
-                let conn = state.conn.as_ref().expect("连接已检查");
-                let (root_entries_delta, root_dirs_delta) = if directory == root_path
-                    && let Some(row) = root_row.as_ref()
-                {
-                    apply_root_row_delta(conn, row, scan_id).map_err(sqlite_error)?
-                } else {
-                    (0, 0)
-                };
-                let (old_count, old_dirs) =
-                    Self::apply_rescan_delta(conn, &directory, &collected.rows, scan_id)
-                        .map_err(sqlite_error)?;
-                (root_entries_delta, root_dirs_delta, old_count, old_dirs)
+            let root_for_dir = if directory == root_path {
+                root_row.take()
+            } else {
+                None
             };
-            state.counts.entries =
-                (state.counts.entries + root_entries_delta + new_count - old_count).max(0);
-            state.counts.dirs = (state.counts.dirs + root_dirs_delta + new_dirs - old_dirs).max(0);
-            state.counts.files = (state.counts.files
-                + (root_entries_delta - root_dirs_delta)
-                + (new_count - new_dirs)
-                - (old_count - old_dirs))
-                .max(0);
+            pending_rows += collected.rows.len() + usize::from(root_for_dir.is_some());
             enumerated_rows += new_count;
-            let subdirs = collected.subdirs;
-            drop(state);
-            stack.extend(subdirs);
+            pending.push(PendingScanDir {
+                directory,
+                rows: collected.rows,
+                new_dirs,
+                root_row: root_for_dir,
+            });
+            if pending_rows >= SCAN_FLUSH_ROWS || pending.len() >= SCAN_FLUSH_DIRS {
+                flush_rescan_pending(&self.shared, scan_id, &mut pending, &mut pending_rows)?;
+            }
+            stack.extend(collected.subdirs);
         }
+        flush_rescan_pending(&self.shared, scan_id, &mut pending, &mut pending_rows)?;
 
         let (directory, _, upper) = subtree_bounds(&root_path);
         let invalid = match collect_invalid_paths(
@@ -1017,8 +1110,7 @@ impl FileIndex {
                 root_path
             ));
         }
-        let inserted_count =
-            enumerated_rows + i64::from(root_row.is_some()) - failed_dirs.len() as i64;
+        let inserted_count = enumerated_rows + root_row_returned - failed_dirs.len() as i64;
         Ok(inserted_count.max(0) as usize)
     }
 
@@ -1650,20 +1742,8 @@ fn remove_subtree_in_tx(conn: &Connection, directory: &str) -> rusqlite::Result<
     Ok((old_count, old_dirs))
 }
 
-/// 只为子树根自己的行写差异：不存在则插入，存在且各字段相同则不写，
+/// 在已有事务内只为子树根自己的行写差异：不存在则插入，存在且各字段相同则不写，
 /// 不同则原地更新（不补盖 `scan_id`）。返回 `(entries 增量, dirs 增量)`。
-fn apply_root_row_delta(
-    conn: &Connection,
-    row: &EntryRow,
-    scan_id: i64,
-) -> rusqlite::Result<(i64, i64)> {
-    let tx = conn.unchecked_transaction()?;
-    let delta = apply_root_row_delta_in_tx(&tx, row, scan_id)?;
-    tx.commit()?;
-    Ok(delta)
-}
-
-/// 在已有事务内只为子树根自己的行写差异。
 fn apply_root_row_delta_in_tx(
     conn: &Connection,
     row: &EntryRow,
@@ -1784,7 +1864,9 @@ fn finish_full_scan(
         state.errors = errors;
         state.last_scan_errors = failed_dirs.len() as i64;
         state.last_scan_iso = Some(finished.clone());
-        refresh_counts_locked(&mut state).map_err(sqlite_error)?;
+        state.counts.entries = (state.counts.entries - deleted_count).max(0);
+        state.counts.dirs = (state.counts.dirs - deleted_dirs).max(0);
+        state.counts.files = (state.counts.files - (deleted_count - deleted_dirs)).max(0);
     }
     if deleted_count > 0 {
         crate::logging::info(&format!(
@@ -1960,6 +2042,38 @@ fn scan_worker_entry(
     signal.finish();
 }
 
+/// 把 `scan_worker` 缓冲的目录在一个事务里提交，并在提交后更新 `state.counts`。
+/// 连接已关闭时丢弃缓冲并返回成功，由调用方按原有取消路径收尾。
+fn flush_scan_pending(
+    shared: &Shared,
+    scan_id: i64,
+    pending: &mut Vec<PendingScanDir>,
+    pending_rows: &mut usize,
+    errors: i64,
+) -> Result<(), i64> {
+    if pending.is_empty() {
+        *pending_rows = 0;
+        return Ok(());
+    }
+    let mut state = shared.lock_state();
+    state.errors = errors;
+    if state.conn.is_none() {
+        pending.clear();
+        *pending_rows = 0;
+        return Ok(());
+    }
+    let mut counts = state.counts.clone();
+    {
+        let conn = state.conn.as_ref().expect("连接已检查");
+        if flush_pending_scan_dirs(conn, scan_id, pending, &mut counts).is_err() {
+            return Err(errors);
+        }
+    }
+    state.counts = counts;
+    *pending_rows = 0;
+    Ok(())
+}
+
 fn scan_worker(
     shared: &Shared,
     scan_id: i64,
@@ -1971,6 +2085,8 @@ fn scan_worker(
     let mut errors: i64 = 0;
     let mut cancelled = false;
     let mut failed_dirs: Vec<String> = Vec::new();
+    let mut pending: Vec<PendingScanDir> = Vec::new();
+    let mut pending_rows: usize = 0;
 
     let mut stack: Vec<String> = shared.roots.iter().rev().cloned().collect();
     while !stack.is_empty() && !stop.load(Ordering::SeqCst) {
@@ -1987,22 +2103,25 @@ fn scan_worker(
             break;
         }
         if collected.completed {
-            let mut state = shared.lock_state();
-            let allowed = state.conn.as_ref().is_some() && scan_id == state.latest_scan_id;
+            let allowed = {
+                let state = shared.lock_state();
+                state.conn.as_ref().is_some() && scan_id == state.latest_scan_id
+            };
             if !allowed {
                 cancelled = true;
                 break;
             }
-            let conn = state.conn.as_ref().expect("连接已检查");
-            if FileIndex::apply_rescan_delta(conn, &directory, &collected.rows, scan_id).is_err() {
-                return Err(errors);
+            let new_dirs = collected.dirs_inc;
+            pending_rows += collected.rows.len();
+            pending.push(PendingScanDir {
+                directory,
+                rows: collected.rows,
+                new_dirs,
+                root_row: None,
+            });
+            if pending_rows >= SCAN_FLUSH_ROWS || pending.len() >= SCAN_FLUSH_DIRS {
+                flush_scan_pending(shared, scan_id, &mut pending, &mut pending_rows, errors)?;
             }
-            state.errors = errors;
-            state.counts = Counts {
-                entries: dirs_count + files_count,
-                dirs: dirs_count,
-                files: files_count,
-            };
         } else {
             failed_dirs.push(directory);
             let mut state = shared.lock_state();
@@ -2023,6 +2142,7 @@ fn scan_worker(
     if stop.load(Ordering::SeqCst) {
         cancelled = true;
     }
+    flush_scan_pending(shared, scan_id, &mut pending, &mut pending_rows, errors)?;
 
     let can_finish = {
         let mut state = shared.lock_state();
@@ -2035,20 +2155,10 @@ fn scan_worker(
     let finished_iso = if can_finish {
         match finish_full_scan(shared, scan_id, &failed_dirs, errors, stop) {
             Ok(Some(finished)) => Some(finished),
-            Ok(None) => {
-                let mut state = shared.lock_state();
-                if state.conn.is_some() && refresh_counts_locked(&mut state).is_err() {
-                    return Err(errors);
-                }
-                None
-            }
+            Ok(None) => None,
             Err(_) => return Err(errors),
         }
     } else {
-        let mut state = shared.lock_state();
-        if state.conn.is_some() && refresh_counts_locked(&mut state).is_err() {
-            return Err(errors);
-        }
         None
     };
 
