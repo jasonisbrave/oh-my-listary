@@ -10,10 +10,34 @@ use crate::everything::{EverythingClient, format_status};
 use crate::index_service::IndexService;
 use crate::messages::WM_APP_FILE_RESULT;
 use crate::search::normalize_text;
-use crate::win::msg::post_message;
+use crate::win::msg::{WM_APP_INDEX_SWITCHED, post_message};
 
 /// 搜索请求防抖窗口。
 const DEBOUNCE: Duration = Duration::from_millis(150);
+
+/// 自动停用自建索引所需的连续 Everything 服务次数。
+const AUTO_DEACTIVATE_STREAK: u32 = 2;
+
+/// 自动切换自建索引启停的最小间隔（秒）。
+const AUTO_SWITCH_COOLDOWN_SECS: u64 = 10;
+
+/// 判定本次由 Everything 服务的请求之后是否应停用自建索引。
+///
+/// 仅 `auto` 模式生效；需要连续 2 次请求由 Everything 服务、距上一次自动切换
+/// 至少 10 秒，且自建索引当前处于启用状态。`builtin` / `everything` 模式永不自动切换。
+pub fn should_deactivate_builtin(
+    mode: &str,
+    served_by_everything: bool,
+    builtin_active: bool,
+    consecutive_everything: u32,
+    seconds_since_last_switch: u64,
+) -> bool {
+    mode.eq_ignore_ascii_case("auto")
+        && served_by_everything
+        && builtin_active
+        && consecutive_everything >= AUTO_DEACTIVATE_STREAK
+        && seconds_since_last_switch >= AUTO_SWITCH_COOLDOWN_SECS
+}
 
 /// 单条文件系统命中。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -69,6 +93,33 @@ pub trait FileSearch: Send {
     fn search(&self, query: &str, max_results: usize) -> Vec<FileHit>;
 }
 
+/// Everything 客户端接缝：供工作线程测试注入可控的可用性与搜索结果。
+#[doc(hidden)]
+pub trait EverythingOps: Send {
+    /// 当前 Everything 是否可用。
+    fn is_available(&self) -> bool;
+
+    /// 用于界面状态栏的 Everything 状态文字。
+    fn status_text(&self) -> String;
+
+    /// 执行 Everything 查询，失败返回错误文本。
+    fn search(&self, query: &str, max_results: u32) -> Result<Vec<FileHit>, String>;
+}
+
+impl EverythingOps for EverythingClient {
+    fn is_available(&self) -> bool {
+        EverythingClient::is_available(self)
+    }
+
+    fn status_text(&self) -> String {
+        <EverythingClient as FileSearch>::status_text(self)
+    }
+
+    fn search(&self, query: &str, max_results: u32) -> Result<Vec<FileHit>, String> {
+        EverythingClient::search(self, query, max_results).map_err(|err| err.to_string())
+    }
+}
+
 /// 文件搜索工作线程句柄。可跨线程共享（`Arc<FileSearchWorker>`）。
 ///
 /// `submit(seq, query, mode, max_results)` 在防抖 150ms 后发起搜索，
@@ -108,12 +159,22 @@ struct WorkerState {
 impl FileSearchWorker {
     /// 创建工作线程句柄并记录结果通知窗口。
     pub fn new(notify_hwnd: isize) -> Self {
+        Self::spawn(notify_hwnd, Box::new(EverythingClient::new()))
+    }
+
+    /// 使用注入的 Everything 客户端创建工作线程（测试接缝）。
+    #[doc(hidden)]
+    pub fn new_with_everything(notify_hwnd: isize, everything: Box<dyn EverythingOps>) -> Self {
+        Self::spawn(notify_hwnd, everything)
+    }
+
+    fn spawn(notify_hwnd: isize, everything: Box<dyn EverythingOps>) -> Self {
         let (tx, rx) = mpsc::channel();
         let state = Arc::new(Mutex::new(WorkerState::default()));
         let thread_state = Arc::clone(&state);
         let spawned = std::thread::Builder::new()
             .name("oml-file-search".to_string())
-            .spawn(move || worker_loop(notify_hwnd, rx, thread_state));
+            .spawn(move || worker_loop(notify_hwnd, rx, thread_state, everything));
         let thread = match spawned {
             Ok(handle) => Some(handle),
             Err(err) => {
@@ -307,8 +368,14 @@ fn full_path_lower(hit: &FileHit) -> String {
     path.to_lowercase()
 }
 
-fn worker_loop(notify_hwnd: isize, rx: Receiver<Command>, state: Arc<Mutex<WorkerState>>) {
-    let client = EverythingClient::new();
+fn worker_loop(
+    notify_hwnd: isize,
+    rx: Receiver<Command>,
+    state: Arc<Mutex<WorkerState>>,
+    client: Box<dyn EverythingOps>,
+) {
+    let mut everything_streak: u32 = 0;
+    let mut last_auto_switch: Option<Instant> = None;
     'outer: while let Ok(Command::Submit(mut latest)) = rx.recv() {
         let mut deadline = Instant::now() + DEBOUNCE;
         while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
@@ -331,7 +398,25 @@ fn worker_loop(notify_hwnd: isize, rx: Receiver<Command>, state: Arc<Mutex<Worke
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard.index_service.clone()
         };
-        let results = execute(&client, &latest, service.as_deref());
+        let now = Instant::now();
+        let outcome = execute(
+            client.as_ref(),
+            &latest,
+            service.as_deref(),
+            last_auto_switch,
+            now,
+        );
+        let served_by_everything = outcome.results.backend == Some(Backend::Everything);
+        if served_by_everything {
+            everything_streak = everything_streak.saturating_add(1);
+        } else {
+            everything_streak = 0;
+        }
+        let builtin_activated = outcome.builtin_activated;
+        if builtin_activated {
+            last_auto_switch = Some(now);
+        }
+        let results = outcome.results;
         {
             let mut guard = state
                 .lock()
@@ -345,16 +430,72 @@ fn worker_loop(notify_hwnd: isize, rx: Receiver<Command>, state: Arc<Mutex<Worke
             drop(unsafe { Box::from_raw(raw) });
             crate::logging::error("投递文件搜索结果失败：PostMessageW 返回失败");
         }
+
+        // 先把结果投递给界面，再决定是否在后台停用自建索引。
+        if builtin_activated {
+            // 自动启用自建索引后同样通知控制窗口刷新托盘提示。
+            let _ = post_message(notify_hwnd, WM_APP_INDEX_SWITCHED, 0, 0);
+        }
+        let elapsed = last_auto_switch.map_or(u64::MAX, |switched| {
+            now.saturating_duration_since(switched).as_secs()
+        });
+        let builtin_active = service
+            .as_ref()
+            .is_some_and(|index_service| index_service.status().active);
+        if should_deactivate_builtin(
+            &latest.mode,
+            served_by_everything,
+            builtin_active,
+            everything_streak,
+            elapsed,
+        ) && let Some(index_service) = service.clone()
+        {
+            last_auto_switch = Some(now);
+            everything_streak = 0;
+            let spawned = std::thread::Builder::new()
+                .name("oml-auto-deactivate".to_string())
+                .spawn(move || {
+                    index_service.deactivate();
+                    // 停用完成后再通知控制窗口刷新托盘提示。
+                    let _ = post_message(notify_hwnd, WM_APP_INDEX_SWITCHED, 0, 0);
+                });
+            match spawned {
+                Ok(_) => {
+                    crate::logging::warn("Everything 连续可用，正在自动停用自建索引");
+                }
+                Err(err) => {
+                    crate::logging::error(&format!("创建自动停用索引线程失败：{err}"));
+                }
+            }
+        }
     }
 }
 
+struct ExecuteOutcome {
+    results: FileResults,
+    builtin_activated: bool,
+}
+
 fn execute(
-    client: &EverythingClient,
+    client: &dyn EverythingOps,
     request: &Request,
     index_service: Option<&IndexService>,
-) -> FileResults {
+    last_auto_switch: Option<Instant>,
+    now: Instant,
+) -> ExecuteOutcome {
     let everything_available = client.is_available();
-    let builtin_available = index_service.is_some();
+    let builtin_configured = index_service.is_some();
+    let builtin_active = index_service.is_some_and(|service| service.status().active);
+    let auto_mode = request.mode.eq_ignore_ascii_case("auto");
+    let cooldown_elapsed = last_auto_switch.is_none_or(|switched| {
+        now.saturating_duration_since(switched) >= Duration::from_secs(AUTO_SWITCH_COOLDOWN_SECS)
+    });
+    let auto_fallback_blocked = auto_mode
+        && !everything_available
+        && builtin_configured
+        && !builtin_active
+        && !cooldown_elapsed;
+    let builtin_available = builtin_configured && !auto_fallback_blocked;
     let backend = select_backend(&request.mode, everything_available, builtin_available);
     let Some(backend) = backend else {
         let status = if request.mode.eq_ignore_ascii_case("everything") {
@@ -362,11 +503,14 @@ fn execute(
         } else {
             "文件索引不可用：Everything 未运行且自建索引未启用".to_string()
         };
-        return FileResults {
-            seq: request.seq,
-            hits: Vec::new(),
-            backend: None,
-            status,
+        return ExecuteOutcome {
+            results: FileResults {
+                seq: request.seq,
+                hits: Vec::new(),
+                backend: None,
+                status,
+            },
+            builtin_activated: false,
         };
     };
     let terms = split_terms(&request.query);
@@ -378,16 +522,19 @@ fn execute(
                 format_status(false, None)
             };
             if terms.is_empty() {
-                return FileResults {
-                    seq: request.seq,
-                    hits: Vec::new(),
-                    backend: Some(Backend::Everything),
-                    status,
+                return ExecuteOutcome {
+                    results: FileResults {
+                        seq: request.seq,
+                        hits: Vec::new(),
+                        backend: Some(Backend::Everything),
+                        status,
+                    },
+                    builtin_activated: false,
                 };
             }
             let candidate_limit = request.max_results.saturating_mul(4).max(64);
             let candidate_limit = u32::try_from(candidate_limit).unwrap_or(u32::MAX);
-            match EverythingClient::search(client, &request.query, candidate_limit) {
+            let results = match client.search(&request.query, candidate_limit) {
                 Ok(candidates) => {
                     let hits = rank_file_hits(&request.query, &candidates, request.max_results);
                     FileResults {
@@ -403,29 +550,40 @@ fn execute(
                         seq: request.seq,
                         hits: Vec::new(),
                         backend: Some(Backend::Everything),
-                        status: err.to_string(),
+                        status: err,
                     }
                 }
+            };
+            ExecuteOutcome {
+                results,
+                builtin_activated: false,
             }
         }
         Backend::Builtin => {
             let Some(service) = index_service else {
-                return FileResults {
-                    seq: request.seq,
-                    hits: Vec::new(),
-                    backend: None,
-                    status: "文件索引不可用：自建索引未启用".to_string(),
+                return ExecuteOutcome {
+                    results: FileResults {
+                        seq: request.seq,
+                        hits: Vec::new(),
+                        backend: None,
+                        status: "文件索引不可用：自建索引未启用".to_string(),
+                    },
+                    builtin_activated: false,
                 };
             };
             if let Err(err) = service.ensure_ready() {
                 crate::logging::error(&format!("启用文件索引失败：{err}"));
-                return FileResults {
-                    seq: request.seq,
-                    hits: Vec::new(),
-                    backend: Some(Backend::Builtin),
-                    status: err,
+                return ExecuteOutcome {
+                    results: FileResults {
+                        seq: request.seq,
+                        hits: Vec::new(),
+                        backend: Some(Backend::Builtin),
+                        status: err,
+                    },
+                    builtin_activated: false,
                 };
             }
+            let builtin_activated = auto_mode && !builtin_active;
             let candidates = if terms.is_empty() {
                 Vec::new()
             } else {
@@ -437,11 +595,14 @@ fn execute(
                 rank_file_hits(&request.query, &candidates, request.max_results)
             };
             let status = builtin_status_text(&service.status());
-            FileResults {
-                seq: request.seq,
-                hits,
-                backend: Some(Backend::Builtin),
-                status,
+            ExecuteOutcome {
+                results: FileResults {
+                    seq: request.seq,
+                    hits,
+                    backend: Some(Backend::Builtin),
+                    status,
+                },
+                builtin_activated,
             }
         }
     }

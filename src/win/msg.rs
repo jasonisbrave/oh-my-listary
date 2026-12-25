@@ -13,9 +13,12 @@ use crate::win::error::WinError;
 use windows::Win32::Foundation::{ERROR_CLASS_ALREADY_EXISTS, HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, FindWindowW, GWLP_USERDATA, GetWindowLongPtrW, PostMessageW, RegisterClassExW,
-    RegisterWindowMessageW, SetWindowLongPtrW, WNDCLASSEXW,
+    RegisterWindowMessageW, SetWindowLongPtrW, WM_APP, WNDCLASSEXW,
 };
 use windows::core::PCWSTR;
+
+/// 文件搜索工作线程自动停用自建索引后，通知控制窗口刷新状态（`WM_APP + 14`）。
+pub const WM_APP_INDEX_SWITCHED: u32 = WM_APP + 14;
 
 /// FFI 回调的 panic 隔离：执行 `f`，panic 时记日志并返回 `default`。
 pub fn catch_panic<T>(default: T, f: impl FnOnce() -> T) -> T {
