@@ -90,6 +90,10 @@ struct State {
     min_rescan_interval: Duration,
     /// 目录监听读缓冲区大小；默认 `WATCH_BUFFER_SIZE`，测试可注入。
     watch_buffer_size: usize,
+    /// 测试注入：接下来还要失败的根目录重扫次数；0 表示按真实路径执行。
+    root_rescan_failures: usize,
+    /// 根目录重扫尝试次数（仅供测试统计重试次数）。
+    root_rescan_attempts: u64,
     watch_restart_times: HashMap<String, Instant>,
     watchers: Vec<WatcherEntry>,
     coalescer: Option<Arc<ChangeCoalescer>>,
@@ -245,6 +249,8 @@ impl IndexService {
             deferred_rescans: HashMap::new(),
             min_rescan_interval: MIN_RESCAN_INTERVAL,
             watch_buffer_size: WATCH_BUFFER_SIZE,
+            root_rescan_failures: 0,
+            root_rescan_attempts: 0,
             watch_restart_times: HashMap::new(),
             watchers: Vec::new(),
             coalescer: None,
@@ -298,6 +304,41 @@ impl IndexService {
         self.inner.lock_state().maintenance_batches
     }
 
+    /// 仅供测试统计当前已武装的监听数量。
+    #[doc(hidden)]
+    pub fn armed_watcher_count(&self) -> usize {
+        let state = self.inner.lock_state();
+        state
+            .watchers
+            .iter()
+            .filter(|entry| entry.watcher.is_alive() && entry.watcher.is_armed())
+            .count()
+    }
+
+    /// 仅供测试注入根目录重扫失败次数。
+    #[doc(hidden)]
+    pub fn set_root_rescan_failures_for_test(&self, failures: usize) {
+        self.inner.lock_state().root_rescan_failures = failures;
+    }
+
+    /// 仅供测试统计根目录重扫尝试次数。
+    #[doc(hidden)]
+    pub fn root_rescan_attempts(&self) -> u64 {
+        self.inner.lock_state().root_rescan_attempts
+    }
+
+    /// 仅供测试读取某路径当前的重试计数。
+    #[doc(hidden)]
+    pub fn maintenance_retry_count(&self, path: &str) -> usize {
+        let key = retry_key(path);
+        self.inner
+            .lock_state()
+            .retry_counts
+            .get(&key)
+            .copied()
+            .unwrap_or(0)
+    }
+
     pub fn activate(&self) -> Result<(), String> {
         {
             let mut state = self.inner.lock_state();
@@ -333,8 +374,27 @@ impl IndexService {
             state.generation
         };
         let handle = self.ensure_open_for(generation)?;
+        // 首次启动必须先启动并武装监听，再决定是否启动全量扫描：
+        // 否则扫描完成后到监听建立之间的变更会永久丢失。
+        let restart_failures = ensure_watchers(&self.inner, &handle, generation);
+        if !restart_failures.is_empty() {
+            let coalescer = {
+                let state = self.inner.lock_state();
+                state.coalescer.clone()
+            };
+            if let Some(coalescer) = coalescer {
+                for (root, err) in restart_failures {
+                    handle_root_maintenance_failure(
+                        &self.inner,
+                        &coalescer,
+                        &root,
+                        "监听重启后重扫根目录失败",
+                        &err,
+                    );
+                }
+            }
+        }
         self.ensure_initial_scan(&handle, generation);
-        ensure_watchers(&self.inner, &handle, generation);
         self.ensure_maintenance(generation)?;
         let state = self.inner.lock_state();
         if state.generation != generation || state.stopping {
@@ -580,8 +640,8 @@ impl IndexService {
             // 正在跑的扫描足够新，不排队重扫；需要重扫时等下一轮判断。
             return;
         }
-        if !watchers_ready_for_initial_scan(&self.inner, generation) {
-            // 有监听线程活着但尚未武装；跳过本 tick，下个 tick 再看。
+        if !wait_watchers_ready_for_initial_scan(&self.inner, generation) {
+            // 有监听线程活着但尚未武装；等待武装或宽限期满后再决定。
             return;
         }
         match handle.index.start_scan(false, None) {
@@ -732,7 +792,7 @@ fn process_changes(inner: &Arc<Inner>) {
     let Some(handle) = handle else {
         return;
     };
-    ensure_watchers(inner, &handle, generation);
+    let restart_failures = ensure_watchers(inner, &handle, generation);
     let coalescer = {
         let state = inner.lock_state();
         state.coalescer.clone()
@@ -741,6 +801,10 @@ fn process_changes(inner: &Arc<Inner>) {
         return;
     };
     let batch = coalescer.take_batch(MAINTENANCE_BATCH);
+    // 监听重启后的根重扫失败留到下一轮重试：先取走本 tick 的批，再放回重试队列。
+    for (root, err) in restart_failures {
+        handle_root_maintenance_failure(inner, &coalescer, &root, "监听重启后重扫根目录失败", &err);
+    }
     let overflow_roots: Vec<String> = if batch.overflow_all {
         handle.roots.clone()
     } else {
@@ -761,6 +825,20 @@ fn process_changes(inner: &Arc<Inner>) {
         }
         let target = Path::new(path);
         let op = if target.is_dir() {
+            if is_configured_root(&handle, path)
+                && let Some(err) = take_injected_root_rescan_failure(inner)
+            {
+                // 测试注入的根目录重扫失败：与原重试路径一致，不发起本次操作。
+                seen.insert(retry_key(path));
+                handle_root_maintenance_failure(
+                    inner,
+                    &coalescer,
+                    path,
+                    "根目录维护重扫失败",
+                    &err,
+                );
+                continue;
+            }
             Some(MaintOp::RescanTree(path.clone()))
         } else if !target.exists() {
             Some(MaintOp::RemoveSubtree(path.clone()))
@@ -803,12 +881,34 @@ fn process_changes(inner: &Arc<Inner>) {
                     }
                 }
                 for path in &outcome.failed {
-                    handle_maintenance_failure(inner, &coalescer, path);
+                    if is_configured_root(&handle, path) {
+                        handle_root_maintenance_failure(
+                            inner,
+                            &coalescer,
+                            path,
+                            "根目录维护重扫失败",
+                            "索引层返回失败",
+                        );
+                    } else {
+                        handle_maintenance_failure(inner, &coalescer, path);
+                    }
                 }
                 for path in &outcome.deferred {
                     match handle.index.rescan_tree(path) {
                         Ok(_) => clear_retry(inner, path),
-                        Err(_) => handle_maintenance_failure(inner, &coalescer, path),
+                        Err(err) => {
+                            if is_configured_root(&handle, path) {
+                                handle_root_maintenance_failure(
+                                    inner,
+                                    &coalescer,
+                                    path,
+                                    "延后根目录重扫失败",
+                                    &err.to_string(),
+                                );
+                            } else {
+                                handle_maintenance_failure(inner, &coalescer, path);
+                            }
+                        }
                     }
                 }
             }
@@ -837,10 +937,15 @@ fn process_changes(inner: &Arc<Inner>) {
     }
     for root in overflow_roots {
         crate::logging::warn(&format!("监听缓冲区溢出，重扫根目录：{root}"));
-        if handle.index.rescan_tree(&root).is_err() {
-            let mut state = inner.lock_state();
-            state.maintenance_errors = state.maintenance_errors.saturating_add(1);
-            crate::logging::warn(&format!("监听溢出后重扫根目录失败：{root}"));
+        match rescan_root_once(inner, &handle, &root) {
+            Ok(_) => clear_retry(inner, &root),
+            Err(err) => handle_root_maintenance_failure(
+                inner,
+                &coalescer,
+                &root,
+                "监听溢出后重扫根目录失败",
+                &err,
+            ),
         }
     }
 }
@@ -852,7 +957,7 @@ pub fn requeue_failed_batch(coalescer: &ChangeCoalescer, batch: &ChangeBatch) {
         coalescer.add_dir(directory);
     }
     for subtree in &batch.subtrees {
-        coalescer.add(subtree);
+        coalescer.add_subtree(subtree);
     }
 }
 
@@ -972,6 +1077,69 @@ fn handle_maintenance_failure(inner: &Arc<Inner>, coalescer: &Arc<ChangeCoalesce
     }
 }
 
+fn is_configured_root(handle: &IndexHandle, path: &str) -> bool {
+    let key = retry_key(path);
+    handle.roots.iter().any(|root| retry_key(root) == key)
+}
+
+/// 测试注入的根目录重扫失败：递增尝试计数，若还剩注入次数则消费一次并返回错误。
+fn take_injected_root_rescan_failure(inner: &Arc<Inner>) -> Option<String> {
+    let mut state = inner.lock_state();
+    state.root_rescan_attempts = state.root_rescan_attempts.saturating_add(1);
+    if state.root_rescan_failures > 0 {
+        state.root_rescan_failures -= 1;
+        Some("测试注入的根目录重扫失败".to_string())
+    } else {
+        None
+    }
+}
+
+/// 对单个配置根目录执行一次整树重扫（带测试失败注入接缝）。
+fn rescan_root_once(inner: &Arc<Inner>, handle: &IndexHandle, root: &str) -> Result<usize, String> {
+    if let Some(err) = take_injected_root_rescan_failure(inner) {
+        return Err(err);
+    }
+    handle
+        .index
+        .rescan_tree(root)
+        .map_err(|err| err.to_string())
+}
+
+/// 配置根目录重扫失败：与普通维护失败共用重试上限和计数，但按子树重新入队，
+/// 避免把根目录的父目录（可能不在索引根列表内）一起纳入重扫。
+fn handle_root_maintenance_failure(
+    inner: &Arc<Inner>,
+    coalescer: &Arc<ChangeCoalescer>,
+    path: &str,
+    reason: &str,
+    error: &str,
+) {
+    let key = retry_key(path);
+    let (requeue, attempt) = {
+        let mut state = inner.lock_state();
+        let count = state.retry_counts.get(&key).copied().unwrap_or(0);
+        if count < MAX_MAINTENANCE_RETRIES {
+            let next = count + 1;
+            state.retry_counts.insert(key, next);
+            (true, next)
+        } else {
+            state.retry_counts.remove(&key);
+            state.maintenance_errors = state.maintenance_errors.saturating_add(1);
+            (false, count)
+        }
+    };
+    if requeue {
+        coalescer.add_subtree(path);
+        crate::logging::warn(&format!(
+            "{reason}，已重新排队重试（重试 {attempt}/{MAX_MAINTENANCE_RETRIES}）：{path}（{error}）"
+        ));
+    } else {
+        crate::logging::warn(&format!(
+            "{reason}，已达重试上限 {MAX_MAINTENANCE_RETRIES}，放弃重试：{path}（{error}）"
+        ));
+    }
+}
+
 /// 被弃资源达到上限时降级：不再自动重启监听，只记一次 error。
 fn watcher_capacity_available(inner: &Arc<Inner>) -> bool {
     if abandoned_count() < MAX_ABANDONED_RESOURCES {
@@ -1010,10 +1178,34 @@ fn watchers_ready_for_initial_scan(inner: &Arc<Inner>, generation: u64) -> bool 
     })
 }
 
-fn ensure_watchers(inner: &Arc<Inner>, handle: &Arc<IndexHandle>, generation: u64) {
+/// 等待监听武装，最多等到宽限期 `WATCH_ARM_GRACE`；代际失效时返回 `false`。
+fn wait_watchers_ready_for_initial_scan(inner: &Arc<Inner>, generation: u64) -> bool {
+    let deadline = Instant::now() + WATCH_ARM_GRACE;
+    loop {
+        if watchers_ready_for_initial_scan(inner, generation) {
+            return true;
+        }
+        {
+            let state = inner.lock_state();
+            if state.generation != generation || state.stopping {
+                return false;
+            }
+        }
+        if Instant::now() >= deadline {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn ensure_watchers(
+    inner: &Arc<Inner>,
+    handle: &Arc<IndexHandle>,
+    generation: u64,
+) -> Vec<(String, String)> {
     let op_guard = lock_mutex(&inner.watchers_op);
     if !watcher_capacity_available(inner) {
-        return;
+        return Vec::new();
     }
     let need_full = {
         let state = inner.lock_state();
@@ -1025,13 +1217,13 @@ fn ensure_watchers(inner: &Arc<Inner>, handle: &Arc<IndexHandle>, generation: u6
                 .as_ref()
                 .is_some_and(|current| Arc::ptr_eq(current, handle))
         {
-            return;
+            return Vec::new();
         }
         state.coalescer.is_none()
     };
     if need_full {
         start_watchers_full(inner, handle, generation);
-        return;
+        return Vec::new();
     }
 
     let now = Instant::now();
@@ -1051,12 +1243,12 @@ fn ensure_watchers(inner: &Arc<Inner>, handle: &Arc<IndexHandle>, generation: u6
                 .as_ref()
                 .is_some_and(|current| Arc::ptr_eq(current, handle))
         {
-            return;
+            return Vec::new();
         }
         let Some(coal) = state.coalescer.clone() else {
             drop(state);
             start_watchers_full(inner, handle, generation);
-            return;
+            return Vec::new();
         };
         coalescer = coal;
         let existing = std::mem::take(&mut state.watchers);
@@ -1159,12 +1351,14 @@ fn ensure_watchers(inner: &Arc<Inner>, handle: &Arc<IndexHandle>, generation: u6
     for entry in to_stop_after {
         entry.watcher.stop(WATCHER_STOP_TIMEOUT);
     }
+    let mut failures = Vec::new();
     for root in restart_roots {
-        if handle.index.rescan_tree(&root).is_err() {
-            let mut state = inner.lock_state();
-            state.maintenance_errors = state.maintenance_errors.saturating_add(1);
+        match rescan_root_once(inner, handle, &root) {
+            Ok(_) => clear_retry(inner, &root),
+            Err(err) => failures.push((root, err)),
         }
     }
+    failures
 }
 
 /// 调用方必须持有 `watchers_op`。新建合并队列并启动全部根目录监听。
