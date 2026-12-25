@@ -418,9 +418,9 @@ fn py_test_full_scan_uses_new_scan_id_and_removes_old_rows_after_success() {
     started_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("全量扫描未开始");
-    // 按目录写差量：首目录（根）处理完即已删旧增新；扫描尚未结束，但不是整库清空。
-    assert!(search(&index, "old", 10).is_empty());
-    assert_eq!(names(&search(&index, "new", 10)), vec!["new.txt"]);
+    // 按组写差量：首个进度回调时根目录还在待写缓冲里，旧行尚未被整库清空。
+    assert_eq!(names(&search(&index, "old", 10)), vec!["old.txt"]);
+    assert!(search(&index, "new", 10).is_empty());
     assert!(index.stats().scanning);
     let _ = release_tx.send(());
     assert!(index.wait_idle(Some(Duration::from_secs(10))));
