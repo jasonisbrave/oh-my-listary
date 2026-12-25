@@ -490,6 +490,8 @@ struct State {
     last_scan_errors: i64,
     last_scan_iso: Option<String>,
     latest_scan_id: i64,
+    /// 最近一次成功完成的全量扫描号；没有完成过为 0。
+    completed_scan_id: i64,
     counts: Counts,
     latest_signal: Option<Arc<ScanSignal>>,
     threads: Vec<ThreadSlot>,
@@ -626,6 +628,7 @@ impl FileIndex {
                 last_scan_errors: 0,
                 last_scan_iso: None,
                 latest_scan_id: 0,
+                completed_scan_id: 0,
                 counts: Counts::default(),
                 latest_signal: None,
                 threads: Vec::new(),
@@ -661,6 +664,12 @@ impl FileIndex {
             state.errors = errors;
             state.last_scan_errors = last_scan_errors;
             state.latest_scan_id = latest_scan_id;
+            // 库里有完成时间就认为最近一次扫描已完成；服务层重新启用时总会再强制扫描。
+            state.completed_scan_id = if last_scan_iso.is_some() {
+                latest_scan_id
+            } else {
+                0
+            };
             state.last_scan_iso = last_scan_iso;
             refresh_counts_locked(&mut state).map_err(sqlite_error)?;
         }
@@ -779,6 +788,19 @@ impl FileIndex {
             errors: state.errors,
             last_scan_errors: state.last_scan_errors,
         }
+    }
+
+    /// 最近一次**成功完成**的全量扫描号；没有完成过（或连接已关闭）时为 0。
+    ///
+    /// 扫描号在每次启动全量扫描时递增。服务层记下「启动之后」的扫描号，
+    /// `completed_scan_id() >= 那个号` 就表示那次扫描或取代它的更新扫描已经成功完成；
+    /// 被取消、被取代或出错的扫描不会推进它。
+    pub fn completed_scan_id(&self) -> i64 {
+        let state = self.shared.lock_state();
+        if state.conn.is_none() {
+            return 0;
+        }
+        state.completed_scan_id
     }
 
     /// 测试接缝：自数据库连接打开以来累计的 SQLite 行改动数（`total_changes()`）。
@@ -2308,6 +2330,7 @@ fn finish_full_scan(
         state.errors = errors;
         state.last_scan_errors = failed_dirs.len() as i64;
         state.last_scan_iso = Some(finished.clone());
+        state.completed_scan_id = scan_id;
         state.counts.entries = (state.counts.entries - deleted_count).max(0);
         state.counts.dirs = (state.counts.dirs - deleted_dirs).max(0);
         state.counts.files = (state.counts.files - (deleted_count - deleted_dirs)).max(0);
@@ -2673,5 +2696,48 @@ mod tests {
             &path_key(r"\\server\share\file.txt"),
             &path_key(r"\\server\share\dir")
         ));
+    }
+
+    #[test]
+    fn scope_key_normalizes_roots_and_trailing_separators() {
+        // 盘符根：几种写法归一。
+        assert_eq!(scope_key(r"C:\"), r"c:\");
+        assert_eq!(scope_key("c:"), r"c:\");
+        assert_eq!(scope_key("C:/"), r"c:\");
+        // UNC 共享根：带不带尾随反斜杠都归一。
+        assert_eq!(scope_key(r"\\server\share"), r"\\server\share\");
+        assert_eq!(scope_key(r"\\server\share\"), r"\\server\share\");
+        // 普通路径去掉尾随反斜杠；正斜杠与大小写归一。
+        assert_eq!(scope_key(r"C:\Root\"), r"c:\root");
+        assert_eq!(scope_key("c:/root/"), r"c:\root");
+        assert_eq!(scope_key(r"\\server\share\dir\"), r"\\server\share\dir");
+    }
+
+    #[test]
+    fn path_within_roots_covers_root_itself_children_and_prefix_siblings() {
+        let roots = |value: &str| vec![value.to_string()];
+        assert!(path_within_roots(&roots(r"C:\Root"), r"C:\Root\"));
+        assert!(path_within_roots(&roots(r"C:\Root\"), r"C:\Root\a\b.txt"));
+        assert!(path_within_roots(&roots("c:/root"), r"C:\ROOT\A"));
+        // 是配置根的前缀但不是它：范围外。
+        assert!(!path_within_roots(&roots(r"C:\root"), r"C:\r"));
+        assert!(!path_within_roots(&roots(r"C:\r"), r"C:\ro\file.txt"));
+        assert!(!path_within_roots(&roots(r"C:\Root"), r"C:\Root2\file.txt"));
+        // 盘符根与 UNC 根。
+        assert!(path_within_roots(&roots(r"C:\"), r"C:\Windows\win.ini"));
+        assert!(!path_within_roots(&roots("c:"), r"D:\x"));
+        assert!(path_within_roots(
+            &roots(r"\\server\share"),
+            r"\\server\share\dir\f.txt"
+        ));
+        assert!(path_within_roots(
+            &roots(r"\\server\share\"),
+            r"\\server\share\f.txt"
+        ));
+        assert!(!path_within_roots(
+            &roots(r"\\server\share"),
+            r"\\server\share2\f.txt"
+        ));
+        assert!(!path_within_roots(&roots(r"\\server\share"), r"D:\f.txt"));
     }
 }
