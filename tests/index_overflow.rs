@@ -168,6 +168,55 @@ fn install_blocking_enum() -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
     (entered_rx, release_tx)
 }
 
+/// 在第 `target` 次（从 0 开始）目录枚举进入时卡住扫描线程。
+fn install_blocking_enum_at(target: usize) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+    let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let release_rx = Arc::new(Mutex::new(release_rx));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let hook: IndexTestHook = Arc::new(move || {
+        if calls.fetch_add(1, Ordering::SeqCst) == target {
+            let _ = entered_tx.send(());
+            let guard = release_rx.lock().unwrap_or_else(|error| error.into_inner());
+            let _ = guard.recv_timeout(Duration::from_secs(10));
+        }
+    });
+    *ENUM_HOOK.lock().unwrap_or_else(|error| error.into_inner()) = Some(hook);
+    (entered_rx, release_tx)
+}
+
+fn direct_children_in_db(data: &Path, parent: &str) -> Option<Vec<(String, bool)>> {
+    let conn = Connection::open(data.join(INDEX_FILENAME)).ok()?;
+    conn.busy_timeout(Duration::from_millis(200)).ok()?;
+    let mut statement = conn
+        .prepare("SELECT name, is_dir FROM entries WHERE parent = ?1")
+        .ok()?;
+    let rows = statement
+        .query_map([parent], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? != 0))
+        })
+        .ok()?
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    let mut rows = rows;
+    rows.sort();
+    Some(rows)
+}
+
+fn direct_children_on_disk(directory: &Path) -> Vec<(String, bool)> {
+    let mut rows: Vec<(String, bool)> = fs::read_dir(directory)
+        .expect("读取目录")
+        .filter_map(Result::ok)
+        .map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let is_dir = entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
+            (name, is_dir)
+        })
+        .collect();
+    rows.sort();
+    rows
+}
+
 struct HookGuard;
 
 impl HookGuard {
@@ -688,4 +737,151 @@ fn watcher_restart_rescan_failure_requeues_root_until_cap() {
         "根目录重建后监听应重新武装"
     );
     service.shutdown();
+}
+
+#[test]
+fn scanning_blocks_maintenance_writes_and_catches_up_after_scan() {
+    let _lock = lock_tests();
+    let _guard = HookGuard::clear();
+    let temp = TempDir::new("scanning-no-write");
+    let root = temp.root();
+    fs::create_dir_all(root.join("blocker")).expect("创建阻塞目录");
+    fs::write(root.join("initial.txt"), "x").expect("写入初始文件");
+    let root_text = path_string(&root);
+    let data = temp.data();
+    let service = IndexService::new(&builtin(&root), &data);
+    service.start().expect("start");
+    service.activate().expect("activate");
+    assert!(
+        wait_scanned(&service, Duration::from_secs(10)),
+        "初始扫描应完成"
+    );
+    assert!(
+        wait_until(Duration::from_secs(5), || service.status().watching),
+        "监听应已武装"
+    );
+    sleep_quiet(Duration::from_millis(200));
+
+    let (entered_rx, release_tx) = install_blocking_enum_at(1);
+    service.rebuild().expect("rebuild");
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("全量扫描应卡在第二个目录 blocker 上");
+    assert!(service.status().scanning);
+    let batches_before = service.maintenance_batches();
+
+    fs::write(root.join("late_after_enum.txt"), "x").expect("写入扫描期间新文件");
+    sleep_quiet(Duration::from_millis(2200));
+    assert_eq!(
+        service.maintenance_batches(),
+        batches_before,
+        "全量扫描进行中不应执行维护写入"
+    );
+    assert_eq!(
+        count_entries_with_prefix(&data, "late_after_enum"),
+        Some(0),
+        "扫描期间的维护批不应被处理"
+    );
+
+    release_tx.send(()).expect("放行枚举钩子");
+    assert!(
+        wait_until(Duration::from_secs(20), || {
+            !service.status().scanning
+                && count_entries_with_prefix(&data, "late_after_enum") == Some(1)
+        }),
+        "扫描结束后应处理积压的变更并索引新文件"
+    );
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            direct_children_in_db(&data, &root_text) == Some(direct_children_on_disk(&root))
+        }),
+        "扫描结束后 root 的目录行应与磁盘一致：db={:?} disk={:?}",
+        direct_children_in_db(&data, &root_text),
+        direct_children_on_disk(&root)
+    );
+    assert!(service.maintenance_batches() > batches_before);
+    service.shutdown();
+}
+
+#[test]
+fn scanning_defers_overflow_rescan_until_scan_finishes() {
+    let _lock = lock_tests();
+    let _guard = HookGuard::clear();
+    let temp = TempDir::new("scanning-overflow");
+    let root = temp.root();
+    fs::create_dir_all(root.join("blocker")).expect("创建阻塞目录");
+    fs::write(root.join("initial.txt"), "x").expect("写入初始文件");
+    let root_text = path_string(&root);
+    let data = temp.data();
+    let service = IndexService::new(&builtin(&root), &data);
+    service.start().expect("start");
+    service.activate().expect("activate");
+    assert!(
+        wait_scanned(&service, Duration::from_secs(10)),
+        "初始扫描应完成"
+    );
+    assert!(
+        wait_until(Duration::from_secs(5), || service.status().watching),
+        "监听应已武装"
+    );
+    sleep_quiet(Duration::from_millis(200));
+
+    let (entered_rx, release_tx) = install_blocking_enum_at(1);
+    service.rebuild().expect("rebuild");
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("全量扫描应卡在第二个目录 blocker 上");
+    assert!(service.status().scanning);
+    let attempts_before = service.root_rescan_attempts();
+    let batches_before = service.maintenance_batches();
+
+    fs::write(root.join("late_after_overflow.txt"), "x").expect("写入扫描期间新文件");
+    service
+        .inject_overflow_for_test(&root_text)
+        .expect("注入溢出记录");
+    sleep_quiet(Duration::from_millis(2200));
+    assert_eq!(
+        service.root_rescan_attempts(),
+        attempts_before,
+        "扫描进行中不应执行根目录 rescan_tree"
+    );
+    assert_eq!(
+        service.maintenance_batches(),
+        batches_before,
+        "扫描进行中不应执行批量维护"
+    );
+    assert_eq!(
+        count_entries_with_prefix(&data, "late_after_overflow"),
+        Some(0),
+        "扫描进行中不应写入新文件"
+    );
+
+    release_tx.send(()).expect("放行枚举钩子");
+    assert!(
+        wait_until(Duration::from_secs(20), || {
+            !service.status().scanning
+                && service.root_rescan_attempts() > attempts_before
+                && count_entries_with_prefix(&data, "late_after_overflow") == Some(1)
+        }),
+        "扫描结束后才应重扫溢出根并索引新文件：attempts={} scanning={} rows={:?}",
+        service.root_rescan_attempts(),
+        service.status().scanning,
+        count_entries_with_prefix(&data, "late_after_overflow")
+    );
+    let scan_id = read_scan_id(&data).expect("扫描后应有 scan_id");
+    sleep_quiet(Duration::from_millis(1200));
+    assert_eq!(
+        read_scan_id(&data).as_deref(),
+        Some(scan_id.as_str()),
+        "溢出根重扫不应再次触发全量扫描"
+    );
+    service.shutdown();
+}
+
+fn sleep_quiet(duration: Duration) {
+    let started = Instant::now();
+    while started.elapsed() < duration {
+        let remaining = duration - started.elapsed();
+        thread::sleep(remaining.min(Duration::from_millis(50)));
+    }
 }

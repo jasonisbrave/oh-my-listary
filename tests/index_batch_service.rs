@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 
 use oml::config::BuiltinConfig;
 use oml::index_service::{IndexService, requeue_failed_batch};
+use oml::indexer::INDEX_FILENAME;
 use oml::watcher::{ChangeBatch, ChangeCoalescer};
+use rusqlite::Connection;
 
 static TEST_LOCK: Mutex<()> = Mutex::new(());
 static TEMP_SEQ: AtomicUsize = AtomicUsize::new(0);
@@ -230,4 +232,136 @@ fn deferred_large_subtree_is_rescanned_after_batch() {
         );
     }
     service.shutdown();
+}
+
+fn read_scan_id(data: &Path) -> Option<String> {
+    let conn = Connection::open(data.join(INDEX_FILENAME)).ok()?;
+    conn.query_row("SELECT value FROM meta WHERE key = 'scan_id'", [], |row| {
+        row.get::<_, String>(0)
+    })
+    .ok()
+}
+
+#[test]
+fn consecutive_batch_failures_discard_batch_and_trigger_full_scan() {
+    let _lock = lock_tests();
+    let temp = TempDir::new("batch-discard");
+    let root = temp.path.join("root");
+    fs::create_dir_all(&root).expect("创建根目录");
+    fs::write(root.join("initial.txt"), "x").expect("写入初始文件");
+    let data = temp.path.join("data");
+    let service = IndexService::new(&builtin(&root), &data);
+    service.start().expect("start");
+    service.activate().expect("activate");
+    assert!(
+        wait_scanned(&service, Duration::from_secs(20)),
+        "初始扫描应完成"
+    );
+    assert!(
+        wait_until(Duration::from_secs(5), || service.status().watching),
+        "监听应武装"
+    );
+    let scan_id_before = read_scan_id(&data).expect("初始扫描后应有 scan_id");
+
+    service.set_batch_maintenance_failures_for_test(4);
+    fs::write(root.join("trigger_discard.txt"), "x").expect("写触发文件");
+    assert!(
+        wait_until(Duration::from_secs(25), || {
+            read_scan_id(&data)
+                .map(|scan_id| scan_id != scan_id_before)
+                .unwrap_or(false)
+        }),
+        "连续失败耗尽后应触发一次全量扫描：failures={} scanning={} scan_id={:?}",
+        service.consecutive_batch_failures(),
+        service.status().scanning,
+        read_scan_id(&data)
+    );
+    assert_eq!(
+        service.consecutive_batch_failures(),
+        0,
+        "丢弃批次后失败计数应清零"
+    );
+    assert!(
+        wait_scanned(&service, Duration::from_secs(20)),
+        "补扫全量扫描应完成"
+    );
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            search_names(&service, "trigger_discard", 10).contains("trigger_discard.txt")
+        }),
+        "补扫全量后触发文件应可搜到"
+    );
+    service.shutdown();
+}
+
+#[test]
+fn lifecycle_epoch_advances_on_every_transition_and_guards_deactivate() {
+    let _lock = lock_tests();
+    let temp = TempDir::new("lifecycle-epoch");
+    let root = temp.path.join("root");
+    fs::create_dir_all(&root).expect("创建根目录");
+    fs::write(root.join("initial.txt"), "x").expect("写入初始文件");
+    let data = temp.path.join("data");
+    let config = builtin(&root);
+    let service = IndexService::new(&config, &data);
+    service.start().expect("start");
+    let initial = service.lifecycle_epoch();
+
+    service.ensure_ready().expect("ensure_ready");
+    let after_ready = service.lifecycle_epoch();
+    assert_ne!(after_ready, initial, "ensure_ready 启用后纪元应变化");
+
+    service.activate().expect("activate");
+    let after_activate = service.lifecycle_epoch();
+    assert_ne!(
+        after_activate, after_ready,
+        "activate 即使已启用也应推进纪元"
+    );
+
+    service.rebuild().expect("rebuild");
+    let after_rebuild = service.lifecycle_epoch();
+    assert_ne!(after_rebuild, after_activate, "rebuild 后纪元应变化");
+
+    let mut changed = config.clone();
+    changed.exclude_names.push("node_modules".to_string());
+    service.reconfigure(&changed).expect("reconfigure");
+    let after_reconfigure = service.lifecycle_epoch();
+    assert_ne!(after_reconfigure, after_rebuild, "reconfigure 后纪元应变化");
+
+    service.deactivate();
+    let after_deactivate = service.lifecycle_epoch();
+    assert_ne!(
+        after_deactivate, after_reconfigure,
+        "deactivate 后纪元应变化"
+    );
+    assert!(!service.status().active);
+
+    service.ensure_ready().expect("ensure_ready again");
+    let after_reenable = service.lifecycle_epoch();
+    assert_ne!(
+        after_reenable, after_deactivate,
+        "ensure_ready 从停用到启用后纪元应变化"
+    );
+    assert!(service.status().active);
+
+    assert!(
+        !service.deactivate_if_unchanged(after_reenable.wrapping_sub(1)),
+        "旧纪元调用 deactivate_if_unchanged 应返回 false"
+    );
+    assert!(service.status().active, "旧纪元不应停用服务");
+
+    assert!(
+        service.deactivate_if_unchanged(service.lifecycle_epoch()),
+        "当前纪元调用 deactivate_if_unchanged 应返回 true"
+    );
+    let after_conditional = service.lifecycle_epoch();
+    assert_ne!(after_conditional, after_reenable, "条件停用后纪元应变化");
+    assert!(!service.status().active);
+
+    service.shutdown();
+    assert_ne!(
+        service.lifecycle_epoch(),
+        after_conditional,
+        "shutdown 后纪元应变化"
+    );
 }
