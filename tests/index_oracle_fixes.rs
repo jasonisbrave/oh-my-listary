@@ -339,8 +339,8 @@ fn rescan_tree_superseded_buffer_is_not_committed_by_new_scan() {
     let result = handle.join().expect("rescan_tree 线程结束");
     drop(guard);
     assert!(
-        matches!(result, Err(IndexError::Rescan { .. })),
-        "被新扫描取代的 rescan_tree 应返回 Rescan 错误"
+        matches!(result, Err(IndexError::Scanning)),
+        "被新扫描取代的 rescan_tree 应返回 Scanning 错误，实际 {result:?}"
     );
     let paths = snapshot_paths(&conn);
     assert!(
@@ -499,17 +499,22 @@ fn full_scan_cleanup_rechecks_candidates_inside_transaction() {
     let fired = Arc::new(AtomicBool::new(false));
     let hook_fired = Arc::clone(&fired);
     let hook_index = Arc::clone(&index);
+    let hook_data_dir = data_dir.clone();
     let hook_root = root.clone();
     let hook_p = root.join("p");
     let hook_q_child = root.join("q").join("child.txt");
     let hook: IndexTestHook = Arc::new(move || {
         hook_fired.store(true, Ordering::SeqCst);
-        // 候选算出后、删除前：重建 p 目录并重扫 root，让 p\child.txt 的父链重新变有效；
-        // 同时通过公开 API 删掉另一个候选 q\child.txt。
-        fs::create_dir_all(&hook_p).expect("钩子里重建 p");
-        hook_index
-            .rescan_dir(&path_string(&hook_root))
-            .expect("钩子里重扫 root");
+        // 全量扫描进行中维护入口（rescan_dir 等）会被拒绝（返回 Scanning），因此这里
+        // 用独立连接直接把 p 目录行写进库，让 p\child.txt 的父链在复核时重新变有效；
+        // 同时通过公开 API remove_subtree 删掉另一个候选 q\child.txt。
+        let conn = Connection::open(hook_data_dir.join(INDEX_FILENAME)).expect("钩子里打开库");
+        conn.execute(
+            "INSERT INTO entries (path, name, parent, is_dir, bucket, name_cf, scan_id) \
+             VALUES (?1, 'p', ?2, 1, 'p', 'p', 0)",
+            params![path_string(&hook_p), path_string(&hook_root)],
+        )
+        .expect("钩子里重建 p 目录行");
         hook_index
             .remove_subtree(&path_string(&hook_q_child))
             .expect("钩子里删除 q 候选");
@@ -532,6 +537,9 @@ fn full_scan_cleanup_rechecks_candidates_inside_transaction() {
         "已通过公开 API 删除的候选不应复活"
     );
     assert_eq!(db_totals(&conn), (3, 1));
+    // 钩子里直接写库绕过了 FileIndex 的增量计数，重新打开让计数与数据库同步后再核对。
+    drop(index);
+    let index = open_index(&data_dir, &root);
     let stats = index.stats();
     assert_eq!((stats.entries, stats.dirs, stats.files), (3, 1, 2));
     assert_stats_match_db(&index, &conn);

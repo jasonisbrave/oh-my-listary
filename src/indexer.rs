@@ -64,8 +64,13 @@ const CREATE_META_SQL: &str =
 pub enum IndexError {
     Open(String),
     Sqlite(String),
-    Rescan { path: String, message: String },
+    Rescan {
+        path: String,
+        message: String,
+    },
     Closed,
+    /// 全量扫描进行中：维护入口拒绝执行，什么都不写。
+    Scanning,
 }
 
 impl std::fmt::Display for IndexError {
@@ -77,6 +82,7 @@ impl std::fmt::Display for IndexError {
                 write!(f, "重扫目录失败：{path}（{message}）")
             }
             IndexError::Closed => write!(f, "索引已关闭"),
+            IndexError::Scanning => write!(f, "全量扫描进行中，本次维护未执行"),
         }
     }
 }
@@ -774,13 +780,19 @@ impl FileIndex {
     /// - 重扫完成后，`parent` 等于该目录的行恰好等于本次枚举到的子项，逐字段相同；
     ///   新插入行带当前扫描号，未变化行的扫描号保留原值；
     /// - 子项没有变化时不产生任何页写入（行的 `rowid` 不变；整批删除再插入会改变 `rowid`）；
-    /// - 目录枚举仍在锁外；数据库读写都在 `lock_state()` 下；不引入重入。
+    /// - 目录枚举仍在锁外；数据库读写都在 `lock_state()` 下；不引入重入；
+    /// - 全量扫描进行中入口直接返回 [`IndexError::Scanning`]；枚举完成后若扫描代次已变化
+    ///   （只可能是新启动的全量扫描）也返回 [`IndexError::Scanning`]，同代取消仍返回
+    ///   [`IndexError::Rescan`]。
     pub fn rescan_dir(&self, path: &str) -> Result<usize, IndexError> {
         let directory = expand_path(path);
         let (scan_id, stop) = {
             let state = self.shared.lock_state();
             if state.conn.is_none() {
                 return Err(IndexError::Closed);
+            }
+            if state.scanning {
+                return Err(IndexError::Scanning);
             }
             (state.latest_scan_id, Arc::clone(&state.stop))
         };
@@ -794,7 +806,10 @@ impl FileIndex {
         if state.conn.is_none() {
             return Err(IndexError::Closed);
         }
-        if state.latest_scan_id != scan_id || stop.load(Ordering::SeqCst) || collected.cancelled {
+        if state.latest_scan_id != scan_id {
+            return Err(IndexError::Scanning);
+        }
+        if stop.load(Ordering::SeqCst) || collected.cancelled {
             return Err(IndexError::Rescan {
                 path: directory,
                 message: "目录枚举未完成或已取消，已保留旧索引".to_string(),
@@ -1004,28 +1019,95 @@ impl FileIndex {
         Ok((old_count as usize, old_dirs as usize))
     }
 
+    /// 在入口处已捕获扫描代次的前提下删除子树：若期间开始了新的全量扫描（扫描中或扫描号变化），
+    /// 返回 [`IndexError::Scanning`] 且不写库。
+    fn remove_subtree_for_scan(
+        &self,
+        path: &str,
+        scan_id: i64,
+    ) -> Result<(usize, usize), IndexError> {
+        let directory = expand_path(path);
+        let mut state = self.shared.lock_state();
+        if state.conn.is_none() {
+            return Err(IndexError::Closed);
+        }
+        if state.scanning || state.latest_scan_id != scan_id {
+            return Err(IndexError::Scanning);
+        }
+        let (old_count, old_dirs) = {
+            let conn = state.conn.as_ref().expect("连接已检查");
+            let tx = conn.unchecked_transaction().map_err(sqlite_error)?;
+            let (old_count, old_dirs) =
+                remove_subtree_in_tx(&tx, &directory).map_err(sqlite_error)?;
+            tx.commit().map_err(sqlite_error)?;
+            (old_count, old_dirs)
+        };
+        state.counts.entries = (state.counts.entries - old_count).max(0);
+        state.counts.dirs = (state.counts.dirs - old_dirs).max(0);
+        state.counts.files = (state.counts.files - (old_count - old_dirs)).max(0);
+        Ok((old_count as usize, old_dirs as usize))
+    }
+
+    /// 扫描代次已被新启动的全量扫描取代时返回 [`IndexError::Scanning`]，否则保留原来的
+    /// 取消/失败错误。
+    fn superseded_or_rescan_error(&self, scan_id: i64, path: &str, message: &str) -> IndexError {
+        let superseded = {
+            let state = self.shared.lock_state();
+            state.latest_scan_id != scan_id
+        };
+        if superseded {
+            IndexError::Scanning
+        } else {
+            IndexError::Rescan {
+                path: path.to_string(),
+                message: message.to_string(),
+            }
+        }
+    }
+
+    /// 维护入口专用：准备/取消阶段捕获的 `Rescan` 错误若发生在扫描代次已被新全量扫描
+    /// 取代之后，改写为 [`IndexError::Scanning`]；其他错误保持原样。
+    fn maint_error_if_superseded(&self, scan_id: i64, error: IndexError) -> IndexError {
+        if matches!(error, IndexError::Rescan { .. }) {
+            let superseded = {
+                let state = self.shared.lock_state();
+                state.latest_scan_id != scan_id
+            };
+            if superseded {
+                return IndexError::Scanning;
+            }
+        }
+        error
+    }
+
     /// 重扫一棵子树：枚举在锁外，按组在锁内提交差量，结束后清理该子树的失效行。
     ///
     /// 完成的目录先攒入待写缓冲；缓冲内行数达到 [`SCAN_FLUSH_ROWS`] 或目录数达到
     /// [`SCAN_FLUSH_DIRS`]（或枚举结束/取消退出）时，用一个事务把缓冲中的目录逐个
-    /// [`Self::apply_rescan_delta_in_tx`] 写完并更新 `state.counts`。取消（stop 置位或
-    /// 扫描代次变化）时先提交已枚举完的缓冲再退出，枚举到一半的目录丢弃；子树根自己的
-    /// 行不存在时插入，存在且各字段相同就不写。失败目录的行保留；排除路径与 reparse
-    /// point 根仍交给 `remove_subtree`。返回值仍是与改造前相同口径的“本次枚举到的新增/
-    /// 有效行数”（成功完成目录的直接子项行 + 子树根行，减去失败目录自身的行）。
+    /// [`Self::apply_rescan_delta_in_tx`] 写完并更新 `state.counts`。同代取消（stop 置位）
+    /// 时先提交已枚举完的缓冲再退出，枚举到一半的目录丢弃；子树根自己的行不存在时插入，
+    /// 存在且各字段相同就不写。失败目录的行保留；排除路径与 reparse point 根仍交给
+    /// `remove_subtree`。全量扫描进行中入口直接返回 [`IndexError::Scanning`]；枚举或清理
+    /// 阶段发现扫描代次已变化（只可能是新启动的全量扫描）也返回 [`IndexError::Scanning`]
+    /// 且不再写入，同代取消仍返回 [`IndexError::Rescan`]。返回值仍是与改造前相同口径的
+    /// “本次枚举到的新增/有效行数”（成功完成目录的直接子项行 + 子树根行，减去失败目录
+    /// 自身的行）。
     pub fn rescan_tree(&self, path: &str) -> Result<usize, IndexError> {
         let root_path = expand_path(path);
-        if self.shared.is_path_excluded(&root_path) || !Path::new(&root_path).is_dir() {
-            self.remove_subtree(&root_path)?;
-            return Ok(0);
-        }
         let (scan_id, stop) = {
             let state = self.shared.lock_state();
             if state.conn.is_none() {
                 return Err(IndexError::Closed);
             }
+            if state.scanning {
+                return Err(IndexError::Scanning);
+            }
             (state.latest_scan_id, Arc::clone(&state.stop))
         };
+        if self.shared.is_path_excluded(&root_path) || !Path::new(&root_path).is_dir() {
+            self.remove_subtree_for_scan(&root_path, scan_id)?;
+            return Ok(0);
+        }
 
         let root_key = path_key(&root_path);
         let configured_roots: HashSet<String> = self
@@ -1036,13 +1118,16 @@ impl FileIndex {
             .collect();
         let mut root_row: Option<EntryRow> = None;
         if !configured_roots.contains(&root_key) {
-            let metadata = fs::symlink_metadata(&root_path).map_err(|_| IndexError::Rescan {
-                path: root_path.clone(),
-                message: "无法读取子树根目录信息，已保留旧索引".to_string(),
+            let metadata = fs::symlink_metadata(&root_path).map_err(|_| {
+                self.superseded_or_rescan_error(
+                    scan_id,
+                    &root_path,
+                    "无法读取子树根目录信息，已保留旧索引",
+                )
             })?;
             use std::os::windows::fs::MetadataExt;
             if is_reparse_point(metadata.file_attributes()) {
-                self.remove_subtree(&root_path)?;
+                self.remove_subtree_for_scan(&root_path, scan_id)?;
                 return Ok(0);
             }
             let name = basename(&root_path);
@@ -1075,16 +1160,12 @@ impl FileIndex {
             errors_found += collected.errors;
             if collected.cancelled || stop.load(Ordering::SeqCst) {
                 flush_rescan_pending(&self.shared, scan_id, &mut pending, &mut pending_rows)?;
-                if directory == root_path {
-                    return Err(IndexError::Rescan {
-                        path: root_path,
-                        message: "目录枚举未完成，已保留旧索引".to_string(),
-                    });
-                }
-                return Err(IndexError::Rescan {
-                    path: root_path,
-                    message: "目录枚举未完成或已取消，已保留未处理部分旧索引".to_string(),
-                });
+                let message = if directory == root_path {
+                    "目录枚举未完成，已保留旧索引"
+                } else {
+                    "目录枚举未完成或已取消，已保留未处理部分旧索引"
+                };
+                return Err(self.superseded_or_rescan_error(scan_id, &root_path, message));
             }
             if !collected.completed {
                 if directory == root_path {
@@ -1106,10 +1187,11 @@ impl FileIndex {
             };
             if !allowed {
                 flush_rescan_pending(&self.shared, scan_id, &mut pending, &mut pending_rows)?;
-                return Err(IndexError::Rescan {
-                    path: root_path,
-                    message: "目录枚举未完成或已取消，已保留未处理部分旧索引".to_string(),
-                });
+                return Err(self.superseded_or_rescan_error(
+                    scan_id,
+                    &root_path,
+                    "目录枚举未完成或已取消，已保留未处理部分旧索引",
+                ));
             }
             let new_count = collected.rows.len() as i64;
             let new_dirs = collected.dirs_inc;
@@ -1143,10 +1225,11 @@ impl FileIndex {
         )? {
             Some(paths) => paths,
             None => {
-                return Err(IndexError::Rescan {
-                    path: root_path,
-                    message: "目录枚举未完成或已取消，已保留未处理部分旧索引".to_string(),
-                });
+                return Err(self.superseded_or_rescan_error(
+                    scan_id,
+                    &root_path,
+                    "目录枚举未完成或已取消，已保留未处理部分旧索引",
+                ));
             }
         };
         let mut deleted_count = 0i64;
@@ -1155,7 +1238,10 @@ impl FileIndex {
         if state.conn.is_none() {
             return Err(IndexError::Closed);
         }
-        if state.latest_scan_id != scan_id || stop.load(Ordering::SeqCst) {
+        if state.latest_scan_id != scan_id {
+            return Err(IndexError::Scanning);
+        }
+        if stop.load(Ordering::SeqCst) {
             return Err(IndexError::Rescan {
                 path: root_path,
                 message: "目录枚举未完成或已取消，已保留未处理部分旧索引".to_string(),
@@ -1202,30 +1288,42 @@ impl FileIndex {
     ///   几个事务）；`RescanTree` 的准备量仍受 [`BATCH_TREE_DIR_LIMIT`] 个目录约束；
     /// - 成功操作进入 `done`（顺序与入参一致），枚举失败的进 `failed` 且行保持原样，
     ///   超限子树进 `deferred` 且本次不改它的行；
-    /// - 取消语义：准备阶段遇到 `stop` 置位立即返回取消错误（未达到行数上限时一行都没写；
-    ///   已因行数上限提交的批次保留）；锁内复查到 `stop` 或扫描号变化时当前批次整批回滚；
+    /// - 全量扫描进行中（`state.scanning`）时入口直接返回 [`IndexError::Scanning`]，不读
+    ///   文件系统、不写库；准备完成、进入写库前若发现扫描代次已变化（只可能是新启动的
+    ///   全量扫描），同样返回 [`IndexError::Scanning`] 且不写入该批；服务层保证全量扫描
+    ///   期间不调用维护入口、扫描结束后重试；
+    /// - 同代扫描的取消：准备阶段遇到 `stop` 置位立即返回取消错误（未达到行数上限时一行
+    ///   都没写；已因行数上限提交的批次保留）；锁内复查到 `stop` 时当前批次整批回滚；
+    ///   若复查发现扫描号已变化则按上一条返回 [`IndexError::Scanning`]；
     /// - 准备与写库之间到达的文件系统变更由目录监听触发的下一批维护补上，和
     ///   [`FileIndex::rescan_dir`] 把枚举放在锁外的论证一样。
     pub fn run_maintenance(&self, ops: &[MaintOp]) -> Result<MaintOutcome, IndexError> {
         let mut outcome = MaintOutcome::default();
-        if ops.is_empty() {
-            return Ok(outcome);
-        }
         let (scan_id, stop) = {
             let state = self.shared.lock_state();
             if state.conn.is_none() {
                 return Err(IndexError::Closed);
             }
+            if state.scanning {
+                return Err(IndexError::Scanning);
+            }
             (state.latest_scan_id, Arc::clone(&state.stop))
         };
+        if ops.is_empty() {
+            return Ok(outcome);
+        }
 
         let mut prepared: Vec<PreparedOp> = Vec::with_capacity(ops.len());
         let mut prepared_rows: usize = 0;
         for op in ops {
             if stop.load(Ordering::SeqCst) {
-                return Err(batch_cancelled(maint_op_path(op)));
+                let error = batch_cancelled(maint_op_path(op));
+                return Err(self.maint_error_if_superseded(scan_id, error));
             }
-            let item = self.prepare_maint_op(op, &stop)?;
+            let item = match self.prepare_maint_op(op, &stop) {
+                Ok(item) => item,
+                Err(error) => return Err(self.maint_error_if_superseded(scan_id, error)),
+            };
             prepared_rows += item.prepared_rows();
             prepared.push(item);
             if prepared_rows >= MAINTENANCE_PREPARE_ROWS {
@@ -1298,7 +1396,11 @@ impl FileIndex {
             prepared.clear();
             return Err(IndexError::Closed);
         }
-        if state.latest_scan_id != scan_id || stop.load(Ordering::SeqCst) {
+        if state.scanning || state.latest_scan_id != scan_id {
+            prepared.clear();
+            return Err(IndexError::Scanning);
+        }
+        if stop.load(Ordering::SeqCst) {
             let cancelled_path = prepared[0].path().to_string();
             prepared.clear();
             return Err(batch_cancelled(&cancelled_path));
@@ -1401,16 +1503,13 @@ impl FileIndex {
                                 Some(paths) => paths,
                                 None => return Err(batch_cancelled(&tree.path)),
                             };
-                            let deleted_count = invalid.len() as i64;
-                            let deleted_dirs =
-                                invalid.iter().filter(|(_, is_dir)| *is_dir).count() as i64;
-                            for (invalid_path, _) in &invalid {
-                                tx.execute(
-                                    "DELETE FROM entries WHERE path=?1",
-                                    params![invalid_path],
-                                )
-                                .map_err(sqlite_error)?;
-                            }
+                            let (deleted_count, deleted_dirs) = delete_invalid_candidates_in_tx(
+                                &tx,
+                                &self.shared,
+                                Some(lower.as_str()),
+                                &invalid,
+                            )
+                            .map_err(sqlite_error)?;
                             subtract_counts(&mut counts, deleted_count, deleted_dirs);
                             errors_delta += op_errors;
                             if deleted_count > 0 {
@@ -1424,7 +1523,10 @@ impl FileIndex {
                     },
                 }
             }
-            if state.latest_scan_id != scan_id || stop.load(Ordering::SeqCst) {
+            if state.scanning || state.latest_scan_id != scan_id {
+                return Err(IndexError::Scanning);
+            }
+            if stop.load(Ordering::SeqCst) {
                 return Err(batch_cancelled("批量维护"));
             }
             tx.commit().map_err(sqlite_error)?;
