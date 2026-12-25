@@ -13,10 +13,10 @@ use windows::Win32::System::SystemInformation::GetLocalTime;
 
 use crate::config::BuiltinConfig;
 use crate::filesearch::FileHit;
-use crate::indexer::{FileIndex, default_roots};
+use crate::indexer::{FileIndex, MaintOp, default_roots};
 use crate::watcher::{
-    ChangeCallback, ChangeCoalescer, DirectoryWatcher, ErrorCallback, MAX_ABANDONED_RESOURCES,
-    OverflowCallback, PathPredicate, abandoned_count, reclaim_abandoned,
+    ChangeBatch, ChangeCallback, ChangeCoalescer, DirectoryWatcher, ErrorCallback,
+    MAX_ABANDONED_RESOURCES, OverflowCallback, PathPredicate, abandoned_count, reclaim_abandoned,
 };
 
 pub const FULL_SCAN_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
@@ -29,12 +29,14 @@ pub const MIN_RESCAN_INTERVAL: Duration = Duration::from_secs(5);
 /// 「上次成功重扫时间」表超过该大小时清理其中已过期的条目。
 const MAX_TRACKED_RESCAN_DIRS: usize = 4096;
 
-/// Python `DirectoryWatcher` 默认缓冲区大小。
-const WATCH_BUFFER_SIZE: usize = 64 * 1024;
+/// 目录监听读缓冲区大小：1 MiB，降低输出风暴期间的溢出与整根重扫频率。
+const WATCH_BUFFER_SIZE: usize = 1024 * 1024;
 /// Python `ChangeCoalescer` 默认最大待处理项数。
 const COALESCE_MAX_PENDING: usize = 50_000;
 const WATCHER_STOP_TIMEOUT: Duration = Duration::from_secs(1);
 const MAINTENANCE_JOIN_TIMEOUT: Duration = Duration::from_secs(3);
+/// 全量扫描前等待存活监听武装的上限；超过后照常扫描。
+const WATCH_ARM_GRACE: Duration = Duration::from_secs(5);
 const SCAN_WAIT_TIMEOUT: Duration = Duration::from_secs(1);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 /// 在途打开被停止/重配操作作废时返回的错误。
@@ -61,6 +63,8 @@ struct IndexHandle {
 struct WatcherEntry {
     root: String,
     watcher: DirectoryWatcher,
+    /// 监听启动时间，用于全量扫描前等待武装的 5 秒兜底。
+    started_at: Instant,
 }
 
 struct State {
@@ -73,9 +77,10 @@ struct State {
     watch_degraded: bool,
     index: Option<Arc<IndexHandle>>,
     force_full_scan: bool,
-    pending_full_scan: bool,
     watch_errors: i64,
     maintenance_errors: i64,
+    /// 服务层调用 `FileIndex::run_maintenance` 的次数（仅供测试统计批提交）。
+    maintenance_batches: u64,
     retry_counts: HashMap<String, usize>,
     /// 各目录上一次成功重扫完成的时间，键为 `retry_key(path)`。
     last_rescan_success: HashMap<String, Instant>,
@@ -83,6 +88,8 @@ struct State {
     deferred_rescans: HashMap<String, (String, Instant)>,
     /// 实际生效的最小重扫间隔；默认 `MIN_RESCAN_INTERVAL`，测试可注入。
     min_rescan_interval: Duration,
+    /// 目录监听读缓冲区大小；默认 `WATCH_BUFFER_SIZE`，测试可注入。
+    watch_buffer_size: usize,
     watch_restart_times: HashMap<String, Instant>,
     watchers: Vec<WatcherEntry>,
     coalescer: Option<Arc<ChangeCoalescer>>,
@@ -230,13 +237,14 @@ impl IndexService {
             watch_degraded: false,
             index: None,
             force_full_scan: false,
-            pending_full_scan: false,
             watch_errors: 0,
             maintenance_errors: 0,
+            maintenance_batches: 0,
             retry_counts: HashMap::new(),
             last_rescan_success: HashMap::new(),
             deferred_rescans: HashMap::new(),
             min_rescan_interval: MIN_RESCAN_INTERVAL,
+            watch_buffer_size: WATCH_BUFFER_SIZE,
             watch_restart_times: HashMap::new(),
             watchers: Vec::new(),
             coalescer: None,
@@ -269,6 +277,25 @@ impl IndexService {
         }
         state.min_rescan_interval = interval;
         Ok(())
+    }
+
+    /// 测试注入：调整目录监听的读缓冲区大小，默认 `WATCH_BUFFER_SIZE`。
+    ///
+    /// 只在 `start()` 之前（索引尚未打开时）调用有效；`start()` 之后再调用返回 `Err`。
+    #[doc(hidden)]
+    pub fn set_watch_buffer_size(&self, size: usize) -> Result<(), String> {
+        let mut state = self.inner.lock_state();
+        if state.started {
+            return Err("索引服务已启动，不能修改监听缓冲区大小".to_string());
+        }
+        state.watch_buffer_size = size;
+        Ok(())
+    }
+
+    /// 仅供测试统计服务层发出的批量维护调用次数。
+    #[doc(hidden)]
+    pub fn maintenance_batches(&self) -> u64 {
+        self.inner.lock_state().maintenance_batches
     }
 
     pub fn activate(&self) -> Result<(), String> {
@@ -346,7 +373,6 @@ impl IndexService {
         }
         let mut state = self.inner.lock_state();
         if state.generation == generation && !state.stopping {
-            state.pending_full_scan = false;
             state.force_full_scan = false;
             state.retry_counts.clear();
             state.last_rescan_success.clear();
@@ -429,7 +455,7 @@ impl IndexService {
     pub fn status(&self) -> ServiceStatus {
         let (index, watching, active, base_errors) = {
             let state = self.inner.lock_state();
-            let watching = state.watchers.iter().any(|entry| entry.watcher.is_alive());
+            let watching = state.watchers.iter().any(|entry| entry.watcher.is_armed());
             let errors = state.watch_errors.saturating_add(state.maintenance_errors);
             (state.index.clone(), watching, state.active, errors)
         };
@@ -462,7 +488,6 @@ impl IndexService {
             state.active = false;
             state.started = false;
             state.force_full_scan = false;
-            state.pending_full_scan = false;
         }
         self.stop_runtime(true);
         {
@@ -551,34 +576,30 @@ impl IndexService {
         };
         let stats = handle.index.stats();
         let need_scan = force || scan_too_old(stats.last_scan_iso.as_deref());
-        if !need_scan {
+        if !need_scan || stats.scanning {
+            // 正在跑的扫描足够新，不排队重扫；需要重扫时等下一轮判断。
             return;
         }
-        if !stats.scanning {
-            match handle.index.start_scan(false, None) {
-                Ok(()) => {
-                    let mut state = self.inner.lock_state();
-                    if state.generation == generation && !state.stopping {
-                        state.force_full_scan = false;
-                        state.pending_full_scan = false;
-                        state.retry_counts.clear();
-                        state.last_rescan_success.clear();
-                        state.deferred_rescans.clear();
-                    }
-                }
-                Err(err) => {
-                    crate::logging::warn(&format!("启动全量扫描失败：{err}"));
-                    let mut state = self.inner.lock_state();
-                    if state.generation == generation && !state.stopping {
-                        state.force_full_scan = true;
-                    }
+        if !watchers_ready_for_initial_scan(&self.inner, generation) {
+            // 有监听线程活着但尚未武装；跳过本 tick，下个 tick 再看。
+            return;
+        }
+        match handle.index.start_scan(false, None) {
+            Ok(()) => {
+                let mut state = self.inner.lock_state();
+                if state.generation == generation && !state.stopping {
+                    state.force_full_scan = false;
+                    state.retry_counts.clear();
+                    state.last_rescan_success.clear();
+                    state.deferred_rescans.clear();
                 }
             }
-        } else {
-            // 当前扫描忙时不吞掉请求，等它结束后由维护线程补一次全量扫描。
-            let mut state = self.inner.lock_state();
-            if state.generation == generation && !state.stopping {
-                state.pending_full_scan = true;
+            Err(err) => {
+                crate::logging::warn(&format!("启动全量扫描失败：{err}"));
+                let mut state = self.inner.lock_state();
+                if state.generation == generation && !state.stopping {
+                    state.force_full_scan = true;
+                }
             }
         }
     }
@@ -660,10 +681,11 @@ impl IndexService {
         }
 
         let _op = lock_mutex(&self.inner.watchers_op);
-        let (watchers, coalescer) = {
+        let watchers = {
             let mut state = self.inner.lock_state();
             state.watch_restart_times.clear();
-            (std::mem::take(&mut state.watchers), state.coalescer.take())
+            state.coalescer = None;
+            std::mem::take(&mut state.watchers)
         };
         for entry in watchers {
             entry.watcher.stop(WATCHER_STOP_TIMEOUT);
@@ -674,9 +696,6 @@ impl IndexService {
             if close_index {
                 let _ = handle.index.close(Some(CLOSE_TIMEOUT));
             }
-        }
-        if let Some(coalescer) = coalescer {
-            coalescer.mark_overflow();
         }
     }
 }
@@ -713,7 +732,6 @@ fn process_changes(inner: &Arc<Inner>) {
     let Some(handle) = handle else {
         return;
     };
-    maybe_start_pending_scan(inner, &handle, generation);
     ensure_watchers(inner, &handle, generation);
     let coalescer = {
         let state = inner.lock_state();
@@ -723,94 +741,168 @@ fn process_changes(inner: &Arc<Inner>) {
         return;
     };
     let batch = coalescer.take_batch(MAINTENANCE_BATCH);
-    if batch.overflow {
-        let mut state = inner.lock_state();
-        state.pending_full_scan = true;
-        return;
-    }
-    // 先取走本 tick 的变更批，再处理已到期的延后重扫：批里已包含的目录交给下面的批处理
-    // （`defer_rescan_if_throttled` 到期时清掉延后标记并立即重扫），批里没有的目录才在这里补扫。
+    let overflow_roots: Vec<String> = if batch.overflow_all {
+        handle.roots.clone()
+    } else {
+        batch.overflow_roots.clone()
+    };
+    // 先取走本 tick 的变更批，再取已到期的延后重扫；这些操作全部合成一次批量维护。
     let batch_dir_keys: HashSet<String> = batch.dirs.iter().map(|path| retry_key(path)).collect();
-    process_due_rescans(inner, &handle, &coalescer, &batch_dir_keys);
-    for path in batch.subtrees {
-        if handle.index.is_path_excluded(&path) {
-            clear_retry(inner, &path);
+    let due_paths = take_due_rescan_paths(inner, &batch_dir_keys);
+
+    let mut ops: Vec<MaintOp> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut dir_op_keys: HashSet<String> = HashSet::new();
+
+    for path in &batch.subtrees {
+        if handle.index.is_path_excluded(path) {
+            clear_retry(inner, path);
             continue;
         }
-        let target = Path::new(&path);
-        let result = if target.is_dir() {
-            handle.index.rescan_tree(&path).map(|_| ())
+        let target = Path::new(path);
+        let op = if target.is_dir() {
+            Some(MaintOp::RescanTree(path.clone()))
         } else if !target.exists() {
-            handle.index.remove_subtree(&path).map(|_| ())
+            Some(MaintOp::RemoveSubtree(path.clone()))
         } else {
             // 存在但不是目录的文件：父目录已在 batch.dirs 中重扫，跳过。
-            Ok(())
+            None
         };
-        match result {
-            Ok(()) => clear_retry(inner, &path),
-            Err(_) => handle_maintenance_failure(inner, &coalescer, &path),
+        if let Some(op) = op
+            && seen.insert(retry_key(path))
+        {
+            ops.push(op);
         }
     }
-    for directory in batch.dirs {
-        if handle.index.is_path_excluded(&directory) {
-            clear_retry(inner, &directory);
-            clear_deferred(inner, &directory);
-            continue;
+    for path in &due_paths {
+        queue_directory_op(inner, &handle, path, &mut ops, &mut seen, &mut dir_op_keys);
+    }
+    for directory in &batch.dirs {
+        queue_directory_op(
+            inner,
+            &handle,
+            directory,
+            &mut ops,
+            &mut seen,
+            &mut dir_op_keys,
+        );
+    }
+
+    if !ops.is_empty() {
+        {
+            let mut state = inner.lock_state();
+            state.maintenance_batches = state.maintenance_batches.saturating_add(1);
         }
-        if defer_rescan_if_throttled(inner, &directory) {
-            continue;
+        match handle.index.run_maintenance(&ops) {
+            Ok(outcome) => {
+                for path in &outcome.done {
+                    if dir_op_keys.contains(&retry_key(path)) {
+                        record_rescan_success(inner, path);
+                    } else {
+                        clear_retry(inner, path);
+                    }
+                }
+                for path in &outcome.failed {
+                    handle_maintenance_failure(inner, &coalescer, path);
+                }
+                for path in &outcome.deferred {
+                    match handle.index.rescan_tree(path) {
+                        Ok(_) => clear_retry(inner, path),
+                        Err(_) => handle_maintenance_failure(inner, &coalescer, path),
+                    }
+                }
+            }
+            Err(err) => {
+                let should_requeue = {
+                    let state = inner.lock_state();
+                    !state.stopping
+                        && state.generation == generation
+                        && state.active
+                        && state
+                            .index
+                            .as_ref()
+                            .is_some_and(|current| Arc::ptr_eq(current, &handle))
+                };
+                if should_requeue {
+                    requeue_failed_batch(&coalescer, &batch);
+                    let due_batch = ChangeBatch {
+                        dirs: due_paths.clone(),
+                        ..Default::default()
+                    };
+                    requeue_failed_batch(&coalescer, &due_batch);
+                    crate::logging::warn(&format!("维护批处理失败，已放回待处理队列：{err}"));
+                }
+            }
         }
-        let result = if Path::new(&directory).is_dir() {
-            handle.index.rescan_dir(&directory).map(|_| ())
-        } else {
-            handle.index.remove_subtree(&directory).map(|_| ())
-        };
-        match result {
-            Ok(()) => record_rescan_success(inner, &directory),
-            Err(_) => handle_maintenance_failure(inner, &coalescer, &directory),
+    }
+    for root in overflow_roots {
+        crate::logging::warn(&format!("监听缓冲区溢出，重扫根目录：{root}"));
+        if handle.index.rescan_tree(&root).is_err() {
+            let mut state = inner.lock_state();
+            state.maintenance_errors = state.maintenance_errors.saturating_add(1);
+            crate::logging::warn(&format!("监听溢出后重扫根目录失败：{root}"));
         }
     }
 }
 
-/// 处理到期的延后重扫项；调用时不得持有状态锁。
+/// 整批维护失败时把批里的目录与子树原样放回合并队列（不计入路径重试次数）。
+#[doc(hidden)]
+pub fn requeue_failed_batch(coalescer: &ChangeCoalescer, batch: &ChangeBatch) {
+    for directory in &batch.dirs {
+        coalescer.add_dir(directory);
+    }
+    for subtree in &batch.subtrees {
+        coalescer.add(subtree);
+    }
+}
+
+/// 把一个目录类操作加入本 tick 的批量维护列表（经排除与限频判断、按路径去重）。
+fn queue_directory_op(
+    inner: &Arc<Inner>,
+    handle: &IndexHandle,
+    path: &str,
+    ops: &mut Vec<MaintOp>,
+    seen: &mut HashSet<String>,
+    dir_op_keys: &mut HashSet<String>,
+) {
+    if handle.index.is_path_excluded(path) {
+        clear_retry(inner, path);
+        clear_deferred(inner, path);
+        return;
+    }
+    if defer_rescan_if_throttled(inner, path) {
+        return;
+    }
+    let key = retry_key(path);
+    if !seen.insert(key.clone()) {
+        return;
+    }
+    let op = if Path::new(path).is_dir() {
+        MaintOp::RescanDir(path.to_string())
+    } else {
+        MaintOp::RemoveSubtree(path.to_string())
+    };
+    ops.push(op);
+    dir_op_keys.insert(key);
+}
+
+/// 取走到期的延后重扫项；调用时不得持有状态锁。
 ///
 /// `skip_keys` 是本 tick 变更批 `batch.dirs` 的键：这些目录留给批处理按到期分支立即重扫，
 /// 这里不提前处理，避免批处理后再次被登记延后。
-fn process_due_rescans(
-    inner: &Arc<Inner>,
-    handle: &Arc<IndexHandle>,
-    coalescer: &Arc<ChangeCoalescer>,
-    skip_keys: &HashSet<String>,
-) {
-    let due: Vec<String> = {
-        let mut state = inner.lock_state();
-        let now = Instant::now();
-        let expired: Vec<String> = state
-            .deferred_rescans
-            .iter()
-            .filter(|(key, (_, due))| *due <= now && !skip_keys.contains(*key))
-            .map(|(key, _)| key.clone())
-            .collect();
-        expired
-            .into_iter()
-            .filter_map(|key| state.deferred_rescans.remove(&key).map(|(path, _)| path))
-            .collect()
-    };
-    for path in due {
-        if handle.index.is_path_excluded(&path) {
-            clear_retry(inner, &path);
-            continue;
-        }
-        let result = if Path::new(&path).is_dir() {
-            handle.index.rescan_dir(&path).map(|_| ())
-        } else {
-            handle.index.remove_subtree(&path).map(|_| ())
-        };
-        match result {
-            Ok(()) => record_rescan_success(inner, &path),
-            Err(_) => handle_maintenance_failure(inner, coalescer, &path),
-        }
-    }
+fn take_due_rescan_paths(inner: &Arc<Inner>, skip_keys: &HashSet<String>) -> Vec<String> {
+    let mut state = inner.lock_state();
+    let now = Instant::now();
+    let expired: Vec<String> = state
+        .deferred_rescans
+        .iter()
+        .filter(|(key, (_, due))| *due <= now && !skip_keys.contains(*key))
+        .map(|(key, _)| key.clone())
+        .collect();
+    expired
+        .into_iter()
+        .filter_map(|key| state.deferred_rescans.remove(&key).map(|(path, _)| path))
+        .collect()
 }
 
 /// 距上次成功重扫不足最小间隔时登记为延后并返回 `true`；否则清除延后标记并返回 `false`。
@@ -853,37 +945,6 @@ fn clear_deferred(inner: &Arc<Inner>, path: &str) {
     let key = retry_key(path);
     let mut state = inner.lock_state();
     state.deferred_rescans.remove(&key);
-}
-
-fn maybe_start_pending_scan(inner: &Arc<Inner>, handle: &Arc<IndexHandle>, generation: u64) {
-    {
-        let state = inner.lock_state();
-        if state.generation != generation
-            || !state.pending_full_scan
-            || !state.active
-            || state.stopping
-            || !state
-                .index
-                .as_ref()
-                .is_some_and(|current| Arc::ptr_eq(current, handle))
-        {
-            return;
-        }
-    }
-    let _scan = lock_mutex(&inner.scan_op);
-    if handle.index.stats().scanning {
-        return;
-    }
-    if handle.index.start_scan(false, None).is_err() {
-        return;
-    }
-    let mut state = inner.lock_state();
-    if state.generation == generation && !state.stopping {
-        state.pending_full_scan = false;
-        state.force_full_scan = false;
-        state.retry_counts.clear();
-        state.last_rescan_success.clear();
-    }
 }
 
 fn clear_retry(inner: &Arc<Inner>, path: &str) {
@@ -933,6 +994,20 @@ fn watcher_capacity_available(inner: &Arc<Inner>) -> bool {
         ));
     }
     false
+}
+
+/// 全量扫描前检查：活着但尚未武装的监听必须已武装，或已超过 5 秒兜底。
+fn watchers_ready_for_initial_scan(inner: &Arc<Inner>, generation: u64) -> bool {
+    let state = inner.lock_state();
+    if state.generation != generation || state.stopping {
+        return false;
+    }
+    let now = Instant::now();
+    state.watchers.iter().all(|entry| {
+        entry.watcher.is_armed()
+            || !entry.watcher.is_alive()
+            || now.saturating_duration_since(entry.started_at) >= WATCH_ARM_GRACE
+    })
 }
 
 fn ensure_watchers(inner: &Arc<Inner>, handle: &Arc<IndexHandle>, generation: u64) {
@@ -1034,6 +1109,7 @@ fn ensure_watchers(inner: &Arc<Inner>, handle: &Arc<IndexHandle>, generation: u6
                     created.push(WatcherEntry {
                         root: root.clone(),
                         watcher,
+                        started_at: Instant::now(),
                     });
                     restart_roots.push(root.clone());
                 }
@@ -1131,6 +1207,7 @@ fn start_watchers_full(inner: &Arc<Inner>, handle: &Arc<IndexHandle>, generation
                 Ok(()) => created.push(WatcherEntry {
                     root: root.clone(),
                     watcher,
+                    started_at: Instant::now(),
                 }),
                 Err(err) => {
                     crate::logging::error(&format!("启动目录监听失败：{root}（{err}）"));
@@ -1196,7 +1273,9 @@ fn make_watcher(
     }));
 
     let overflow_coalescer = Arc::clone(coalescer);
-    let on_overflow: OverflowCallback = Arc::new(move || overflow_coalescer.mark_overflow());
+    let overflow_root = root.to_string();
+    let on_overflow: OverflowCallback =
+        Arc::new(move |_root: &str| overflow_coalescer.mark_overflow(&overflow_root));
 
     let error_inner = Arc::clone(inner);
     let on_error: ErrorCallback = Arc::new(move |_message: &str| {
@@ -1204,13 +1283,17 @@ fn make_watcher(
         state.watch_errors = state.watch_errors.saturating_add(1);
     });
 
+    let buffer_size = {
+        let state = inner.lock_state();
+        state.watch_buffer_size
+    };
     DirectoryWatcher::new(
         root,
         on_change,
         is_excluded,
         Some(on_overflow),
         Some(on_error),
-        WATCH_BUFFER_SIZE,
+        buffer_size,
     )
 }
 

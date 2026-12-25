@@ -228,7 +228,7 @@ fn delta_rescan_flips_is_dir_and_updates_stats() {
 }
 
 #[test]
-fn delta_rescan_refreshes_stale_scan_id_without_changing_rowid() {
+fn delta_rescan_preserves_stale_scan_id_without_changing_rowid() {
     let temp = TempDir::new();
     let root = temp.path.join("root");
     let data_dir = temp.path.join("indexdata");
@@ -245,8 +245,7 @@ fn delta_rescan_refreshes_stale_scan_id_without_changing_rowid() {
     assert_eq!(before.len(), 3);
     assert!(before.iter().all(|row| row.3 == 1));
 
-    // 用第二个连接把部分行的 scan_id 改小，模拟早于当前扫描代次的过期行
-    // （例如旧重扫留下、尚未被当前代次覆盖的行）。
+    // 用第二个连接把部分行的 scan_id 改小，模拟早于当前扫描代次的旧行。
     {
         let tx = conn.unchecked_transaction().expect("开启测试事务");
         let stale = [
@@ -265,9 +264,9 @@ fn delta_rescan_refreshes_stale_scan_id_without_changing_rowid() {
     let inserted = index.rescan_dir(&parent).expect("重扫目录");
     assert_eq!(inserted, 3);
     let after = child_rows(&conn, &parent);
-    // 所有直接子项补盖为当前扫描号，且 rowid 不变（只更新 scan_id 一列）。
-    assert!(after.iter().all(|row| row.3 == 1));
-    assert_eq!(after, before);
+    // 不再逐行补盖扫描号：未变化的行连 scan_id 一起原样保留，rowid 也不变。
+    assert_eq!(after.iter().filter(|row| row.3 == 0).count(), 2);
+    assert_eq!(after, stale_rows);
     let stats = index.stats();
     assert_eq!((stats.entries, stats.dirs, stats.files), (4, 2, 2));
 }

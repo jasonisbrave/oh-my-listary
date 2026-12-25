@@ -364,7 +364,10 @@ fn s3_failed_reconfigure_then_rollback_restores_index_and_watcher() {
         "回滚后索引应立即打开并带出旧行，实际条目数 {}",
         status.entries
     );
-    assert!(status.watching, "回滚后监听应存活");
+    assert!(
+        wait_until(Duration::from_secs(5), || service.status().watching),
+        "回滚后监听应在 5 秒内武装"
+    );
     assert!(
         search_names(&service, "old_unique", 10).contains(&"old_unique.txt".to_string()),
         "回滚后旧配置应立即可搜索"
@@ -379,4 +382,44 @@ fn s3_failed_reconfigure_then_rollback_restores_index_and_watcher() {
         "回滚后监听应捕获新文件"
     );
     service.shutdown();
+}
+
+#[test]
+fn watcher_start_returns_armed_before_first_change() {
+    let _lock = lock_tests();
+    let _guard = GateGuard::clear();
+    let temp = TempDir::new("armed");
+    let root = temp.path.join("root");
+    fs::create_dir_all(&root).expect("创建根目录");
+    let root_text = root.to_string_lossy().into_owned();
+    let (tx, rx) = mpsc::channel::<String>();
+    let on_change: oml::watcher::ChangeCallback = Arc::new(move |relative: &str| {
+        let _ = tx.send(relative.to_string());
+    });
+    let watcher =
+        oml::watcher::DirectoryWatcher::new(&root_text, on_change, None, None, None, 64 * 1024)
+            .expect("创建监听");
+    watcher.start().expect("启动监听");
+    assert!(watcher.is_armed(), "start() 返回后监听应已武装");
+
+    fs::write(root.join("armed_gap_probe.txt"), "x").expect("写探测文件");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut captured = false;
+    while Instant::now() < deadline {
+        match rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(relative)
+                if relative
+                    .to_ascii_lowercase()
+                    .contains("armed_gap_probe.txt") =>
+            {
+                captured = true;
+                break;
+            }
+            Ok(_) => continue,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(_) => break,
+        }
+    }
+    watcher.stop(Duration::from_secs(2));
+    assert!(captured, "start() 返回后立刻发生的变更应被已武装的监听捕获");
 }

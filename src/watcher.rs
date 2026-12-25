@@ -98,7 +98,10 @@ fn decode_utf16_lenient(raw: &[u8]) -> String {
 pub struct ChangeBatch {
     pub dirs: Vec<String>,
     pub subtrees: Vec<String>,
-    pub overflow: bool,
+    /// 发生溢出的根目录（按首次出现顺序去重）。
+    pub overflow_roots: Vec<String>,
+    /// 溢出来源未知（如队列满）：调用方应视为全部根目录溢出。
+    pub overflow_all: bool,
 }
 
 /// 排除判定回调（入参为归一化后的绝对路径）。
@@ -135,12 +138,29 @@ impl OrderedSet {
         self.index.remove(&value);
         Some(value)
     }
+
+    fn drain_all(&mut self) -> Vec<String> {
+        self.index.clear();
+        self.order.drain(..).collect()
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(&str) -> bool) {
+        self.order.retain(|value| keep(value));
+        self.index = self.order.iter().cloned().collect();
+    }
 }
 
 struct Pending {
     dirs: OrderedSet,
     subtrees: OrderedSet,
-    overflow: bool,
+    overflow_roots: OrderedSet,
+    overflow_all: bool,
+}
+
+impl Pending {
+    fn overflowed(&self) -> bool {
+        self.overflow_all || self.overflow_roots.len() > 0
+    }
 }
 
 /// 跨线程合并目录变化通知。
@@ -168,13 +188,14 @@ impl ChangeCoalescer {
             pending: Mutex::new(Pending {
                 dirs: OrderedSet::default(),
                 subtrees: OrderedSet::default(),
-                overflow: false,
+                overflow_roots: OrderedSet::default(),
+                overflow_all: false,
             }),
         }
     }
 
     pub fn overflowed(&self) -> bool {
-        lock(&self.pending).overflow
+        lock(&self.pending).overflowed()
     }
 
     pub fn pending_count(&self) -> usize {
@@ -182,11 +203,13 @@ impl ChangeCoalescer {
         pending.dirs.len() + pending.subtrees.len()
     }
 
-    pub fn mark_overflow(&self) {
+    /// 记录一次溢出，并只丢弃位于 `root` 之下的待处理项。`root` 是发生溢出的根目录。
+    pub fn mark_overflow(&self, root: &str) {
+        let root = absolute_path(root);
         let mut pending = lock(&self.pending);
-        pending.overflow = true;
-        pending.dirs.clear();
-        pending.subtrees.clear();
+        pending.overflow_roots.insert(root.clone());
+        pending.dirs.retain(|path| !is_under_root(&root, path));
+        pending.subtrees.retain(|path| !is_under_root(&root, path));
     }
 
     pub fn add(&self, path: &str) {
@@ -201,7 +224,9 @@ impl ChangeCoalescer {
         }
         let parent = parent_dir(&absolute);
         let mut pending = lock(&self.pending);
-        if pending.overflow {
+        // `overflow_all` 表示所有根的待处理变化都会被整轮重扫覆盖，可安全丢弃新事件；
+        // 单根溢出只覆盖该根，其它根的新事件必须保留到下一批，避免丢失更新。
+        if pending.overflow_all {
             return;
         }
         if let Some(parent) = parent {
@@ -209,7 +234,30 @@ impl ChangeCoalescer {
         }
         pending.subtrees.insert(absolute);
         if pending.dirs.len() + pending.subtrees.len() > self.max_pending {
-            pending.overflow = true;
+            pending.overflow_all = true;
+            pending.dirs.clear();
+            pending.subtrees.clear();
+        }
+    }
+
+    /// 只把目录放回待重扫集合（不登记子树），用于整批维护失败后原样放回目录项。
+    pub fn add_dir(&self, path: &str) {
+        if path.is_empty() {
+            return;
+        }
+        let absolute = self.normalize(path);
+        if let Some(is_excluded) = &self.is_excluded
+            && is_excluded(&absolute)
+        {
+            return;
+        }
+        let mut pending = lock(&self.pending);
+        if pending.overflow_all {
+            return;
+        }
+        pending.dirs.insert(absolute);
+        if pending.dirs.len() + pending.subtrees.len() > self.max_pending {
+            pending.overflow_all = true;
             pending.dirs.clear();
             pending.subtrees.clear();
         }
@@ -218,12 +266,16 @@ impl ChangeCoalescer {
     pub fn take_batch(&self, max_dirs: usize) -> ChangeBatch {
         let limit = max_dirs.max(1);
         let mut pending = lock(&self.pending);
-        if pending.overflow {
-            pending.overflow = false;
+        if pending.overflowed() {
+            let overflow_roots = pending.overflow_roots.drain_all();
+            let overflow_all = pending.overflow_all;
+            pending.overflow_all = false;
+            // 保留溢出后新登记的 dirs / subtrees，留给下一批处理。
             return ChangeBatch {
                 dirs: Vec::new(),
                 subtrees: Vec::new(),
-                overflow: true,
+                overflow_roots,
+                overflow_all,
             };
         }
         let mut dirs = Vec::new();
@@ -243,7 +295,8 @@ impl ChangeCoalescer {
         ChangeBatch {
             dirs,
             subtrees,
-            overflow: false,
+            overflow_roots: Vec::new(),
+            overflow_all: false,
         }
     }
 
@@ -257,7 +310,7 @@ impl ChangeCoalescer {
 }
 
 pub type ChangeCallback = Arc<dyn Fn(&str) + Send + Sync>;
-pub type OverflowCallback = Arc<dyn Fn() + Send + Sync>;
+pub type OverflowCallback = Arc<dyn Fn(&str) + Send + Sync>;
 pub type ErrorCallback = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// 被弃资源上限：达到后服务层不再自动重启监听，避免错误路径无限积累。
@@ -344,18 +397,20 @@ pub fn test_signal_all_abandoned() {
 
 /// overlapped 读使用的 OVERLAPPED 与缓冲区。
 ///
-/// 地址在整个监听期间保持稳定（固定在 `Arc` 中）；内容只由监听线程串行读写。
+/// 地址在整个监听期间保持稳定（固定在 `Arc` 中）；内容由监听线程或 `start()` 调用线程
+/// 串行读写（两者通过 `state` 锁和参数初始化交接，不会并发访问）。
 /// `stop` 仅取 OVERLAPPED 地址交给 `CancelIoEx`，不解引用内容。
 struct IoBlock {
     overlapped: UnsafeCell<OVERLAPPED>,
     buffer: UnsafeCell<Vec<u8>>,
 }
 
-// SAFETY: 只有监听线程会访问 OVERLAPPED 与缓冲区的值；`Arc<IoBlock>` 被移到静态列表时
+// SAFETY: 只有发出/读取 I/O 的线程会访问 OVERLAPPED 与缓冲区的值；`Arc<IoBlock>` 被移到静态列表时
 // 也只保留内存不访问内容。
 unsafe impl Send for IoBlock {}
-// SAFETY: 监听线程串行发起/读取 I/O；停止线程只通过 `overlapped_ptr` 取地址用于
-// `CancelIoEx`，不创建对内部数据的引用。未决 I/O 期间由内核独占写入，Rust 侧不访问。
+// SAFETY: 发起/读取 I/O 串行进行（启动时由 start 发起第一次，之后由监听线程发起）；
+// 停止线程只通过 `overlapped_ptr` 取地址用于 `CancelIoEx`，不创建对内部数据的引用。
+// 未决 I/O 期间由内核独占写入，Rust 侧不访问。
 unsafe impl Sync for IoBlock {}
 
 impl IoBlock {
@@ -376,7 +431,7 @@ impl IoBlock {
 
     /// 发起下一次读取前清空 OVERLAPPED 除 `hEvent` 外的字段。
     fn reset_overlapped(&self) {
-        // SAFETY: 只由监听线程在无在途 I/O 时调用；OVERLAPPED 地址稳定，hEvent 是有效句柄。
+        // SAFETY: 只在无在途 I/O 时由 start 或监听线程调用；OVERLAPPED 地址稳定，hEvent 是有效句柄。
         unsafe {
             let overlapped = self.overlapped.get();
             let event = (*overlapped).hEvent;
@@ -410,6 +465,22 @@ struct RunState {
     resources: Option<Resources>,
     thread: Option<JoinHandle<()>>,
     finished: bool,
+    /// 是否已经发出第一次尚未完成的目录读取（已武装，不会丢失之后的变化）。
+    armed: bool,
+}
+
+/// `start()` 同步发出的第一次读取的结果。
+#[derive(Clone, Copy)]
+enum InitialRead {
+    Pending,
+    Overflow,
+}
+
+/// 发起或同步尝试发起一次目录读取的结果。
+enum ReadStart {
+    Pending,
+    Overflow,
+    Failed(String),
 }
 
 struct WatcherInner {
@@ -443,7 +514,8 @@ impl WatcherInner {
         let Some(callback) = &self.on_overflow else {
             return;
         };
-        if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback()))
+        if let Err(payload) =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback(&self.root)))
         {
             logging::error(&format!(
                 "目录监听溢出回调发生 panic：{}（{}）",
@@ -501,6 +573,7 @@ impl DirectoryWatcher {
                     resources: Some(resources),
                     thread: None,
                     finished: true,
+                    armed: false,
                 }),
                 finished: Condvar::new(),
             }),
@@ -524,15 +597,39 @@ impl DirectoryWatcher {
             state = lock(&inner.state);
         }
         inner.stop_flag.store(false, Ordering::SeqCst);
+        state.armed = false;
         if state.resources.is_none() {
             let resources = open_resources(&inner.root, inner.buffer_size)?;
             state.resources = Some(resources);
         }
+        let (dir_handle, io) = {
+            let resources = state.resources.as_ref().expect("监听资源已检查");
+            (
+                HANDLE(resources.dir_handle.raw() as *mut c_void),
+                Arc::clone(&resources.io),
+            )
+        };
+        let buffer_len = u32::try_from(inner.buffer_size).unwrap_or(u32::MAX);
+        // 在启动线程上同步发出第一次读取，使 `start()` 返回时监听已经武装。
+        let initial = match issue_read(dir_handle, &io, buffer_len) {
+            ReadStart::Pending => {
+                state.armed = true;
+                InitialRead::Pending
+            }
+            ReadStart::Overflow => InitialRead::Overflow,
+            ReadStart::Failed(detail) => {
+                state.finished = true;
+                drop(state);
+                inner.report_error(&format!("监听目录失败：{}（{detail}）", inner.root));
+                finalize_resources(inner, false);
+                return Err(detail);
+            }
+        };
         state.finished = false;
         let thread_inner = Arc::clone(inner);
         let spawned = thread::Builder::new()
             .name("oml-dir-watch".to_string())
-            .spawn(move || run_watch(thread_inner));
+            .spawn(move || run_watch(thread_inner, initial));
         match spawned {
             Ok(handle) => {
                 state.thread = Some(handle);
@@ -540,9 +637,26 @@ impl DirectoryWatcher {
             }
             Err(err) => {
                 state.finished = true;
+                state.armed = false;
+                drop(state);
+                finalize_resources(inner, matches!(initial, InitialRead::Pending));
                 Err(format!("启动监听线程失败：{err}"))
             }
         }
+    }
+
+    /// 监听线程存活并且已经发出第一次尚未完成的目录读取。
+    pub fn is_armed(&self) -> bool {
+        if self.inner.stop_flag.load(Ordering::SeqCst) {
+            return false;
+        }
+        let state = lock(&self.inner.state);
+        state.armed
+            && !state.finished
+            && state
+                .thread
+                .as_ref()
+                .is_some_and(|handle| !handle.is_finished())
     }
 
     pub fn is_alive(&self) -> bool {
@@ -640,6 +754,18 @@ fn absolute_path(path: &str) -> String {
     }
 }
 
+/// `path` 是否等于 `root` 或位于 `root` 之下（Windows 语义：不区分大小写，分隔符统一为 `\`）。
+fn is_under_root(root: &str, path: &str) -> bool {
+    let root = root.replace('/', "\\").to_lowercase();
+    // 去掉根末尾的分隔符，避免路径恰等于不带分隔符的根时无法匹配。
+    let root = root.trim_end_matches('\\');
+    let path = path.replace('/', "\\").to_lowercase();
+    let Some(rest) = path.strip_prefix(root) else {
+        return false;
+    };
+    rest.is_empty() || rest.starts_with('\\')
+}
+
 fn parent_dir(absolute: &str) -> Option<String> {
     let path = Path::new(absolute);
     match path.parent() {
@@ -693,10 +819,10 @@ fn panic_message(payload: &(dyn Any + Send)) -> &str {
     }
 }
 
-fn run_watch(inner: Arc<WatcherInner>) {
-    let read_pending = AtomicBool::new(false);
+fn run_watch(inner: Arc<WatcherInner>, initial: InitialRead) {
+    let read_pending = AtomicBool::new(matches!(initial, InitialRead::Pending));
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        run_loop(&inner, &read_pending);
+        run_loop(&inner, &read_pending, initial);
     }));
     if let Err(payload) = outcome
         && !inner.stop_flag.load(Ordering::SeqCst)
@@ -710,10 +836,45 @@ fn run_watch(inner: Arc<WatcherInner>) {
     finalize_resources(&inner, read_pending.load(Ordering::SeqCst));
     let mut state = lock(&inner.state);
     state.finished = true;
+    state.armed = false;
     inner.finished.notify_all();
 }
 
-fn run_loop(inner: &WatcherInner, read_pending: &AtomicBool) {
+/// 发起一次 overlapped 目录读取。调用方保证此时没有在途读取。
+fn issue_read(handle: HANDLE, io: &IoBlock, buffer_len: u32) -> ReadStart {
+    io.reset_overlapped();
+    let overlapped = io.overlapped_ptr();
+    let mut bytes_returned: u32 = 0;
+    // SAFETY: handle/event 在监听线程收尾前有效；OVERLAPPED 与缓冲区地址在 Arc 存续期间
+    // 稳定；请求异步读取并允许内核写入上述内存。
+    let read_result = unsafe {
+        ReadDirectoryChangesW(
+            handle,
+            io.buffer_ptr(),
+            buffer_len,
+            true,
+            WATCH_FLAGS,
+            Some(&mut bytes_returned),
+            Some(overlapped),
+            None,
+        )
+    };
+    match read_result {
+        Ok(()) => ReadStart::Pending,
+        Err(err) => {
+            let code = WinError::from_core(&err).win32_code();
+            if code == Some(ERROR_IO_PENDING.0) {
+                ReadStart::Pending
+            } else if code == Some(ERROR_NOTIFY_ENUM_DIR.0) {
+                ReadStart::Overflow
+            } else {
+                ReadStart::Failed(format!("错误 {}", error_code_text(code, &err)))
+            }
+        }
+    }
+}
+
+fn run_loop(inner: &WatcherInner, read_pending: &AtomicBool, initial: InitialRead) {
     let (handle, event, io) = {
         let state = lock(&inner.state);
         let Some(resources) = state.resources.as_ref() else {
@@ -730,42 +891,38 @@ fn run_loop(inner: &WatcherInner, read_pending: &AtomicBool) {
         )
     };
     let buffer_len = u32::try_from(inner.buffer_size).unwrap_or(u32::MAX);
+    let overlapped = io.overlapped_ptr();
+    let mut have_pending = matches!(initial, InitialRead::Pending);
+    let mut initial_overflow = matches!(initial, InitialRead::Overflow);
     while !inner.stop_flag.load(Ordering::SeqCst) {
-        io.reset_overlapped();
-        let overlapped = io.overlapped_ptr();
-        let mut bytes_returned: u32 = 0;
-        // SAFETY: handle/event 在监听线程收尾前有效；OVERLAPPED 与缓冲区地址在 Arc 存续期间
-        // 稳定；请求异步读取并允许内核写入上述内存。
-        let read_result = unsafe {
-            ReadDirectoryChangesW(
-                handle,
-                io.buffer_ptr(),
-                buffer_len,
-                true,
-                WATCH_FLAGS,
-                Some(&mut bytes_returned),
-                Some(overlapped),
-                None,
-            )
-        };
-        if let Err(err) = read_result {
-            let code = WinError::from_core(&err).win32_code();
-            if code != Some(ERROR_IO_PENDING.0) {
-                if code == Some(ERROR_NOTIFY_ENUM_DIR.0) {
+        if have_pending {
+            // 第一次读取由 `start()` 同步发出，随后由本线程沿用。
+        } else if initial_overflow {
+            initial_overflow = false;
+            inner.notify_overflow();
+            continue;
+        } else {
+            match issue_read(handle, &io, buffer_len) {
+                ReadStart::Pending => {
+                    read_pending.store(true, Ordering::SeqCst);
+                }
+                ReadStart::Overflow => {
                     inner.notify_overflow();
                     continue;
                 }
-                if !inner.stop_flag.load(Ordering::SeqCst) {
-                    inner.report_error(&format!(
-                        "监听目录失败：{}（错误 {}）",
-                        inner.root,
-                        error_code_text(code, &err)
-                    ));
+                ReadStart::Failed(detail) => {
+                    if !inner.stop_flag.load(Ordering::SeqCst) {
+                        inner.report_error(&format!("监听目录失败：{}（{detail}）", inner.root));
+                    }
+                    return;
                 }
-                return;
             }
         }
-        read_pending.store(true, Ordering::SeqCst);
+        have_pending = false;
+        {
+            let mut state = lock(&inner.state);
+            state.armed = true;
+        }
         let mut completed = false;
         while !completed && !inner.stop_flag.load(Ordering::SeqCst) {
             // SAFETY: event 是有效事件句柄；200ms 超时只轮询停止标志。

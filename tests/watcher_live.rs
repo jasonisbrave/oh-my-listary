@@ -86,7 +86,7 @@ fn recorder_watcher(root: &Path, excluded: Option<PathPredicate>) -> (DirectoryW
         excluded,
         Some(Arc::new({
             let rec = recorder.clone();
-            move || {
+            move |_root: &str| {
                 rec.overflows.fetch_add(1, Ordering::SeqCst);
             }
         })),
@@ -116,6 +116,57 @@ fn wait_until<F: FnMut() -> bool>(timeout: Duration, mut predicate: F) -> bool {
         }
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+#[test]
+fn live_one_mib_buffer_reports_single_change_within_one_second() {
+    let temp = TempDir::new();
+    let root = temp.path.join("watch-root");
+    std::fs::create_dir_all(&root).unwrap();
+    let recorder = Recorder::new();
+    let watcher = DirectoryWatcher::new(
+        &path_str(&root),
+        Arc::new({
+            let rec = recorder.clone();
+            move |relative: &str| {
+                rec.changes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(relative.to_string());
+            }
+        }),
+        None,
+        Some(Arc::new({
+            let rec = recorder.clone();
+            move |_root: &str| {
+                rec.overflows.fetch_add(1, Ordering::SeqCst);
+            }
+        })),
+        None,
+        1024 * 1024,
+    )
+    .expect("创建 1 MiB 缓冲区监听");
+
+    watcher.start().expect("启动监听");
+    assert!(watcher.is_alive());
+    std::thread::sleep(Duration::from_millis(100));
+
+    let started = Instant::now();
+    std::fs::write(root.join("single-change.txt"), b"x").unwrap();
+    let got = wait_until(Duration::from_secs(1), || {
+        recorder
+            .changes()
+            .iter()
+            .any(|path| path.eq_ignore_ascii_case("single-change.txt"))
+    });
+    let elapsed = started.elapsed();
+    let changes = recorder.changes();
+    assert!(
+        got,
+        "1 MiB 缓冲区下单次变更未在 1 秒内到达（实际 {elapsed:?}），changes={changes:?}"
+    );
+    watcher.stop(Duration::from_secs(3));
+    assert!(!watcher.is_alive());
 }
 
 #[test]
