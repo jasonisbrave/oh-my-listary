@@ -250,6 +250,27 @@ fn path_key(path: &str) -> String {
     expand_path(path).replace('/', "\\").to_lowercase()
 }
 
+/// 配置根范围比较用的路径键：在 [`path_key`] 基础上按 [`dirname`] 的口径统一尾随
+/// 反斜杠（盘符根与 UNC 共享根保留尾随反斜杠，其余去掉）。
+fn scope_key(path: &str) -> String {
+    let key = path_key(path);
+    let trimmed = key.trim_end_matches('\\');
+    if trimmed.is_empty() {
+        return key;
+    }
+    if is_drive_root(trimmed) || is_unc_share_root(trimmed) {
+        format!("{trimmed}\\")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// `path` 是否等于某个配置根或位于其下（比较前按 [`scope_key`] 规范化）。
+fn path_within_roots(roots: &[String], path: &str) -> bool {
+    let key = scope_key(path);
+    roots.iter().any(|root| path_within(&key, &scope_key(root)))
+}
+
 fn path_within(path_key: &str, base_key: &str) -> bool {
     if path_key == base_key {
         return true;
@@ -519,7 +540,8 @@ pub enum MaintOp {
     RescanDir(String),
     /// 删掉这个路径（含它下面的所有行）
     RemoveSubtree(String),
-    /// 重扫整棵子树
+    /// 重扫整棵子树；路径不在任何配置根范围内（不等于也不是某配置根的子路径）时为
+    /// 空操作：不枚举、不写根行、不删任何行，仍计入 [`MaintOutcome::done`]
     RescanTree(String),
 }
 
@@ -1092,6 +1114,10 @@ impl FileIndex {
     /// 且不再写入，同代取消仍返回 [`IndexError::Rescan`]。返回值仍是与改造前相同口径的
     /// “本次枚举到的新增/有效行数”（成功完成目录的直接子项行 + 子树根行，减去失败目录
     /// 自身的行）。
+    ///
+    /// `path` 不在任何配置根范围内（既不等于某个配置根，也不在它下面；比较用
+    /// [`path_key`] 规范化，UNC 共享根的尾随反斜杠与 [`dirname`] 口径一致）时为空操作：
+    /// 不枚举、不写根行、不删任何行，返回 `Ok(0)`。
     pub fn rescan_tree(&self, path: &str) -> Result<usize, IndexError> {
         let root_path = expand_path(path);
         let (scan_id, stop) = {
@@ -1104,17 +1130,20 @@ impl FileIndex {
             }
             (state.latest_scan_id, Arc::clone(&state.stop))
         };
+        if !path_within_roots(&self.shared.roots, &root_path) {
+            return Ok(0);
+        }
         if self.shared.is_path_excluded(&root_path) || !Path::new(&root_path).is_dir() {
             self.remove_subtree_for_scan(&root_path, scan_id)?;
             return Ok(0);
         }
 
-        let root_key = path_key(&root_path);
+        let root_key = scope_key(&root_path);
         let configured_roots: HashSet<String> = self
             .shared
             .roots
             .iter()
-            .map(|root| path_key(root))
+            .map(|root| scope_key(root))
             .collect();
         let mut root_row: Option<EntryRow> = None;
         if !configured_roots.contains(&root_key) {
@@ -1450,6 +1479,7 @@ impl FileIndex {
                         }
                         PreparedTreeKind::Failed => outcome.failed.push(tree.path),
                         PreparedTreeKind::Deferred => outcome.deferred.push(tree.path),
+                        PreparedTreeKind::OutOfScope => outcome.done.push(tree.path),
                         PreparedTreeKind::Rescan {
                             dirs,
                             lower,
@@ -1780,6 +1810,8 @@ enum PreparedTreeKind {
     Failed,
     /// 超过 [`BATCH_TREE_DIR_LIMIT`]：延期处理，本次不改它的行
     Deferred,
+    /// 不在任何配置根范围内：空操作（不枚举、不写根行、不删行），计入 `done`
+    OutOfScope,
     /// 枚举完成：按目录写差量，并按路径范围清理失效行
     Rescan {
         dirs: Vec<PendingScanDir>,
@@ -1814,14 +1846,18 @@ fn prepare_tree_op(
         root_path: root_path.to_string(),
         kind: PreparedTreeKind::Failed,
     };
+    if !path_within_roots(&shared.roots, root_path) {
+        prepared.kind = PreparedTreeKind::OutOfScope;
+        return Ok(prepared);
+    }
     if shared.is_path_excluded(root_path) || !Path::new(root_path).is_dir() {
         prepared.kind = PreparedTreeKind::RemoveSubtree;
         return Ok(prepared);
     }
 
-    let root_key = path_key(root_path);
+    let root_key = scope_key(root_path);
     let configured_roots: HashSet<String> =
-        shared.roots.iter().map(|root| path_key(root)).collect();
+        shared.roots.iter().map(|root| scope_key(root)).collect();
     let mut root_row: Option<EntryRow> = None;
     if !configured_roots.contains(&root_key) {
         let Ok(metadata) = fs::symlink_metadata(root_path) else {
