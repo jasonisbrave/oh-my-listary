@@ -239,6 +239,50 @@ fn py_mark_overflow_clears_pending() {
 }
 
 #[test]
+fn mark_overflow_only_drops_items_under_that_root() {
+    let coal = ChangeCoalescer::new(None, None, 50_000);
+    coal.add(r"C:\root-a\sub\a1.txt");
+    coal.add(r"C:\Root-B\sub\b1.txt");
+    coal.add(r"C:\root-a\sub2\a2.txt");
+    coal.add(r"C:\Root-B\other\b2.txt");
+    coal.add(r"C:\Root-B\sub\b3.txt");
+    coal.mark_overflow(r"C:\ROOT-A");
+
+    let overflow = coal.take_batch(10);
+    assert_eq!(overflow.overflow_roots, [r"C:\ROOT-A"]);
+    assert!(!overflow.overflow_all);
+    assert!(overflow.dirs.is_empty());
+    assert!(overflow.subtrees.is_empty());
+    assert!(!coal.overflowed());
+
+    let preserved = coal.take_batch(10);
+    assert_eq!(preserved.dirs, [r"C:\Root-B\sub", r"C:\Root-B\other"]);
+    assert_eq!(
+        preserved.subtrees,
+        [
+            r"C:\Root-B\sub\b1.txt",
+            r"C:\Root-B\other\b2.txt",
+            r"C:\Root-B\sub\b3.txt",
+        ]
+    );
+}
+
+#[test]
+fn mark_overflow_trailing_separator_does_not_drop_sibling_root() {
+    let coal = ChangeCoalescer::new(None, None, 50_000);
+    coal.add(r"C:\root-a\f1.txt");
+    coal.add(r"C:\root-a2\f2.txt");
+    coal.mark_overflow(r"C:\root-a\");
+
+    let overflow = coal.take_batch(10);
+    assert_eq!(overflow.overflow_roots.len(), 1);
+    assert!(!overflow.overflow_all);
+    let preserved = coal.take_batch(10);
+    assert_eq!(preserved.dirs, [r"C:\root-a2"]);
+    assert_eq!(preserved.subtrees, [r"C:\root-a2\f2.txt"]);
+}
+
+#[test]
 fn mark_overflow_dedups_and_keeps_first_seen_order() {
     let coal = ChangeCoalescer::new(None, None, 50_000);
     let first = join(&["first-root"]);

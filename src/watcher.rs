@@ -143,6 +143,11 @@ impl OrderedSet {
         self.index.clear();
         self.order.drain(..).collect()
     }
+
+    fn retain(&mut self, mut keep: impl FnMut(&str) -> bool) {
+        self.order.retain(|value| keep(value));
+        self.index = self.order.iter().cloned().collect();
+    }
 }
 
 struct Pending {
@@ -198,12 +203,13 @@ impl ChangeCoalescer {
         pending.dirs.len() + pending.subtrees.len()
     }
 
-    /// 记录一次溢出并清空待处理队列。`root` 是发生溢出的根目录。
+    /// 记录一次溢出，并只丢弃位于 `root` 之下的待处理项。`root` 是发生溢出的根目录。
     pub fn mark_overflow(&self, root: &str) {
+        let root = absolute_path(root);
         let mut pending = lock(&self.pending);
-        pending.overflow_roots.insert(absolute_path(root));
-        pending.dirs.clear();
-        pending.subtrees.clear();
+        pending.overflow_roots.insert(root.clone());
+        pending.dirs.retain(|path| !is_under_root(&root, path));
+        pending.subtrees.retain(|path| !is_under_root(&root, path));
     }
 
     pub fn add(&self, path: &str) {
@@ -663,6 +669,18 @@ fn absolute_path(path: &str) -> String {
         Ok(absolute) => absolute.to_string_lossy().into_owned(),
         Err(_) => path.to_string(),
     }
+}
+
+/// `path` 是否等于 `root` 或位于 `root` 之下（Windows 语义：不区分大小写，分隔符统一为 `\`）。
+fn is_under_root(root: &str, path: &str) -> bool {
+    let root = root.replace('/', "\\").to_lowercase();
+    // 去掉根末尾的分隔符，避免路径恰等于不带分隔符的根时无法匹配。
+    let root = root.trim_end_matches('\\');
+    let path = path.replace('/', "\\").to_lowercase();
+    let Some(rest) = path.strip_prefix(root) else {
+        return false;
+    };
+    rest.is_empty() || rest.starts_with('\\')
 }
 
 fn parent_dir(absolute: &str) -> Option<String> {

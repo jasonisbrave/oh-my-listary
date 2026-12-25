@@ -29,8 +29,8 @@ pub const MIN_RESCAN_INTERVAL: Duration = Duration::from_secs(5);
 /// 「上次成功重扫时间」表超过该大小时清理其中已过期的条目。
 const MAX_TRACKED_RESCAN_DIRS: usize = 4096;
 
-/// Python `DirectoryWatcher` 默认缓冲区大小。
-const WATCH_BUFFER_SIZE: usize = 64 * 1024;
+/// 目录监听读缓冲区大小：1 MiB，降低输出风暴期间的溢出与整根重扫频率。
+const WATCH_BUFFER_SIZE: usize = 1024 * 1024;
 /// Python `ChangeCoalescer` 默认最大待处理项数。
 const COALESCE_MAX_PENDING: usize = 50_000;
 const WATCHER_STOP_TIMEOUT: Duration = Duration::from_secs(1);

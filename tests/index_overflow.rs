@@ -64,11 +64,22 @@ fn path_string(path: &Path) -> String {
 }
 
 fn builtin(root: &Path) -> BuiltinConfig {
+    builtin_roots(&[root])
+}
+
+fn builtin_roots(roots: &[&Path]) -> BuiltinConfig {
     BuiltinConfig {
-        roots: vec![path_string(root)],
+        roots: roots.iter().map(|root| path_string(root)).collect(),
         exclude_names: Vec::new(),
         exclude_paths: Vec::new(),
     }
+}
+
+fn search_has(service: &IndexService, term: &str, expected_name: &str) -> bool {
+    service
+        .search(&[term.to_string()], 10)
+        .into_iter()
+        .any(|hit| hit.name == expected_name)
 }
 
 fn wait_until<F: FnMut() -> bool>(timeout: Duration, mut predicate: F) -> bool {
@@ -279,6 +290,98 @@ fn service_overflow_rescans_only_root_without_full_scan() {
     assert!(
         log.contains("监听缓冲区溢出，重扫根目录："),
         "warn 日志应说明只重扫溢出根目录，实际日志：{log}"
+    );
+    assert_eq!(
+        read_scan_id(&data).as_deref(),
+        Some(before_scan_id.as_str()),
+        "单根溢出重扫不应改变 meta.scan_id（不触发全量扫描）"
+    );
+    assert!(!service.status().scanning);
+    service.shutdown();
+}
+
+#[test]
+fn service_overflow_only_rescans_overflowed_root() {
+    let _lock = lock_tests();
+    let temp = TempDir::new("two-roots");
+    let root_a = temp.path.join("root-a");
+    let root_b = temp.path.join("root-b");
+    fs::create_dir_all(&root_a).expect("创建 A 根目录");
+    fs::create_dir_all(&root_b).expect("创建 B 根目录");
+    let data = temp.data();
+    let log_dir = temp.path.join("logs");
+    logging::init(&log_dir).expect("初始化日志");
+
+    let service = IndexService::new(&builtin_roots(&[&root_a, &root_b]), &data);
+    service
+        .set_watch_buffer_size(1024)
+        .expect("start 之前应可注入监听缓冲区大小");
+    service.start().expect("start");
+    service.activate().expect("activate");
+    assert!(
+        wait_scanned(&service, Duration::from_secs(10)),
+        "初始扫描应完成"
+    );
+    assert!(
+        wait_until(Duration::from_secs(5), || service.status().watching),
+        "两个根的监听都应启动"
+    );
+    let before_scan_id = read_scan_id(&data).expect("初始扫描后应有 scan_id");
+    assert_eq!(before_scan_id, "1");
+    thread::sleep(Duration::from_millis(200));
+
+    // 溢出前在 B 根登记一个待处理变化，随后的 A 根溢出不得把它清掉。
+    fs::write(root_b.join("b-before.txt"), "x").expect("写入 B 根文件");
+    let mut total_a = 0i64;
+    let mut overflowed = false;
+    for attempt in 0..4 {
+        total_a += create_parallel_burst(&root_a, attempt) as i64;
+        overflowed = wait_until(Duration::from_secs(2), || {
+            fs::read_to_string(log_dir.join("oml.log"))
+                .unwrap_or_default()
+                .contains("监听缓冲区溢出")
+        });
+        if overflowed {
+            break;
+        }
+    }
+    assert!(
+        overflowed,
+        "1024 字节缓冲区并发多轮生成 {total_a} 个长文件名文件应触发 A 根溢出"
+    );
+    // 溢出之后 B 根的新建文件仍应正常入索引。
+    fs::write(root_b.join("b-after.txt"), "x").expect("写入 B 根文件");
+
+    assert!(
+        wait_until(Duration::from_secs(20), || {
+            count_entries_with_prefix(&data, "overflowneedle-") == Some(total_a)
+        }),
+        "A 根被重扫后 {total_a} 个文件应全部入索引"
+    );
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            search_has(&service, "b-before", "b-before.txt")
+                && search_has(&service, "b-after", "b-after.txt")
+        }),
+        "A 根溢出前后 B 根新建的文件都应可搜到"
+    );
+
+    let log = fs::read_to_string(log_dir.join("oml.log")).unwrap_or_default();
+    let root_a_text = path_string(&root_a);
+    let root_b_text = path_string(&root_b);
+    let rescan_lines: Vec<&str> = log
+        .lines()
+        .filter(|line| line.contains("监听缓冲区溢出，重扫根目录："))
+        .collect();
+    assert!(
+        !rescan_lines.is_empty(),
+        "日志应记录溢出根目录重扫，实际日志：{log}"
+    );
+    assert!(
+        rescan_lines
+            .iter()
+            .all(|line| line.contains(&root_a_text) && !line.contains(&root_b_text)),
+        "只应重扫溢出的 A 根（{root_a_text}），不应重扫 B 根（{root_b_text}），实际重扫日志：{rescan_lines:?}"
     );
     assert_eq!(
         read_scan_id(&data).as_deref(),
