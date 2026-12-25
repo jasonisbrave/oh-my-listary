@@ -378,8 +378,9 @@ fn probe_pass2_contracts() {
         MAX_MAINTENANCE_RETRIES, ServiceStatus, WATCH_RESTART_BACKOFF,
     };
     use oml::indexer::{
-        CANDIDATE_CAP, CANDIDATE_FACTOR, FileIndex, INDEX_FILENAME, IndexError, IndexStats,
-        SCHEMA_VERSION, ScanProgress, ScanProgressCallback,
+        BATCH_TREE_DIR_LIMIT, CANDIDATE_CAP, CANDIDATE_FACTOR, FileIndex, INDEX_FILENAME,
+        IndexError, IndexStats, MaintOp, MaintOutcome, SCHEMA_VERSION, ScanProgress,
+        ScanProgressCallback,
     };
     use oml::messages::WM_APP_PROBE_RESULT;
     use oml::settings_form::{
@@ -427,6 +428,22 @@ fn probe_pass2_contracts() {
     let _: fn(&FileIndex, &[String], usize) -> Vec<FileHit> = FileIndex::search;
     let _: fn(&FileIndex, Option<Duration>) -> bool = FileIndex::close;
     let _: ScanProgressCallback = Arc::new(|_: ScanProgress| {});
+
+    // 批量维护契约（p2h）
+    let _: usize = BATCH_TREE_DIR_LIMIT;
+    let _: fn(&FileIndex, &[MaintOp]) -> Result<MaintOutcome, IndexError> =
+        FileIndex::run_maintenance;
+    fn assert_maint_op_traits<T: std::fmt::Debug + Clone + PartialEq + Eq>() {}
+    assert_maint_op_traits::<MaintOp>();
+    assert_value_traits::<MaintOutcome>();
+    let op_rescan_dir = MaintOp::RescanDir(String::new());
+    let op_remove_subtree = MaintOp::RemoveSubtree(String::new());
+    let op_rescan_tree = MaintOp::RescanTree(String::new());
+    let _: [MaintOp; 3] = [op_rescan_dir, op_remove_subtree, op_rescan_tree];
+    let outcome = MaintOutcome::default();
+    let _: &Vec<String> = &outcome.done;
+    let _: &Vec<String> = &outcome.failed;
+    let _: &Vec<String> = &outcome.deferred;
 
     // watcher
     let _: fn(&[u8]) -> Vec<(u32, String)> = parse_changes;

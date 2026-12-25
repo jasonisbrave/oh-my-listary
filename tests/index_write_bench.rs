@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use oml::indexer::{FileIndex, INDEX_FILENAME};
+use oml::indexer::{FileIndex, INDEX_FILENAME, MaintOp};
 
 static TEMP_SEQ: AtomicUsize = AtomicUsize::new(0);
 
@@ -61,6 +61,28 @@ fn file_size(path: &Path) -> u64 {
     fs::metadata(path).map(|meta| meta.len()).unwrap_or(0)
 }
 
+fn write_file(path: &Path) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("创建基准工作目录失败");
+    }
+    fs::write(path, b"x").expect("写基准临时文件失败");
+}
+
+/// 当前进程累计的（读取字节数，写入字节数）。
+fn process_io_bytes() -> (u64, u64) {
+    let mut counters = windows::Win32::System::Threading::IO_COUNTERS::default();
+    // SAFETY: GetCurrentProcess 返回当前进程的伪句柄；counters 是有效的可写输出指针，
+    // 调用成功时由系统填充，不涉及跨线程共享状态。
+    unsafe {
+        windows::Win32::System::Threading::GetProcessIoCounters(
+            windows::Win32::System::Threading::GetCurrentProcess(),
+            &mut counters,
+        )
+        .expect("读取进程 IO 计数失败");
+    }
+    (counters.ReadTransferCount, counters.WriteTransferCount)
+}
+
 fn run_phase(index: &FileIndex, db_path: &Path, name: &str, action: impl FnOnce() -> String) {
     println!("PHASE {name}");
     let _ = std::io::stdout().flush();
@@ -69,14 +91,18 @@ fn run_phase(index: &FileIndex, db_path: &Path, name: &str, action: impl FnOnce(
     let wal_path = with_suffix(db_path, "-wal");
     let wal_before = file_size(&wal_path);
     let stats_before = index.stats();
+    let (io_read_before, io_write_before) = process_io_bytes();
     let started = Instant::now();
     let result = action();
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
     let wal_after = file_size(&wal_path);
     let stats_after = index.stats();
+    let (io_read_after, io_write_after) = process_io_bytes();
     println!(
-        "PHASE {name} 结束：耗时 {elapsed_ms:.1} ms，WAL {wal_before} -> {wal_after}（增量 {} 字节），stats entries/dirs/files {}/{}/{} -> {}/{}/{}，结果 {result}",
+        "PHASE {name} 结束：耗时 {elapsed_ms:.1} ms，WAL {wal_before} -> {wal_after}（增量 {} 字节），进程IO读取 {} 字节/写入 {} 字节，stats entries/dirs/files {}/{}/{} -> {}/{}/{}，结果 {result}",
         wal_after as i128 - wal_before as i128,
+        io_read_after.saturating_sub(io_read_before),
+        io_write_after.saturating_sub(io_write_before),
         stats_before.entries,
         stats_before.dirs,
         stats_before.files,
@@ -143,6 +169,75 @@ fn bench_scan_rescan_writes_on_real_db_copy() {
             Ok(count) => format!("ok children={count}"),
             Err(error) => format!("err={error}"),
         }
+    });
+
+    // 批量提交对照：同一套 200 条小操作分别走一次 run_maintenance 与逐条调用。
+    let batch_root = temp.path.join("batch-work");
+    let mut scan_dirs = Vec::with_capacity(100);
+    let mut remove_files = Vec::with_capacity(100);
+    for index in 0..100 {
+        let scan_dir = batch_root.join(format!("scan_{index:03}"));
+        write_file(&scan_dir.join("base.txt"));
+        scan_dirs.push(scan_dir);
+        let remove_file = batch_root.join(format!("remove_{index:03}.txt"));
+        write_file(&remove_file);
+        remove_files.push(remove_file);
+    }
+    let batch_root_string = batch_root.to_string_lossy().into_owned();
+    match index.rescan_tree(&batch_root_string) {
+        Ok(count) => println!("PHASE batch 准备：临时工作树已索引 {count} 行"),
+        Err(error) => println!("PHASE batch 准备失败：{error}"),
+    }
+    let mut batch_ops = Vec::with_capacity(200);
+    for i in 0..100 {
+        write_file(&scan_dirs[i].join("extra_batch.txt"));
+        batch_ops.push(MaintOp::RescanDir(
+            scan_dirs[i].to_string_lossy().into_owned(),
+        ));
+        batch_ops.push(MaintOp::RemoveSubtree(
+            remove_files[i].to_string_lossy().into_owned(),
+        ));
+    }
+
+    run_phase(&index, &db_path, "batch", || {
+        match index.run_maintenance(&batch_ops) {
+            Ok(outcome) => format!(
+                "done={} failed={} deferred={}",
+                outcome.done.len(),
+                outcome.failed.len(),
+                outcome.deferred.len()
+            ),
+            Err(error) => format!("err={error}"),
+        }
+    });
+
+    // 为逐条对照重新武装同一套操作：根目录重扫补回被批内删除的文件行，
+    // 再给每个扫描目录各加一个新文件，保证每条操作都有实际写入。
+    match index.rescan_dir(&batch_root_string) {
+        Ok(count) => println!("PHASE batch_sequential 准备：根目录重扫 {count} 项"),
+        Err(error) => println!("PHASE batch_sequential 准备失败：{error}"),
+    }
+    for scan_dir in &scan_dirs {
+        write_file(&scan_dir.join("extra_sequential.txt"));
+    }
+    run_phase(&index, &db_path, "batch_sequential", || {
+        let mut ok = 0usize;
+        let mut errors = 0usize;
+        for op in &batch_ops {
+            let result = match op {
+                MaintOp::RescanDir(path) => index.rescan_dir(path).map(|_| ()),
+                MaintOp::RemoveSubtree(path) => index.remove_subtree(path).map(|_| ()),
+                MaintOp::RescanTree(path) => index.rescan_tree(path).map(|_| ()),
+            };
+            match result {
+                Ok(()) => ok += 1,
+                Err(error) => {
+                    errors += 1;
+                    println!("  {}", error);
+                }
+            }
+        }
+        format!("ok={ok} errors={errors}")
     });
 
     println!("基准结束，stats：{:?}", index.stats());
