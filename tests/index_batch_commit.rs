@@ -587,3 +587,133 @@ fn rescan_tree_over_limit_is_deferred_and_rows_unchanged() {
     );
     assert_stats_match_db(&index, &conn);
 }
+
+#[test]
+fn batch_large_enumeration_does_not_block_search() {
+    let _guard = lock_tests();
+    let temp = TempDir::new("search-during-batch");
+    let root = temp.path.join("root");
+    let data_dir = temp.path.join("data");
+    let big = root.join("big");
+    fs::create_dir_all(&big).expect("创建大目录");
+    const BIG_FILES: usize = 30_000;
+    for index in 0..BIG_FILES {
+        fs::File::create(big.join(format!("f{index:05}.txt"))).expect("写大目录文件");
+    }
+    write_file(&root.join("needle.txt"));
+
+    let index = Arc::new(open_index(&data_dir, &root));
+    scan(&index);
+    let conn = db_connection(&data_dir);
+    assert_stats_match_db(&index, &conn);
+    let big_path = path_string(&big);
+
+    // 预热一次，避免语句编译与页缓存计入最大耗时。
+    let terms = ["needle".to_string()];
+    assert_eq!(index.search(&terms, 10).len(), 1);
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let max_search = Arc::new(AtomicUsize::new(0));
+    let search_count = Arc::new(AtomicUsize::new(0));
+    let searcher = {
+        let index = Arc::clone(&index);
+        let stop = Arc::clone(&stop);
+        let max_search = Arc::clone(&max_search);
+        let search_count = Arc::clone(&search_count);
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                let started = Instant::now();
+                let hits = index.search(&terms, 10);
+                let micros = started.elapsed().as_micros().min(usize::MAX as u128) as usize;
+                assert!(
+                    hits.iter().any(|hit| hit.name == "needle.txt"),
+                    "搜索应始终能看到 needle.txt"
+                );
+                max_search.fetch_max(micros, Ordering::SeqCst);
+                search_count.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        })
+    };
+
+    // 目录枚举在状态锁外完成：用一次枚举延迟模拟慢盘 / 网络盘上的大目录枚举。
+    // 实测这台机器上 30,000 项的枚举约 280 ms、锁内差量约 110 ms；不加延迟时整批耗时
+    // 只有单次搜索最慢值的约 3.5 倍。加 1.5 s 延迟后换得 5 倍阈值（整批 / 5）以上的余量。
+    let _hook = EnumHookGuard::install(Arc::new(|| {
+        std::thread::sleep(Duration::from_millis(1500));
+    }));
+
+    let started = Instant::now();
+    let outcome = index
+        .run_maintenance(&[MaintOp::RescanDir(big_path.clone())])
+        .expect("重扫大目录应成功");
+    let elapsed = started.elapsed();
+    stop.store(true, Ordering::SeqCst);
+    searcher.join().expect("检索线程结束");
+
+    assert_eq!(outcome.done, vec![big_path]);
+    assert!(outcome.failed.is_empty() && outcome.deferred.is_empty());
+    let elapsed_ms = elapsed.as_secs_f64() * 1000.0;
+    let max_ms = max_search.load(Ordering::SeqCst) as f64 / 1000.0;
+    let searches = search_count.load(Ordering::SeqCst);
+    println!("批处理耗时 {elapsed_ms:.1} ms，期间最慢一次搜索 {max_ms:.1} ms（共 {searches} 次）");
+    assert!(searches >= 3, "枚举期间应完成多次搜索，实际 {searches} 次");
+    assert!(
+        max_ms * 5.0 < elapsed_ms,
+        "锁外枚举期间单次搜索最慢 {max_ms:.1} ms，应明显小于整批耗时 {elapsed_ms:.1} ms（阈值 1/5）"
+    );
+    assert_stats_match_db(&index, &conn);
+}
+
+#[test]
+fn prepare_phase_cancel_writes_nothing() {
+    let _guard = lock_tests();
+    let temp = TempDir::new("prepare-cancel");
+    let root = temp.path.join("root");
+    let data_dir = temp.path.join("data");
+    write_file(&root.join("a.txt"));
+    write_file(&root.join("dir1").join("b.txt"));
+    write_file(&root.join("dir2").join("c.txt"));
+
+    let index = Arc::new(open_index(&data_dir, &root));
+    scan(&index);
+    let conn = db_connection(&data_dir);
+    let before = snapshot(&conn);
+    let changes_before = index.total_changes();
+
+    // 让 dir1 正常准备完，枚举 dir2 时由钩子取消：此时缓冲里已有 dir1 的差异与 remove 操作，
+    // 仍必须一行都没写。
+    write_file(&root.join("dir1").join("new.txt"));
+    let dir1 = path_string(&root.join("dir1"));
+    let dir2 = path_string(&root.join("dir2"));
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_hook = Arc::clone(&calls);
+    let index_hook = Arc::clone(&index);
+    let _hook = EnumHookGuard::install(Arc::new(move || {
+        // 第 1 次枚举 dir1 不取消，第 2 次枚举 dir2 时取消。
+        if calls_hook.fetch_add(1, Ordering::SeqCst) >= 1 {
+            index_hook.cancel_scan();
+        }
+    }));
+
+    let result = index.run_maintenance(&[
+        MaintOp::RemoveSubtree(path_string(&root.join("a.txt"))),
+        MaintOp::RescanDir(dir1),
+        MaintOp::RescanDir(dir2),
+    ]);
+    assert!(
+        matches!(result, Err(oml::indexer::IndexError::Rescan { .. })),
+        "准备阶段取消应返回 Rescan 错误：{result:?}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 2, "应在第二次枚举时取消");
+    drop(_hook);
+
+    assert_eq!(snapshot(&conn), before, "准备阶段取消后库里一行都不应改变");
+    assert_eq!(
+        index.total_changes(),
+        changes_before,
+        "准备阶段取消不应执行任何写语句"
+    );
+    assert_stats_match_db(&index, &conn);
+}
