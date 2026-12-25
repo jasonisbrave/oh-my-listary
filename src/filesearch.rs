@@ -467,6 +467,9 @@ fn worker_loop(
         {
             last_auto_switch = Some(now);
             everything_streak = 0;
+            // 记下决定停用那一刻的生命周期纪元：之后只要有人启用、重配或重建过索引
+            // （回落自建索引、用户手动启用、改配置），这个任务就作废，不能停掉刚启用的索引。
+            let epoch = index_service.lifecycle_epoch();
             let mode_state = Arc::clone(&state);
             let gate = {
                 let guard = mode_state
@@ -493,9 +496,12 @@ fn worker_loop(
                         crate::logging::info("模式已不是 auto，跳过自动停用自建索引");
                         return;
                     }
-                    index_service.deactivate();
-                    // 停用完成后再通知控制窗口刷新托盘提示。
-                    let _ = post_message(notify_hwnd, WM_APP_INDEX_SWITCHED, 0, 0);
+                    if index_service.deactivate_if_unchanged(epoch) {
+                        // 停用完成后再通知控制窗口刷新托盘提示。
+                        let _ = post_message(notify_hwnd, WM_APP_INDEX_SWITCHED, 0, 0);
+                    } else {
+                        crate::logging::info("自建索引状态已变化，跳过自动停用");
+                    }
                 });
             match spawned {
                 Ok(_) => {

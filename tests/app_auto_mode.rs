@@ -579,6 +579,41 @@ fn worker_auto_rechecks_mode_before_deactivate() {
 }
 
 #[test]
+fn worker_auto_skips_deactivate_when_index_was_reactivated() {
+    let temp = TestTemp::new("epoch");
+    let service = temp.service(true);
+    let available = Arc::new(AtomicBool::new(true));
+    let (mut window, worker) = auto_worker(&available, &service);
+    let gate = Arc::new(AtomicBool::new(false));
+    worker.set_auto_deactivate_gate_for_test(Some(Arc::clone(&gate)));
+
+    worker.submit(71, "needle", "auto", 8);
+    assert!(window.pump_until_results(1, Duration::from_secs(5)));
+    window.take_results();
+    worker.submit(72, "needle", "auto", 8);
+    assert!(window.pump_until_results(1, Duration::from_secs(5)));
+    window.take_results();
+    window.pump_for(Duration::from_millis(100));
+    assert!(service.status().active, "gate 未放行前后台线程不应停用");
+
+    // 后台停用任务排队期间，索引被重新启用（回落或用户手动启用），
+    // 但模式仍是 auto，也没有新的搜索请求：旧任务必须作废。
+    service.deactivate();
+    service.activate().expect("重新启用");
+
+    gate.store(true, Ordering::SeqCst);
+    window.pump_for(Duration::from_millis(400));
+    assert!(
+        service.status().active,
+        "生命周期纪元已变化时，旧的自动停用任务不应停用索引"
+    );
+
+    worker.stop();
+    drop(worker);
+    service.shutdown();
+}
+
+#[test]
 fn worker_auto_falls_back_immediately_during_cooldown() {
     let temp = TestTemp::new("fallback");
     let service = temp.service(true);
