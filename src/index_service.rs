@@ -66,6 +66,41 @@ struct IndexHandle {
     roots: Vec<String>,
 }
 
+/// 仅供测试：索引句柄的身份令牌，用于模拟被分离的旧维护轮次持有的旧句柄。
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct HandleToken(Arc<IndexHandle>);
+
+/// 强制 / 补偿全量扫描的登记信息（扫描号令牌）。
+///
+/// 登记时（`start_scan` 紧前）记下基准扫描号 `before`、当时捕获的代次与句柄。
+/// 确认时四条同时成立才清除标志：代次仍是当前代次、句柄仍是当前句柄、
+/// 该句柄的扫描已结束、`completed_scan_id() > before`。
+///
+/// 为什么 `before` 足以定位「这次启动」：`start_scan` 成功时新扫描号一定大于 `before`
+/// （扫描号只在启动时递增，`completed_scan_id` 不会超过已分配的最大扫描号），
+/// 所以「这次扫描或取代它的更新扫描」成功完成后 `completed_scan_id > before` 必然成立；
+/// 被取消、被取代或出错的扫描不推进 `completed_scan_id`，条件不成立，标志保留并走
+/// 启动失败 / 扫描未完成的 10 秒退避重试。
+///
+/// 已知可接受的交错（只出现在 `rebuild`：同一句柄、同一份配置）：旧扫描 S1 在读到 `before`
+/// 之后、被 `start_scan` 取消之前成功完成时，`completed_scan_id` 变成 S1 的扫描号（> `before`），
+/// 之后新扫描 S2 即使失败，标志也会被当作「请求成立」清掉。此时 S1 与本次请求同句柄同配置、
+/// 且在请求登记之后完成，效果等同，故接受。`reconfigure` / 停用后重新启用都会换句柄或代次，
+/// 不会出现这类交错。
+///
+/// 连接已关闭时 `completed_scan_id()` 返回 0，`0 > before` 不成立；句柄同一性检查也会先挡掉
+/// 已关闭的旧句柄，因此不会误清当前标志。
+#[derive(Clone)]
+struct ScanRequest {
+    /// 登记时（`start_scan` 紧前）读到的「已完成扫描号」基准。
+    before: i64,
+    /// 登记时调用方捕获的代次。
+    generation: u64,
+    /// 登记时的索引句柄；确认时要求它仍是当前句柄。
+    handle: Arc<IndexHandle>,
+}
+
 struct WatcherEntry {
     root: String,
     watcher: DirectoryWatcher,
@@ -82,14 +117,18 @@ struct State {
     stopping: bool,
     watch_degraded: bool,
     index: Option<Arc<IndexHandle>>,
-    /// 生命周期纪元：服务启用/停用/重配/重建/关闭以及从停用变为启用时递增。
+    /// 生命周期纪元：每次 `ensure_ready` 进入（含启用、重建触发的准备）以及停用、
+    /// 重配、关闭时递增；用于作废排队中、已捕获旧纪元的自动停用任务。
     lifecycle_epoch: u64,
     force_full_scan: bool,
     /// 连续失败丢弃批次后，需要在扫描结束后再触发一次全量扫描。
     retry_full_scan_after_discard: bool,
-    /// 强制 / 补偿扫描启动那一刻的 `last_scan_iso` 快照（没有则记空串）。
-    /// 扫描完成并写入新的完成时间后才清除强制与补偿标志；取消或失败时保留。
-    full_scan_requested: Option<String>,
+    /// 强制 / 补偿扫描的令牌：登记时（`start_scan` 紧前）读到的「已完成扫描号」基准。
+    ///
+    /// 四条同时成立才清除强制/补偿标志：登记代次仍是当前代次、登记句柄仍是当前句柄、
+    /// 该句柄的扫描已结束、`completed_scan_id()` 越过基准。被取消、被取代或出错的扫描
+    /// 不推进扫描号，标志保留；不用时间字符串，避免「同一秒内完成」时标志滞留。
+    full_scan_request: Option<ScanRequest>,
     /// 全量扫描启动失败后的退避截止时间；退避期内不再尝试启动。
     scan_start_retry_at: Option<Instant>,
     /// 连续启动全量扫描失败次数；成功启动后清零，用于节流失败日志。
@@ -262,7 +301,7 @@ fn deactivate_locked(state: &mut State) {
     // 停用期间监听已停止，此间的变化无人记录：下次启用时必须全量扫描。
     state.force_full_scan = true;
     state.retry_full_scan_after_discard = false;
-    state.full_scan_requested = None;
+    state.full_scan_request = None;
     state.scan_start_retry_at = None;
     state.scan_start_failures = 0;
     // 重新启用时会强制全量扫描，限频、重试与延后状态不再需要。
@@ -290,7 +329,7 @@ impl IndexService {
             lifecycle_epoch: 0,
             force_full_scan: false,
             retry_full_scan_after_discard: false,
-            full_scan_requested: None,
+            full_scan_request: None,
             scan_start_retry_at: None,
             scan_start_failures: 0,
             watch_errors: 0,
@@ -461,11 +500,31 @@ impl IndexService {
         self.inner.lock_state().generation
     }
 
+    /// 仅供测试：捕获当前索引句柄的身份令牌，模拟被分离的旧维护轮次持有的旧句柄。
+    #[doc(hidden)]
+    pub fn capture_handle_token(&self) -> Option<HandleToken> {
+        self.inner.lock_state().index.clone().map(HandleToken)
+    }
+
+    /// 仅供测试：用调用方捕获的句柄令牌与代次驱动一次补扫标志确认，
+    /// 与旧维护轮次在 `process_changes` 里走的是同一条路径。
+    #[doc(hidden)]
+    pub fn reconcile_full_scan_request_for_test(&self, token: &HandleToken, generation: u64) {
+        reconcile_full_scan_request(&self.inner, &token.0, generation);
+    }
+
+    /// 仅供测试读取当前句柄最近一次**成功完成**的全量扫描号（没有完成过为 0）。
+    #[doc(hidden)]
+    pub fn completed_scan_id(&self) -> i64 {
+        let handle = self.inner.lock_state().index.clone();
+        handle.map_or(0, |handle| handle.index.completed_scan_id())
+    }
+
     /// 仅供测试读取是否仍有强制或补偿全量扫描待完成。
     #[doc(hidden)]
     pub fn force_full_scan(&self) -> bool {
         let state = self.inner.lock_state();
-        state.force_full_scan || state.full_scan_requested.is_some()
+        state.force_full_scan || state.full_scan_request.is_some()
     }
 
     /// 返回当前生命周期纪元，供后台自动停用线程做比较。
@@ -567,7 +626,7 @@ impl IndexService {
         let Some(handle) = handle else {
             return Ok(());
         };
-        let scan_start_snapshot = {
+        let before = {
             let _scan = lock_mutex(&self.inner.scan_op);
             let valid = {
                 let state = self.inner.lock_state();
@@ -581,16 +640,24 @@ impl IndexService {
             if !valid {
                 return Err(OPEN_INVALIDATED.to_string());
             }
-            let snapshot = handle.index.stats().last_scan_iso.unwrap_or_default();
+            // 基准必须在 `start_scan` 紧前一行读取（且仍持有 `scan_op`）：扫描号每次启动递增，
+            // `completed_scan_id()` 不会超过已分配的最大扫描号，所以本次启动的扫描（或取代它
+            // 的更新扫描）成功完成后必然越过该基准；被取消 / 被取代 / 出错的扫描不推进它。
+            let before = handle.index.completed_scan_id();
             handle
                 .index
                 .start_scan(true, None)
                 .map_err(|err| err.to_string())?;
-            snapshot
+            before
         };
         let mut state = self.inner.lock_state();
         if state.generation == generation && !state.stopping {
-            state.full_scan_requested = Some(scan_start_snapshot);
+            // 与启动在同一把状态锁内登记，登记完成前不会有维护轮次看到半成品请求。
+            state.full_scan_request = Some(ScanRequest {
+                before,
+                generation,
+                handle: Arc::clone(&handle),
+            });
             state.scan_start_retry_at = None;
             state.scan_start_failures = 0;
             state.retry_counts.clear();
@@ -628,7 +695,7 @@ impl IndexService {
             let mut state = self.inner.lock_state();
             state.force_full_scan = true;
             state.retry_full_scan_after_discard = false;
-            state.full_scan_requested = None;
+            state.full_scan_request = None;
             state.scan_start_retry_at = None;
             state.scan_start_failures = 0;
             state.started = false;
@@ -724,7 +791,7 @@ impl IndexService {
             state.started = false;
             state.force_full_scan = false;
             state.retry_full_scan_after_discard = false;
-            state.full_scan_requested = None;
+            state.full_scan_request = None;
             state.scan_start_retry_at = None;
             state.scan_start_failures = 0;
             state.pending_post_scan_rescans.clear();
@@ -955,8 +1022,10 @@ fn ensure_initial_scan_for(inner: &Arc<Inner>, handle: &Arc<IndexHandle>, genera
         // 有监听线程活着但尚未武装；等待武装或宽限期满后再决定。
         return;
     }
-    // 快照必须在启动前取：扫描可能瞬间完成并写入新的完成时间。
-    let snapshot = handle.index.stats().last_scan_iso.unwrap_or_default();
+    // 基准必须在 `start_scan` 紧前一行读取（全程持有 `scan_op`）：扫描号每次启动递增，
+    // `completed_scan_id()` 不会超过已分配的最大扫描号，因此本次启动的扫描（或取代它的
+    // 更新扫描）成功完成后必然越过该基准；被取消 / 被取代 / 出错的扫描不推进它。
+    let before = handle.index.completed_scan_id();
     match handle.index.start_scan(false, None) {
         Ok(()) => {
             let reason = if force {
@@ -967,8 +1036,12 @@ fn ensure_initial_scan_for(inner: &Arc<Inner>, handle: &Arc<IndexHandle>, genera
             crate::logging::info(&format!("自建索引开始全量扫描（{reason}）"));
             let mut state = inner.lock_state();
             if state.generation == generation && !state.stopping {
-                // 强制 / 补偿标志保留到扫描真正完成（last_scan_iso 变化）后再清。
-                state.full_scan_requested = Some(snapshot);
+                // 强制 / 补偿标志保留到扫描真正完成（`completed_scan_id` 越过基准）后再清。
+                state.full_scan_request = Some(ScanRequest {
+                    before,
+                    generation,
+                    handle: Arc::clone(handle),
+                });
                 state.scan_start_retry_at = None;
                 state.scan_start_failures = 0;
                 state.retry_counts.clear();
@@ -1081,29 +1154,65 @@ fn process_pending_post_scan_rescans(
     }
 }
 
-/// 强制 / 补偿扫描的完成确认：扫描不再进行且 `last_scan_iso` 较启动快照变化，
-/// 才清除 `force_full_scan`、`retry_full_scan_after_discard` 与 `full_scan_requested`。
-/// 时间没变（取消或失败）则保留，下一轮 `ensure_initial_scan` 会再次强制扫描；
-/// 被新扫描取代时 `scanning` 又变回真，不会观察到空闲，等新扫描完成后再清。
-fn reconcile_full_scan_request(inner: &Arc<Inner>, handle: &Arc<IndexHandle>) {
-    let snapshot = inner.lock_state().full_scan_requested.clone();
-    let Some(snapshot) = snapshot else {
-        return;
+/// 强制 / 补偿扫描的完成确认：四条同时成立才清除 `force_full_scan`、
+/// `retry_full_scan_after_discard` 与 `full_scan_request`——
+/// ① 调用方捕获的代次仍是当前代次；② 调用方持有的句柄仍是当前句柄；
+/// ③ 该句柄的扫描已结束（`stats().scanning == false`）；
+/// ④ 该句柄 `completed_scan_id()` 越过登记基准 `before`。
+///
+/// 前三条规定「看的是哪一次扫描」：被分离的旧维护轮次带着旧句柄 / 旧代次进入时直接返回，
+/// 不会读到（更不会误清）新句柄的登记。第四条区分「成功完成」与「取消 / 被取代 / 出错」：
+/// 后三者不推进扫描号，标志保留，下一轮 `ensure_initial_scan` 按 10 秒退避重试。
+fn reconcile_full_scan_request(inner: &Arc<Inner>, handle: &Arc<IndexHandle>, generation: u64) {
+    let request = {
+        let state = inner.lock_state();
+        if state.generation != generation {
+            return;
+        }
+        let Some(request) = state.full_scan_request.clone() else {
+            return;
+        };
+        if request.generation != generation || !Arc::ptr_eq(&request.handle, handle) {
+            return;
+        }
+        if !state
+            .index
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, handle))
+        {
+            return;
+        }
+        request
     };
-    let stats = handle.index.stats();
-    if stats.scanning {
+    // 扫描状态只通过调用方捕获、且已确认是当前句柄的那个句柄读取。
+    if handle.index.stats().scanning {
         return;
     }
-    let current = stats.last_scan_iso.unwrap_or_default();
-    if current == snapshot {
+    if handle.index.completed_scan_id() <= request.before {
         return;
     }
     let mut state = inner.lock_state();
-    if state.full_scan_requested.as_deref() == Some(snapshot.as_str()) {
-        state.force_full_scan = false;
-        state.retry_full_scan_after_discard = false;
-        state.full_scan_requested = None;
+    // 读取扫描状态期间可能已换代次 / 换句柄 / 登记了新请求，逐项复核后再清。
+    if state.generation != generation
+        || !state
+            .index
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, handle))
+    {
+        return;
     }
+    let Some(current) = state.full_scan_request.as_ref() else {
+        return;
+    };
+    if current.before != request.before
+        || current.generation != request.generation
+        || !Arc::ptr_eq(&current.handle, &request.handle)
+    {
+        return;
+    }
+    state.force_full_scan = false;
+    state.retry_full_scan_after_discard = false;
+    state.full_scan_request = None;
 }
 
 fn process_changes(inner: &Arc<Inner>) {
@@ -1117,7 +1226,7 @@ fn process_changes(inner: &Arc<Inner>) {
     let Some(handle) = handle else {
         return;
     };
-    reconcile_full_scan_request(inner, &handle);
+    reconcile_full_scan_request(inner, &handle, generation);
     // 连续失败丢弃批次后，扫描结束（或尚未开始）时补一次全量扫描。
     let retry_full_scan = inner.lock_state().retry_full_scan_after_discard;
     if retry_full_scan && !handle.index.stats().scanning {
