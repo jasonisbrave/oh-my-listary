@@ -37,6 +37,8 @@ const WATCHER_STOP_TIMEOUT: Duration = Duration::from_secs(1);
 const MAINTENANCE_JOIN_TIMEOUT: Duration = Duration::from_secs(3);
 /// 全量扫描前等待存活监听武装的上限；超过后照常扫描。
 const WATCH_ARM_GRACE: Duration = Duration::from_secs(5);
+/// 批量维护连续失败多少次后放弃放回重试。
+const MAX_CONSECUTIVE_BATCH_FAILURES: u32 = 3;
 const SCAN_WAIT_TIMEOUT: Duration = Duration::from_secs(1);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 /// 在途打开被停止/重配操作作废时返回的错误。
@@ -81,6 +83,8 @@ struct State {
     maintenance_errors: i64,
     /// 服务层调用 `FileIndex::run_maintenance` 的次数（仅供测试统计批提交）。
     maintenance_batches: u64,
+    /// 批量维护连续失败的次数；成功一次就清零。
+    consecutive_batch_failures: u32,
     retry_counts: HashMap<String, usize>,
     /// 各目录上一次成功重扫完成的时间，键为 `retry_key(path)`。
     last_rescan_success: HashMap<String, Instant>,
@@ -240,6 +244,7 @@ impl IndexService {
             watch_errors: 0,
             maintenance_errors: 0,
             maintenance_batches: 0,
+            consecutive_batch_failures: 0,
             retry_counts: HashMap::new(),
             last_rescan_success: HashMap::new(),
             deferred_rescans: HashMap::new(),
@@ -304,6 +309,7 @@ impl IndexService {
             state.active = true;
         }
         self.ensure_ready()
+            .inspect(|_| crate::logging::info("自建索引已启用"))
     }
 
     pub fn deactivate(&self) {
@@ -321,6 +327,7 @@ impl IndexService {
         self.stop_runtime(false);
         let mut state = self.inner.lock_state();
         state.stopping = false;
+        crate::logging::info("自建索引已停用");
     }
 
     pub fn ensure_ready(&self) -> Result<(), String> {
@@ -586,6 +593,12 @@ impl IndexService {
         }
         match handle.index.start_scan(false, None) {
             Ok(()) => {
+                let reason = if force {
+                    "配置变更或重新启用"
+                } else {
+                    "上次全量扫描已超过 24 小时"
+                };
+                crate::logging::info(&format!("自建索引开始全量扫描（{reason}）"));
                 let mut state = self.inner.lock_state();
                 if state.generation == generation && !state.stopping {
                     state.force_full_scan = false;
@@ -795,6 +808,7 @@ fn process_changes(inner: &Arc<Inner>) {
         }
         match handle.index.run_maintenance(&ops) {
             Ok(outcome) => {
+                inner.lock_state().consecutive_batch_failures = 0;
                 for path in &outcome.done {
                     if dir_op_keys.contains(&retry_key(path)) {
                         record_rescan_success(inner, path);
@@ -813,15 +827,24 @@ fn process_changes(inner: &Arc<Inner>) {
                 }
             }
             Err(err) => {
-                let should_requeue = {
-                    let state = inner.lock_state();
-                    !state.stopping
+                let (should_requeue, failures) = {
+                    let mut state = inner.lock_state();
+                    let live = !state.stopping
                         && state.generation == generation
                         && state.active
                         && state
                             .index
                             .as_ref()
-                            .is_some_and(|current| Arc::ptr_eq(current, &handle))
+                            .is_some_and(|current| Arc::ptr_eq(current, &handle));
+                    if !live {
+                        state.consecutive_batch_failures = 0;
+                        (false, 0)
+                    } else {
+                        state.consecutive_batch_failures =
+                            state.consecutive_batch_failures.saturating_add(1);
+                        let count = state.consecutive_batch_failures;
+                        (count <= MAX_CONSECUTIVE_BATCH_FAILURES, count)
+                    }
                 };
                 if should_requeue {
                     requeue_failed_batch(&coalescer, &batch);
@@ -831,6 +854,14 @@ fn process_changes(inner: &Arc<Inner>) {
                     };
                     requeue_failed_batch(&coalescer, &due_batch);
                     crate::logging::warn(&format!("维护批处理失败，已放回待处理队列：{err}"));
+                } else if failures == MAX_CONSECUTIVE_BATCH_FAILURES + 1 {
+                    // 放回去重试了几次还是失败，多半是索引库本身出了问题：不再无限重试，
+                    // 丢掉这一批并记一条错误，之后的变更照常处理；下一次全量扫描会补齐。
+                    crate::logging::error(&format!(
+                        "维护批处理连续失败 {failures} 次，本轮待处理项已丢弃（目录 {} 个，子树 {} 个）：{err}",
+                        batch.dirs.len() + due_paths.len(),
+                        batch.subtrees.len()
+                    ));
                 }
             }
         }
