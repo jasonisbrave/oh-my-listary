@@ -1,7 +1,7 @@
 //! auto 模式自动停用/启用自建索引的判定表与工作线程测试。
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -362,6 +362,19 @@ fn wait_inactive(service: &IndexService, timeout: Duration) -> bool {
     !service.status().active
 }
 
+/// 等待日志文件中出现指定子串，最多 5 秒。
+fn wait_for_log(log_dir: &Path, needle: &str) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        let text = fs::read_to_string(log_dir.join("oml.log")).unwrap_or_default();
+        if text.contains(needle) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    false
+}
+
 #[test]
 fn worker_auto_deactivates_after_two_everything_requests() {
     let temp = TestTemp::new("deactivate");
@@ -607,6 +620,49 @@ fn worker_auto_skips_deactivate_when_index_was_reactivated() {
         service.status().active,
         "生命周期纪元已变化时，旧的自动停用任务不应停用索引"
     );
+
+    worker.stop();
+    drop(worker);
+    service.shutdown();
+}
+
+#[test]
+fn worker_auto_keeps_index_active_when_fallback_races_auto_deactivate() {
+    let temp = TestTemp::new("fallback-race");
+    let log_dir = temp.path.join("logs");
+    oml::logging::init(&log_dir).expect("初始化日志");
+    let service = temp.service(true);
+    let available = Arc::new(AtomicBool::new(true));
+    let (mut window, worker) = auto_worker(&available, &service);
+    let gate = Arc::new(AtomicBool::new(false));
+    worker.set_auto_deactivate_gate_for_test(Some(Arc::clone(&gate)));
+
+    // 连续 2 次 Everything 成功：后台自动停用任务已排队，并捕获了当时的生命周期纪元。
+    for seq in [91u64, 92u64] {
+        worker.submit(seq, "needle", "auto", 8);
+        assert!(window.pump_until_results(1, Duration::from_secs(5)));
+        let results = window.take_results();
+        assert_eq!(results[0].backend, Some(Backend::Everything));
+    }
+    window.pump_for(Duration::from_millis(100));
+    assert!(service.status().active, "gate 未放行前后台线程不应停用");
+
+    // Everything 掉线：auto 请求回落到自建索引，`ensure_ready` 每次进入都推进纪元。
+    available.store(false, Ordering::SeqCst);
+    worker.submit(93, "needle", "auto", 8);
+    assert!(window.pump_until_results(1, Duration::from_secs(5)));
+    let fallback = window.take_results();
+    assert_eq!(fallback[0].backend, Some(Backend::Builtin));
+    assert!(service.status().active, "回落自建索引后应处于启用状态");
+
+    // 放行排队的自动停用任务：它捕获的是旧纪元，必须作废。
+    gate.store(true, Ordering::SeqCst);
+    let logged = wait_for_log(&log_dir, "自建索引状态已变化，跳过自动停用");
+    assert!(
+        service.status().active,
+        "正在使用的自建索引不得被排队的旧自动停用任务停掉"
+    );
+    assert!(logged, "日志应记录跳过自动停用");
 
     worker.stop();
     drop(worker);
