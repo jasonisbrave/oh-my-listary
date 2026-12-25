@@ -461,7 +461,7 @@ fn worker_loop(
                 });
             match spawned {
                 Ok(_) => {
-                    crate::logging::warn("Everything 连续可用，正在自动停用自建索引");
+                    crate::logging::info("Everything 已连续可用，自动停用自建索引");
                 }
                 Err(err) => {
                     crate::logging::error(&format!("创建自动停用索引线程失败：{err}"));
