@@ -803,6 +803,18 @@ impl FileIndex {
         state.completed_scan_id
     }
 
+    /// 最近一次**分配**的全量扫描号（包括还没完成、已取消、出错的）；连接已关闭时为 0。
+    ///
+    /// 服务层用它给「维护批次被丢弃后的补扫」定下界：只有在这次丢弃**之后**才启动的扫描
+    /// 才可能包含被丢弃的变化，所以补偿要等 `completed_scan_id()` 越过这里读到的号。
+    pub fn latest_scan_id(&self) -> i64 {
+        let state = self.shared.lock_state();
+        if state.conn.is_none() {
+            return 0;
+        }
+        state.latest_scan_id
+    }
+
     /// 测试接缝：自数据库连接打开以来累计的 SQLite 行改动数（`total_changes()`）。
     #[doc(hidden)]
     pub fn total_changes(&self) -> u64 {
