@@ -39,6 +39,10 @@ const MAINTENANCE_JOIN_TIMEOUT: Duration = Duration::from_secs(3);
 const WATCH_ARM_GRACE: Duration = Duration::from_secs(5);
 /// 批量维护连续失败多少次后放弃本批并安排一次全量扫描补齐。
 const MAX_CONSECUTIVE_BATCH_FAILURES: u32 = 3;
+/// 全量扫描启动失败后，再次尝试启动前的退避时间。
+const SCAN_START_RETRY_BACKOFF: Duration = Duration::from_secs(10);
+/// 全量扫描启动失败日志的节流间隔：第 1 次失败和之后每第 6 次失败各写一条。
+const SCAN_START_FAILURE_LOG_EVERY: u32 = 6;
 const SCAN_WAIT_TIMEOUT: Duration = Duration::from_secs(1);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 /// 在途打开被停止/重配操作作废时返回的错误。
@@ -83,14 +87,21 @@ struct State {
     force_full_scan: bool,
     /// 连续失败丢弃批次后，需要在扫描结束后再触发一次全量扫描。
     retry_full_scan_after_discard: bool,
+    /// 强制 / 补偿扫描启动那一刻的 `last_scan_iso` 快照（没有则记空串）。
+    /// 扫描完成并写入新的完成时间后才清除强制与补偿标志；取消或失败时保留。
+    full_scan_requested: Option<String>,
+    /// 全量扫描启动失败后的退避截止时间；退避期内不再尝试启动。
+    scan_start_retry_at: Option<Instant>,
+    /// 连续启动全量扫描失败次数；成功启动后清零，用于节流失败日志。
+    scan_start_failures: u32,
     watch_errors: i64,
     maintenance_errors: i64,
     /// 服务层调用 `FileIndex::run_maintenance` 的次数（仅供测试统计批提交）。
     maintenance_batches: u64,
     /// 批量维护连续失败次数；成功一次或丢弃后清零。
     consecutive_batch_failures: u32,
-    /// 全量扫描进行中暂缓的路径重扫；扫描结束后逐个执行（按 `retry_key` 去重）。
-    pending_post_scan_rescans: Vec<String>,
+    /// 全量扫描进行中暂缓的路径重扫：元素为（代次，路径），扫描结束后只处理当前代次的项。
+    pending_post_scan_rescans: Vec<(u64, String)>,
     /// 测试注入：接下来多少次批量维护直接失败；0 表示真实执行。
     batch_maintenance_failures: usize,
     retry_counts: HashMap<String, usize>,
@@ -251,6 +262,9 @@ fn deactivate_locked(state: &mut State) {
     // 停用期间监听已停止，此间的变化无人记录：下次启用时必须全量扫描。
     state.force_full_scan = true;
     state.retry_full_scan_after_discard = false;
+    state.full_scan_requested = None;
+    state.scan_start_retry_at = None;
+    state.scan_start_failures = 0;
     // 重新启用时会强制全量扫描，限频、重试与延后状态不再需要。
     state.retry_counts.clear();
     state.root_retry_counts.clear();
@@ -276,6 +290,9 @@ impl IndexService {
             lifecycle_epoch: 0,
             force_full_scan: false,
             retry_full_scan_after_discard: false,
+            full_scan_requested: None,
+            scan_start_retry_at: None,
+            scan_start_failures: 0,
             watch_errors: 0,
             maintenance_errors: 0,
             maintenance_batches: 0,
@@ -385,10 +402,23 @@ impl IndexService {
         self.inner.lock_state().consecutive_batch_failures
     }
 
-    /// 仅供测试读取等待扫描结束后重扫的路径。
+    /// 仅供测试读取等待扫描结束后重扫的路径（只返回当前代次的项）。
     #[doc(hidden)]
     pub fn pending_post_scan_rescans(&self) -> Vec<String> {
-        self.inner.lock_state().pending_post_scan_rescans.clone()
+        let state = self.inner.lock_state();
+        let generation = state.generation;
+        state
+            .pending_post_scan_rescans
+            .iter()
+            .filter(|(queued, _)| *queued == generation)
+            .map(|(_, path)| path.clone())
+            .collect()
+    }
+
+    /// 仅供测试：按指定代次调用扫描结束后重扫的入队路径，用于验证代次过滤。
+    #[doc(hidden)]
+    pub fn requeue_post_scan_rescan_for_test(&self, generation: u64, path: &str) {
+        queue_pending_post_scan_rescan(&self.inner, generation, path);
     }
 
     /// 仅供测试：直接向合并器注入一次指定根的缓冲区溢出事件，
@@ -423,6 +453,19 @@ impl IndexService {
             .get(&key)
             .copied()
             .unwrap_or(0)
+    }
+
+    /// 仅供测试读取当前代次（停用 / 重配 / 关闭时递增）。
+    #[doc(hidden)]
+    pub fn generation(&self) -> u64 {
+        self.inner.lock_state().generation
+    }
+
+    /// 仅供测试读取是否仍有强制或补偿全量扫描待完成。
+    #[doc(hidden)]
+    pub fn force_full_scan(&self) -> bool {
+        let state = self.inner.lock_state();
+        state.force_full_scan || state.full_scan_requested.is_some()
     }
 
     /// 返回当前生命周期纪元，供后台自动停用线程做比较。
@@ -473,10 +516,10 @@ impl IndexService {
             if state.stopping {
                 return Err(OPEN_INVALIDATED.to_string());
             }
-            if !state.active {
-                state.active = true;
-                state.lifecycle_epoch = state.lifecycle_epoch.wrapping_add(1);
-            }
+            // 每次进入都推进生命周期纪元：即使索引一直处于 active（auto 模式下
+            // 自建索引常驻），也要作废排队中、已捕获旧纪元的自动停用任务。
+            state.active = true;
+            state.lifecycle_epoch = state.lifecycle_epoch.wrapping_add(1);
             state.generation
         };
         let handle = self.ensure_open_for(generation)?;
@@ -490,7 +533,7 @@ impl IndexService {
             };
             for (root, err) in restart_failures {
                 if handle.index.stats().scanning {
-                    queue_pending_post_scan_rescan(&self.inner, &root);
+                    queue_pending_post_scan_rescan(&self.inner, generation, &root);
                 } else if let Some(coalescer) = &coalescer {
                     handle_root_maintenance_failure(
                         &self.inner,
@@ -524,7 +567,7 @@ impl IndexService {
         let Some(handle) = handle else {
             return Ok(());
         };
-        {
+        let scan_start_snapshot = {
             let _scan = lock_mutex(&self.inner.scan_op);
             let valid = {
                 let state = self.inner.lock_state();
@@ -538,14 +581,18 @@ impl IndexService {
             if !valid {
                 return Err(OPEN_INVALIDATED.to_string());
             }
+            let snapshot = handle.index.stats().last_scan_iso.unwrap_or_default();
             handle
                 .index
                 .start_scan(true, None)
                 .map_err(|err| err.to_string())?;
-        }
+            snapshot
+        };
         let mut state = self.inner.lock_state();
         if state.generation == generation && !state.stopping {
-            state.force_full_scan = false;
+            state.full_scan_requested = Some(scan_start_snapshot);
+            state.scan_start_retry_at = None;
+            state.scan_start_failures = 0;
             state.retry_counts.clear();
             state.root_retry_counts.clear();
             state.last_rescan_success.clear();
@@ -567,6 +614,9 @@ impl IndexService {
             let flags = (state.started, state.active);
             if flags.0 || flags.1 {
                 state.stopping = true;
+            } else {
+                // 未启动 / 未激活时提前返回分支不会走到下面的重置块，这里先清空队列。
+                state.pending_post_scan_rescans.clear();
             }
             flags
         };
@@ -578,6 +628,9 @@ impl IndexService {
             let mut state = self.inner.lock_state();
             state.force_full_scan = true;
             state.retry_full_scan_after_discard = false;
+            state.full_scan_requested = None;
+            state.scan_start_retry_at = None;
+            state.scan_start_failures = 0;
             state.started = false;
             state.index = None;
             state.stopping = false;
@@ -671,6 +724,9 @@ impl IndexService {
             state.started = false;
             state.force_full_scan = false;
             state.retry_full_scan_after_discard = false;
+            state.full_scan_requested = None;
+            state.scan_start_retry_at = None;
+            state.scan_start_failures = 0;
             state.pending_post_scan_rescans.clear();
             state.consecutive_batch_failures = 0;
         }
@@ -880,6 +936,13 @@ fn ensure_initial_scan_for(inner: &Arc<Inner>, handle: &Arc<IndexHandle>, genera
         {
             return;
         }
+        if state
+            .scan_start_retry_at
+            .is_some_and(|retry_at| Instant::now() < retry_at)
+        {
+            // 上次启动失败后的退避期未到，本轮不再尝试。
+            return;
+        }
         state.force_full_scan
     };
     let stats = handle.index.stats();
@@ -892,6 +955,8 @@ fn ensure_initial_scan_for(inner: &Arc<Inner>, handle: &Arc<IndexHandle>, genera
         // 有监听线程活着但尚未武装；等待武装或宽限期满后再决定。
         return;
     }
+    // 快照必须在启动前取：扫描可能瞬间完成并写入新的完成时间。
+    let snapshot = handle.index.stats().last_scan_iso.unwrap_or_default();
     match handle.index.start_scan(false, None) {
         Ok(()) => {
             let reason = if force {
@@ -902,8 +967,10 @@ fn ensure_initial_scan_for(inner: &Arc<Inner>, handle: &Arc<IndexHandle>, genera
             crate::logging::info(&format!("自建索引开始全量扫描（{reason}）"));
             let mut state = inner.lock_state();
             if state.generation == generation && !state.stopping {
-                state.force_full_scan = false;
-                state.retry_full_scan_after_discard = false;
+                // 强制 / 补偿标志保留到扫描真正完成（last_scan_iso 变化）后再清。
+                state.full_scan_requested = Some(snapshot);
+                state.scan_start_retry_at = None;
+                state.scan_start_failures = 0;
                 state.retry_counts.clear();
                 state.root_retry_counts.clear();
                 state.last_rescan_success.clear();
@@ -911,28 +978,47 @@ fn ensure_initial_scan_for(inner: &Arc<Inner>, handle: &Arc<IndexHandle>, genera
             }
         }
         Err(err) => {
-            crate::logging::warn(&format!("启动全量扫描失败：{err}"));
             let mut state = inner.lock_state();
+            let mut log_failures = None;
             if state.generation == generation && !state.stopping {
                 state.force_full_scan = true;
+                state.scan_start_failures = state.scan_start_failures.saturating_add(1);
+                state.scan_start_retry_at = Some(Instant::now() + SCAN_START_RETRY_BACKOFF);
+                let failures = state.scan_start_failures;
+                if failures == 1 || failures.is_multiple_of(SCAN_START_FAILURE_LOG_EVERY) {
+                    log_failures = Some(failures);
+                }
+            }
+            drop(state);
+            if let Some(failures) = log_failures {
+                crate::logging::warn(&format!("启动全量扫描失败：{err}（连续第 {failures} 次）"));
             }
         }
     }
 }
 
-fn queue_pending_post_scan_rescan(inner: &Arc<Inner>, path: &str) {
+fn queue_pending_post_scan_rescan(inner: &Arc<Inner>, generation: u64, path: &str) {
     let key = retry_key(path);
     let mut state = inner.lock_state();
+    // 旧代次、已停用或正在停止时的入队一律丢弃，避免旧维护轮次把旧路径放回去。
+    if generation != state.generation || !state.active || state.stopping {
+        return;
+    }
+    state
+        .pending_post_scan_rescans
+        .retain(|(queued, _)| *queued == generation);
     if !state
         .pending_post_scan_rescans
         .iter()
-        .any(|queued| retry_key(queued) == key)
+        .any(|(_, queued)| retry_key(queued) == key)
     {
-        state.pending_post_scan_rescans.push(path.to_string());
+        state
+            .pending_post_scan_rescans
+            .push((generation, path.to_string()));
     }
 }
 
-fn take_pending_post_scan_rescans(inner: &Arc<Inner>) -> Vec<String> {
+fn take_pending_post_scan_rescans(inner: &Arc<Inner>) -> Vec<(u64, String)> {
     let mut state = inner.lock_state();
     std::mem::take(&mut state.pending_post_scan_rescans)
 }
@@ -944,9 +1030,13 @@ fn process_pending_post_scan_rescans(
 ) {
     let pending = take_pending_post_scan_rescans(inner);
     let mut queued_back = Vec::new();
-    for path in pending {
+    for (generation, path) in pending {
+        // 处理前再查一次代次：取走后代次变化则丢弃该路径。
+        if inner.lock_state().generation != generation {
+            continue;
+        }
         if handle.index.stats().scanning {
-            queued_back.push(path);
+            queued_back.push((generation, path));
             continue;
         }
         let is_root = is_configured_root(handle, &path);
@@ -969,7 +1059,7 @@ fn process_pending_post_scan_rescans(
             }
             Err(err) => {
                 if handle.index.stats().scanning {
-                    queued_back.push(path);
+                    queued_back.push((generation, path));
                 } else if is_root {
                     handle_root_maintenance_failure(
                         inner,
@@ -985,9 +1075,34 @@ fn process_pending_post_scan_rescans(
         }
     }
     if !queued_back.is_empty() {
-        for path in queued_back {
-            queue_pending_post_scan_rescan(inner, &path);
+        for (generation, path) in queued_back {
+            queue_pending_post_scan_rescan(inner, generation, &path);
         }
+    }
+}
+
+/// 强制 / 补偿扫描的完成确认：扫描不再进行且 `last_scan_iso` 较启动快照变化，
+/// 才清除 `force_full_scan`、`retry_full_scan_after_discard` 与 `full_scan_requested`。
+/// 时间没变（取消或失败）则保留，下一轮 `ensure_initial_scan` 会再次强制扫描；
+/// 被新扫描取代时 `scanning` 又变回真，不会观察到空闲，等新扫描完成后再清。
+fn reconcile_full_scan_request(inner: &Arc<Inner>, handle: &Arc<IndexHandle>) {
+    let snapshot = inner.lock_state().full_scan_requested.clone();
+    let Some(snapshot) = snapshot else {
+        return;
+    };
+    let stats = handle.index.stats();
+    if stats.scanning {
+        return;
+    }
+    let current = stats.last_scan_iso.unwrap_or_default();
+    if current == snapshot {
+        return;
+    }
+    let mut state = inner.lock_state();
+    if state.full_scan_requested.as_deref() == Some(snapshot.as_str()) {
+        state.force_full_scan = false;
+        state.retry_full_scan_after_discard = false;
+        state.full_scan_requested = None;
     }
 }
 
@@ -1002,20 +1117,17 @@ fn process_changes(inner: &Arc<Inner>) {
     let Some(handle) = handle else {
         return;
     };
+    reconcile_full_scan_request(inner, &handle);
     // 连续失败丢弃批次后，扫描结束（或尚未开始）时补一次全量扫描。
     let retry_full_scan = inner.lock_state().retry_full_scan_after_discard;
     if retry_full_scan && !handle.index.stats().scanning {
         ensure_initial_scan_for(inner, &handle, generation);
-        let mut state = inner.lock_state();
-        if !state.force_full_scan {
-            state.retry_full_scan_after_discard = false;
-        }
     }
     let restart_failures = ensure_watchers(inner, &handle, generation);
     // 全量扫描进行中不取批、不写索引：队列与溢出标记原样留给扫描结束后的轮次。
     if handle.index.stats().scanning {
         for (root, _err) in restart_failures {
-            queue_pending_post_scan_rescan(inner, &root);
+            queue_pending_post_scan_rescan(inner, generation, &root);
         }
         return;
     }
@@ -1025,13 +1137,13 @@ fn process_changes(inner: &Arc<Inner>) {
     };
     let Some(coalescer) = coalescer else {
         for (root, _err) in restart_failures {
-            queue_pending_post_scan_rescan(inner, &root);
+            queue_pending_post_scan_rescan(inner, generation, &root);
         }
         return;
     };
     if handle.index.stats().scanning {
         for (root, _err) in restart_failures {
-            queue_pending_post_scan_rescan(inner, &root);
+            queue_pending_post_scan_rescan(inner, generation, &root);
         }
         return;
     }
@@ -1039,7 +1151,7 @@ fn process_changes(inner: &Arc<Inner>) {
     // 监听重启后的根重扫失败留到下一轮重试：先取走本 tick 的批，再放回重试队列。
     for (root, err) in restart_failures {
         if handle.index.stats().scanning {
-            queue_pending_post_scan_rescan(inner, &root);
+            queue_pending_post_scan_rescan(inner, generation, &root);
         } else {
             handle_root_maintenance_failure(
                 inner,
@@ -1165,7 +1277,7 @@ fn process_changes(inner: &Arc<Inner>) {
                 }
                 for path in &outcome.deferred {
                     if handle.index.stats().scanning {
-                        queue_pending_post_scan_rescan(inner, path);
+                        queue_pending_post_scan_rescan(inner, generation, path);
                         continue;
                     }
                     match handle.index.rescan_tree(path) {
@@ -1178,7 +1290,7 @@ fn process_changes(inner: &Arc<Inner>) {
                         }
                         Err(err) => {
                             if handle.index.stats().scanning {
-                                queue_pending_post_scan_rescan(inner, path);
+                                queue_pending_post_scan_rescan(inner, generation, path);
                             } else if is_configured_root(&handle, path) {
                                 handle_root_maintenance_failure(
                                     inner,
@@ -1251,24 +1363,20 @@ fn process_changes(inner: &Arc<Inner>) {
         }
         if full_scan_after_discard {
             ensure_initial_scan_for(inner, &handle, generation);
-            let mut state = inner.lock_state();
-            if !state.force_full_scan {
-                state.retry_full_scan_after_discard = false;
-            }
         }
     }
     process_pending_post_scan_rescans(inner, &handle, &coalescer);
     for root in overflow_roots {
         crate::logging::warn(&format!("监听缓冲区溢出，重扫根目录：{root}"));
         if handle.index.stats().scanning {
-            queue_pending_post_scan_rescan(inner, &root);
+            queue_pending_post_scan_rescan(inner, generation, &root);
             continue;
         }
         match rescan_root_once(inner, &handle, &root) {
             Ok(_) => {}
             Err(err) => {
                 if handle.index.stats().scanning {
-                    queue_pending_post_scan_rescan(inner, &root);
+                    queue_pending_post_scan_rescan(inner, generation, &root);
                 } else {
                     handle_root_maintenance_failure(
                         inner,
@@ -1697,14 +1805,14 @@ fn ensure_watchers(
     let mut failures = Vec::new();
     for root in restart_roots {
         if handle.index.stats().scanning {
-            queue_pending_post_scan_rescan(inner, &root);
+            queue_pending_post_scan_rescan(inner, generation, &root);
             continue;
         }
         match rescan_root_once(inner, handle, &root) {
             Ok(_) => {}
             Err(err) => {
                 if handle.index.stats().scanning {
-                    queue_pending_post_scan_rescan(inner, &root);
+                    queue_pending_post_scan_rescan(inner, generation, &root);
                 } else {
                     failures.push((root, err));
                 }
