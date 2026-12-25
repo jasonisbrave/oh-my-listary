@@ -359,7 +359,7 @@ impl Painter { pub fn set_show_process(&mut self, show: bool); }
 - `is_reparse_point`：判定 `FILE_ATTRIBUTE_REPARSE_POINT (0x400)` 位，纯函数（`oml/indexer.py:58-62`）。
 - `default_roots`：枚举本机固定盘根（`oml/indexer.py:63-77`）。
 - `FileIndex::open`：在 `data_dir` 打开/初始化 `index.sqlite3`，校验 `SCHEMA_VERSION` 不符时重建 schema；打开失败 `Err(Open)`，SQL 失败 `Err(Sqlite)`，已关闭 `Err(Closed)`（`oml/indexer.py:144-183`）。
-- `start_scan`：起扫描线程；`rebuild=true` 与 `false` 相同，均执行非破坏性的全量重扫，**按目录差量**（Pass 2h 起，与 Python 不同）：每个目录枚举到的行与库里的旧行比较，只写增删，没变的行不动它的 `rowid` / `scan_id`；扫描期间每累计 50,000 行或 256 个目录提交一次（空库第一次建索引同样按组提交，不再每个目录一个事务），取消时先提交已扫完的目录；扫描结束后流式清理「父目录已不存在」的失效行（只写一行日志：删除条数与其中目录数），读不了的目录保留旧行；`progress` 在扫描线程回调；完成与没跑完各写一行日志；失败返回 `Err`（`oml/indexer.py:299-338`）。
+- `start_scan`：起扫描线程；`rebuild=true` 与 `false` 相同，均执行非破坏性的全量重扫，**按目录差量**（Pass 2h 起，与 Python 不同）：每个目录枚举到的行与库里的旧行比较，只写增删，没变的行不动它的 `rowid` / `scan_id`；扫描期间每累计 50,000 行或 256 个目录提交一次（空库第一次建索引同样按组提交，不再每个目录一个事务），取消时先提交已扫完的目录；扫描结束后流式清理「父目录已不存在」的失效行（只写一行日志：删除条数与其中目录数），读不了的目录保留旧行；`progress` 在扫描线程回调；完成与没跑完各写一行日志；失败返回 `Err`（`oml/indexer.py:299-338`）。取消与代次（Oracle 复核后修订，`6c4d4dd`）：被新扫描取代的旧扫描丢弃缓冲、不写库；同代取消仍提交已完整枚举的目录。目录行被删除或由目录变成文件时，同一事务级联删除它的严格后代行（按实际删除的行数调整计数）。清理候选在锁外分批算出，删除前在事务内逐条复核（行仍在、父链确实断开），按实际删除行数扣减计数；清理用的根集合不含命中排除规则的配置根。UNC 共享根的路径键统一带尾随反斜杠（`\\server\share` 与 `\\server\share\` 视为同一根）。
 - `cancel_scan`：置取消标志，任意线程可调，不阻塞（`oml/indexer.py:339-342`）。
 - `wait_idle`：等扫描线程结束，超时返回 `false`（`oml/indexer.py:343-352`）。
 - `is_path_excluded`：按配置的目录名/路径排除规则判定（`oml/indexer.py:356-369`）。
@@ -388,9 +388,11 @@ impl Painter { pub fn set_show_process(&mut self, show: bool); }
 - `search`：索引未打开时先 `ensure_ready()`（这一步会把服务置为启用），仍拿不到索引则返回空；否则转发 `FileIndex::search`（`oml/index_service.py:389-400`）。
 - `status`：汇总统计、扫描中、活跃、至少一个 watcher 存活即 `watching`、错误数（`oml/index_service.py:401-425`）。
 - `shutdown`：停维护线程、watcher 与索引（`oml/index_service.py:459` 起）。
-- **批量维护**（Pass 2h 增，与 Python 不同）：`process_changes` 每个 tick 把「被删除的路径 → `RemoveSubtree`」「目录事件 → `RescanTree`」「到期延后重扫与本批目录 → `RescanDir`」合成一次 `FileIndex::run_maintenance`，不再每个目录、每个被删文件各提交一个事务。整批 `Err` 时原样放回合并队列（不计入重试次数），连续失败超过 `MAX_CONSECUTIVE_BATCH_FAILURES`（3）次后丢弃该批并记一条 error，避免索引库持续出错时每秒失败一次。
+- **批量维护**（Pass 2h 增，与 Python 不同）：`process_changes` 每个 tick 把「被删除的路径 → `RemoveSubtree`」「目录事件 → `RescanTree`」「到期延后重扫与本批目录 → `RescanDir`」合成一次 `FileIndex::run_maintenance`，不再每个目录、每个被删文件各提交一个事务。整批 `Err` 时原样放回合并队列（不计入重试次数），连续失败超过 `MAX_CONSECUTIVE_BATCH_FAILURES`（3）次后丢弃该批并记一条 error，避免索引库持续出错时每秒失败一次。根目录整树重扫失败单独处理：计数放在独立的 `root_retry_counts`（上限仍是 `MAX_MAINTENANCE_RETRIES`，3 次），按子树重新入队（`ChangeCoalescer::add_subtree`，不登记根的父目录），普通目录重扫成功不会清掉它；达到上限后记一次维护错误并放弃。
 - **监听溢出**：缓冲区从 64 KiB 加到 1 MiB；溢出时只重扫发生溢出的那个根（`rescan_tree`，记一条 warn），不再排队全量重扫；扫描进行中溢出不重启扫描，同样重扫该根（保证已扫过的目录不丢变化）。
 - **监听武装**：全量扫描开始前最多等 `WATCH_ARM_GRACE`（5 秒）直到各根的监听都已武装（`is_armed()`），消除「扫描已开始、监听还没生效」之间的丢事件窗口；`status().watching` 的含义相应改为「至少一个监听已武装」。
+- **监听先于扫描**（Pass 2h 增，Oracle 复核后修订）：`IndexService::ensure_ready()` 的顺序是打开索引 → 启动并武装监听 → 重启失败的根重新入队 → 等监听武装（最多 `WATCH_ARM_GRACE` 5 秒）→ 需要时启动全量扫描 → 启动维护线程。`DirectoryWatcher::start()` 在调用线程同步发出第一个 `ReadDirectoryChangesW`，`is_armed()` 为真表示已经有读请求在途，`status().watching` 取它。这样扫描扫过的目录不会在监听建立前漏掉变化。
+- **监听溢出**（Pass 2h 增）：`ChangeCoalescer::mark_overflow(root)` 只丢弃该根下已登记未处理的变化，服务层随后对这个根整树重扫；其他根的变化保留。读缓冲区 `WATCH_BUFFER_SIZE` 从 64 KiB 加到 1 MiB；`#[doc(hidden)] IndexService::set_watch_buffer_size` 是测试接缝（只能在 `start()` 之前调用）。
 - **日志**（Pass 2h 增）：启用、停用、全量扫描开始（附原因）、完成（用时、条目、读不了的目录数）或没跑完各一行 info；索引清理删除失效行一行 info。
 
 **`settings-form`**（纯逻辑，不碰 Win32；对应 `oml/settings_form.py`）
@@ -411,7 +413,7 @@ impl Painter { pub fn set_show_process(&mut self, show: bool); }
 **其他增量**
 - `launcher::launch_detached`：以无控制台方式启动同目录 `omlw.exe`（继承环境变量）；找不到返回 `Err`。
 - `messages::WM_APP_PROBE_RESULT = WM_APP + 13`：wParam 1 = Everything 可用，0 = 不可用；仅本进程内部使用。`ControlAction::Pause`/`Resume` 语义为暂停/恢复热键（面板与托盘仍可用，`oml/main.py:499-514`）。
-- **auto 模式自动停用**（Pass 2h 增，用户 2026-12-25 决定）：自建索引启用期间，连续 `AUTO_DEACTIVATE_STREAK`（2）次请求由 Everything 服务、且距上一次自动切换已过 `AUTO_SWITCH_COOLDOWN_SECS`（10 秒）→ 文件搜索线程先投结果，再在后台线程 `IndexService::deactivate()`（info 日志），完成后投 `messages::WM_APP_INDEX_SWITCHED = WM_APP + 14` 刷新托盘提示。Everything 不可用时仍回落自建索引（同样受 10 秒冷却约束，冷却期内返回空结果并提示「文件索引不可用」）。判定是纯函数 `filesearch::should_deactivate_builtin`；`EverythingOps` trait 是测试接缝。`cli::index_status_text_for` 给 `oml.exe status` 与设置窗口提供索引状态行，CLI 在 auto 模式下按 Everything 是否可用推断。
+- **auto 模式自动停用**（Pass 2h 增，用户 2026-12-25 决定）：自建索引启用期间，连续 `AUTO_DEACTIVATE_STREAK`（2）次请求由 Everything **成功**服务（查询出错清零，空结果算成功）、且距上一次自动切换已过 `AUTO_SWITCH_COOLDOWN_SECS`（10 秒）→ 文件搜索线程先投结果，再在后台线程 `IndexService::deactivate()`（info 日志），完成后投 `messages::WM_APP_INDEX_SWITCHED = WM_APP + 14` 刷新托盘提示。Everything 不可用时立即回落自建索引；冷却只约束自动停用这一个方向。后台线程停用前复核工作线程最近处理的模式仍是 auto（用户可能已经切走），不是则跳过并记一行 info。判定是纯函数 `filesearch::should_deactivate_builtin`；`EverythingOps` trait 是测试接缝。`cli::index_status_text_for` 给 `oml.exe status` 与设置窗口提供索引状态行，CLI 在 auto 模式下按 Everything 是否可用推断。
 - `FileSearchWorker::set_index_service`：传入即视自建后端可用（即使仍在扫描），`None` 取消。
 - `theme_for(name, dpi, font_size)`：`font_size` 来自配置（默认 14）；`Painter::set_show_process(show)`：绘制/主题套用处传入 `config.show_process`。
 
@@ -453,7 +455,7 @@ impl Painter { pub fn set_show_process(&mut self, show: bool); }
 - 真机冒烟移植 `smoke_hotkey.py`、`smoke_tray.py`、`smoke_everything.py`、`smoke_index.py`、`smoke_index_watch.py` 的检查项。
 - 每个 lane 交付前：`cargo test`、`cargo clippy --all-targets -- -D warnings`、`cargo fmt --check`（只对自己的文件）。
 - 性能基准：`tests/index_search_bench.rs` 的 `bench_search_latency_and_recall`（`#[ignore]`）在合成百万行库上测自建索引检索的 p50 / p95 / 最大时延与 recall@50；运行 `cargo test --release --test index_search_bench -- --ignored --nocapture`（`OML_BENCH_ROWS`、`OML_BENCH_ITERS`、`OML_BENCH_DB`、`OML_BENCH_OUT` 可调）。2026-12-21 基线（release，100 万行，候选上限 1000）：`name_cf LIKE '%词%'` 用不上索引，需要扫全表的查询 p50 约 200 ms；命中数超过候选上限时 recall@50 只有 0–0.22（`report` 146472 命中 → 0，`合同` 9808 命中 → 0.10，`budget` 3909 命中 → 0.22），因为候选是按表顺序截取的任意 1000 行，真实 top-50 大多不在其中。
-- 写入量（Pass 2h）：门槛测试 `tests/index_scan_delta.rs`、`tests/index_scan_group_commit.rs`（空库第一次建索引按组提交 < 2 MB；内容不变再扫只写 meta）、`tests/index_batch_commit.rs`（400 条操作一次调用 WAL < 1 MB，逐条 > 4 MB）、`tests/index_batch_service.rs`、`tests/index_overflow.rs`、`tests/app_auto_mode.rs`；真实库副本上的量测 `tests/index_write_bench.rs`（`bench_scan_rescan_writes_on_real_db_copy`，`#[ignore]`）与 `tests/index_rescan_bench.rs`。整机对照用隔离实例量进程 I/O：真实库副本强制全量扫描，旧构建（24578f4）写 36.5 GB、340 秒，新构建写 1.7 GB（对应真实变更）约 70 秒；内容不变时再启动不触发全量扫描，每分钟写约 0.2 MB。
+- 写入量（Pass 2h）：门槛测试 `tests/index_scan_delta.rs`、`tests/index_scan_group_commit.rs`（空库第一次建索引按组提交 < 2 MB；内容不变再扫只写 meta）、`tests/index_batch_commit.rs`（400 条操作一次调用 WAL < 1 MB，逐条 > 4 MB）、`tests/index_batch_service.rs`、`tests/index_overflow.rs`、`tests/app_auto_mode.rs`、`tests/index_oracle_fixes.rs`（缓冲代次、取消时级联删除、排除根清理、清理候选复核）；真实库副本上的量测 `tests/index_write_bench.rs`（`bench_scan_rescan_writes_on_real_db_copy`，`#[ignore]`）与 `tests/index_rescan_bench.rs`。整机对照用隔离实例量进程 I/O：真实库副本强制全量扫描，旧构建（24578f4）写 36.5 GB、340 秒，新构建写 1.7 GB（对应真实变更）约 70 秒；内容不变时再启动不触发全量扫描，每分钟写约 0.2 MB。
 
 ## 9. Pass 计划
 
