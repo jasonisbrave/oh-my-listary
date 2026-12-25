@@ -267,6 +267,17 @@ fn subtree_bounds(directory: &str) -> (String, String, String) {
     (directory, prefix, upper)
 }
 
+/// 严格后代（不含 `directory` 本身）的路径范围上界。
+fn strict_descendant_bounds(directory: &str) -> (String, String) {
+    let prefix = if directory.ends_with('\\') {
+        directory.to_string()
+    } else {
+        format!("{directory}\\")
+    };
+    let upper = format!("{prefix}\u{10ffff}");
+    (prefix, upper)
+}
+
 fn like_escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
@@ -280,16 +291,35 @@ fn like_escape(text: &str) -> String {
     out
 }
 
+fn is_unc_share_root(path: &str) -> bool {
+    let mut components = Path::new(path).components();
+    matches!(
+        (components.next(), components.next(), components.next()),
+        (
+            Some(Component::Prefix(prefix)),
+            Some(Component::RootDir),
+            None
+        ) if matches!(
+            prefix.kind(),
+            std::path::Prefix::UNC(_, _) | std::path::Prefix::VerbatimUNC(_, _)
+        )
+    )
+}
+
+fn is_drive_root(path: &str) -> bool {
+    path.len() == 2 && path.as_bytes().get(1) == Some(&b':')
+}
+
 fn dirname(path: &str) -> String {
     let trimmed = path.trim_end_matches(['\\', '/']);
-    if trimmed.len() == 2 && trimmed.as_bytes().get(1) == Some(&b':') {
+    if is_drive_root(trimmed) || is_unc_share_root(trimmed) {
         return format!("{trimmed}\\");
     }
     match trimmed.rfind(['\\', '/']) {
         Some(0) => trimmed[..1].to_string(),
         Some(index) => {
             let parent = &trimmed[..index];
-            if parent.len() == 2 && parent.as_bytes().get(1) == Some(&b':') {
+            if is_drive_root(parent) || is_unc_share_root(parent) {
                 format!("{parent}\\")
             } else {
                 parent.to_string()
@@ -513,6 +543,10 @@ pub static OPEN_HOOK: Mutex<Option<IndexTestHook>> = Mutex::new(None);
 /// 测试钩子：在 `collect_directory` 入口调用，默认 `None` 时零开销。
 #[doc(hidden)]
 pub static ENUM_HOOK: Mutex<Option<IndexTestHook>> = Mutex::new(None);
+
+/// 测试钩子：全量扫描清理候选算完、删除前调用，默认 `None` 时零开销。
+#[doc(hidden)]
+pub static CLEANUP_HOOK: Mutex<Option<IndexTestHook>> = Mutex::new(None);
 
 fn run_test_hook(hook: &Mutex<Option<IndexTestHook>>) {
     let callback = hook
@@ -818,21 +852,50 @@ impl FileIndex {
                 existing.insert(path, is_dir);
             }
         }
-        let old_count = existing.len() as i64;
-        let old_dirs = existing.values().filter(|is_dir| **is_dir).count() as i64;
+        let mut old_count = existing.len() as i64;
+        let mut old_dirs = existing.values().filter(|is_dir| **is_dir).count() as i64;
 
         let mut to_insert: Vec<EntryRow> = Vec::new();
         let mut to_flip: Vec<(String, i64)> = Vec::new();
+        let mut dirs_losing_old_rows: Vec<String> = Vec::new();
         for row in new_rows {
             match existing.remove(&row.path) {
                 None => to_insert.push(row.clone()),
                 Some(is_dir) if is_dir == (row.is_dir != 0) => {}
-                Some(_) => to_flip.push((row.path.clone(), row.is_dir)),
+                Some(was_dir) => {
+                    if was_dir {
+                        dirs_losing_old_rows.push(row.path.clone());
+                    }
+                    to_flip.push((row.path.clone(), row.is_dir));
+                }
             }
         }
-        let to_delete: Vec<String> = existing.into_keys().collect();
+        let to_delete: Vec<(String, bool)> = existing.into_iter().collect();
+        for (path, was_dir) in &to_delete {
+            if *was_dir {
+                dirs_losing_old_rows.push(path.clone());
+            }
+        }
 
-        for path in &to_delete {
+        // 旧值是目录的行被删除或从目录变成文件时，严格后代一并删除，避免提前退出
+        // （取消等）留下孤儿行；计数按实际删除的后代行调整。
+        for directory in &dirs_losing_old_rows {
+            let (prefix, upper) = strict_descendant_bounds(directory);
+            let (desc_count, desc_dirs) = conn.query_row(
+                "SELECT COUNT(*), COALESCE(SUM(CASE WHEN is_dir=1 THEN 1 ELSE 0 END), 0) \
+                 FROM entries WHERE path >= ?1 AND path < ?2",
+                params![prefix, upper],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )?;
+            conn.execute(
+                "DELETE FROM entries WHERE path >= ?1 AND path < ?2",
+                params![prefix, upper],
+            )?;
+            old_count += desc_count;
+            old_dirs += desc_dirs;
+        }
+
+        for (path, _) in &to_delete {
             conn.execute("DELETE FROM entries WHERE path=?1", params![path])?;
         }
         for (path, is_dir) in &to_flip {
@@ -907,6 +970,11 @@ fn flush_rescan_pending(
         return Ok(());
     }
     let mut state = shared.lock_state();
+    if state.latest_scan_id != scan_id {
+        pending.clear();
+        *pending_rows = 0;
+        return Ok(());
+    }
     if state.conn.is_none() {
         pending.clear();
         *pending_rows = 0;
@@ -1081,8 +1149,8 @@ impl FileIndex {
                 });
             }
         };
-        let deleted_count = invalid.len() as i64;
-        let deleted_dirs = invalid.iter().filter(|(_, is_dir)| *is_dir).count() as i64;
+        let mut deleted_count = 0i64;
+        let mut deleted_dirs = 0i64;
         let mut state = self.shared.lock_state();
         if state.conn.is_none() {
             return Err(IndexError::Closed);
@@ -1096,11 +1164,16 @@ impl FileIndex {
         if !invalid.is_empty() {
             let conn = state.conn.as_ref().expect("连接已检查");
             let tx = conn.unchecked_transaction().map_err(sqlite_error)?;
-            for (invalid_path, _) in &invalid {
-                tx.execute("DELETE FROM entries WHERE path=?1", params![invalid_path])
-                    .map_err(sqlite_error)?;
-            }
+            let (count, dirs) = delete_invalid_candidates_in_tx(
+                &tx,
+                &self.shared,
+                Some(directory.as_str()),
+                &invalid,
+            )
+            .map_err(sqlite_error)?;
             tx.commit().map_err(sqlite_error)?;
+            deleted_count = count;
+            deleted_dirs = dirs;
         }
         state.counts.entries = (state.counts.entries - deleted_count).max(0);
         state.counts.dirs = (state.counts.dirs - deleted_dirs).max(0);
@@ -1803,16 +1876,27 @@ fn fetch_entries_batch(
     }
 }
 
+/// 清理时视为有效的根集合：配置根里命中排除规则的根不算有效根，`extra_root` 总是有效。
+fn cleanup_base_roots<'a>(shared: &'a Shared, extra_root: Option<&'a str>) -> HashSet<&'a str> {
+    let mut base_roots: HashSet<&str> = shared
+        .roots
+        .iter()
+        .filter(|root| !shared.is_excluded_path(&path_key(root.as_str())))
+        .map(String::as_str)
+        .collect();
+    if let Some(root) = extra_root {
+        base_roots.insert(root);
+    }
+    base_roots
+}
+
 /// 用调用方提供的取批函数寻找失效行；取批返回 `Ok(None)` 表示取消。
 fn collect_invalid_paths_with_fetcher(
     shared: &Shared,
     extra_root: Option<&str>,
     mut fetch: impl FnMut(&str) -> Result<Option<Vec<(String, String, bool)>>, IndexError>,
 ) -> Result<Option<Vec<(String, bool)>>, IndexError> {
-    let mut base_roots: HashSet<&str> = shared.roots.iter().map(String::as_str).collect();
-    if let Some(root) = extra_root {
-        base_roots.insert(root);
-    }
+    let base_roots = cleanup_base_roots(shared, extra_root);
 
     let mut stack: Vec<(String, String)> = Vec::new();
     let mut cursor = String::new();
@@ -1853,14 +1937,106 @@ fn collect_invalid_paths_with_fetcher(
     Ok(Some(invalid))
 }
 
+/// 在事务内重新核对清理候选：行仍存在且父链确实断开才删除，返回实际删除的
+/// （总行数, 目录行数）。父链有效性同样按“配置根（排除命中排除规则的根）或子树根本身”
+/// 判定，指向目录行时沿 `parent` 递归并记忆化。
+fn delete_invalid_candidates_in_tx(
+    conn: &Connection,
+    shared: &Shared,
+    extra_root: Option<&str>,
+    candidates: &[(String, bool)],
+) -> rusqlite::Result<(i64, i64)> {
+    let base_roots = cleanup_base_roots(shared, extra_root);
+    let mut select = conn.prepare("SELECT parent, is_dir FROM entries WHERE path=?1")?;
+    let mut delete = conn.prepare("DELETE FROM entries WHERE path=?1")?;
+    let mut valid_dirs: HashMap<String, bool> = HashMap::new();
+    let mut deleted_count = 0i64;
+    let mut deleted_dirs = 0i64;
+    for (path, _) in candidates {
+        let Some((parent, is_dir)) = fetch_entry_parent_is_dir(&mut select, path)? else {
+            continue;
+        };
+        let valid = extra_root.is_some_and(|root| path == root)
+            || base_roots.contains(parent.as_str())
+            || valid_dir_parent_chain(
+                &mut select,
+                &base_roots,
+                extra_root,
+                &parent,
+                &mut valid_dirs,
+            )?;
+        if valid {
+            continue;
+        }
+        if delete.execute(params![path])? > 0 {
+            deleted_count += 1;
+            if is_dir {
+                deleted_dirs += 1;
+            }
+        }
+    }
+    Ok((deleted_count, deleted_dirs))
+}
+
+fn fetch_entry_parent_is_dir(
+    statement: &mut rusqlite::Statement<'_>,
+    path: &str,
+) -> rusqlite::Result<Option<(String, bool)>> {
+    statement
+        .query_row(params![path], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? != 0))
+        })
+        .optional()
+}
+
+/// 判断目录行 `path` 是否存在且父链最终能落到有效根（`extra_root` 或 `base_roots`）。
+fn valid_dir_parent_chain(
+    statement: &mut rusqlite::Statement<'_>,
+    base_roots: &HashSet<&str>,
+    extra_root: Option<&str>,
+    path: &str,
+    memo: &mut HashMap<String, bool>,
+) -> rusqlite::Result<bool> {
+    if let Some(cached) = memo.get(path) {
+        return Ok(*cached);
+    }
+    let mut chain: Vec<String> = Vec::new();
+    let mut current = path.to_string();
+    let result = loop {
+        if let Some(cached) = memo.get(&current) {
+            break *cached;
+        }
+        if chain.iter().any(|item| item == &current) {
+            break false;
+        }
+        let Some((parent, is_dir)) = fetch_entry_parent_is_dir(statement, &current)? else {
+            break false;
+        };
+        if !is_dir {
+            break false;
+        }
+        if extra_root.is_some_and(|root| current == root) {
+            break true;
+        }
+        if base_roots.contains(parent.as_str()) {
+            break true;
+        }
+        if parent == current {
+            break false;
+        }
+        chain.push(current);
+        current = parent;
+    };
+    for item in chain {
+        memo.insert(item, result);
+    }
+    memo.insert(path.to_string(), result);
+    Ok(result)
+}
+
 /// 在已有事务内删除一个路径及其子树，返回被删除的（总行数, 目录行数）。
 fn remove_subtree_in_tx(conn: &Connection, directory: &str) -> rusqlite::Result<(i64, i64)> {
-    let prefix = if directory.ends_with('\\') {
-        directory.to_string()
-    } else {
-        format!("{directory}\\")
-    };
-    let upper = format!("{prefix}\u{10ffff}");
+    let (prefix, upper) = strict_descendant_bounds(directory);
     let (old_count, old_dirs) = conn.query_row(
         "SELECT COUNT(*), COALESCE(SUM(CASE WHEN is_dir=1 THEN 1 ELSE 0 END), 0) FROM entries WHERE path = ?1 OR (path >= ?2 AND path < ?3)",
         params![directory, prefix, upper],
@@ -1949,8 +2125,9 @@ VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
 
 /// 全量扫描收尾：按“父目录必须存在（或是配置根目录）”清理失效行，再写 meta。
 ///
-/// 清理读取在锁外分批进行；删除与 meta 更新在一个短事务里完成，随后在同一个
-/// 状态锁临界区内刷新 `state.counts`。扫描代次变化或取消时返回 `Ok(None)`。
+/// 清理候选读取在锁外分批进行；删除前在事务里重新核对每个候选（行仍存在、父链确实
+/// 断开），并按实际删除的行数更新 `state.counts`。删除与 meta 更新在一个短事务里完成，
+/// 随后在同一个状态锁临界区内刷新 `state.counts`。扫描代次变化或取消时返回 `Ok(None)`。
 fn finish_full_scan(
     shared: &Shared,
     scan_id: i64,
@@ -1961,10 +2138,9 @@ fn finish_full_scan(
     let Some(invalid) = collect_invalid_paths(shared, None, None, scan_id, stop)? else {
         return Ok(None);
     };
-    let deleted_count = invalid.len() as i64;
-    let deleted_dirs = invalid.iter().filter(|(_, is_dir)| *is_dir).count() as i64;
+    run_test_hook(&CLEANUP_HOOK);
     let finished = local_iso_now();
-    {
+    let (deleted_count, deleted_dirs) = {
         let mut state = shared.lock_state();
         if state.conn.is_none() {
             return Err(IndexError::Closed);
@@ -1972,13 +2148,11 @@ fn finish_full_scan(
         if state.latest_scan_id != scan_id || stop.load(Ordering::SeqCst) {
             return Ok(None);
         }
-        {
+        let (deleted_count, deleted_dirs) = {
             let conn = state.conn.as_ref().expect("连接已检查");
             let tx = conn.unchecked_transaction().map_err(sqlite_error)?;
-            for (path, _) in &invalid {
-                tx.execute("DELETE FROM entries WHERE path=?1", params![path])
-                    .map_err(sqlite_error)?;
-            }
+            let (count, dirs) = delete_invalid_candidates_in_tx(&tx, shared, None, &invalid)
+                .map_err(sqlite_error)?;
             for (key, value) in [
                 ("last_scan_iso", finished.clone()),
                 ("last_errors", errors.to_string()),
@@ -1991,14 +2165,16 @@ fn finish_full_scan(
                 .map_err(sqlite_error)?;
             }
             tx.commit().map_err(sqlite_error)?;
-        }
+            (count, dirs)
+        };
         state.errors = errors;
         state.last_scan_errors = failed_dirs.len() as i64;
         state.last_scan_iso = Some(finished.clone());
         state.counts.entries = (state.counts.entries - deleted_count).max(0);
         state.counts.dirs = (state.counts.dirs - deleted_dirs).max(0);
         state.counts.files = (state.counts.files - (deleted_count - deleted_dirs)).max(0);
-    }
+        (deleted_count, deleted_dirs)
+    };
     if deleted_count > 0 {
         crate::logging::info(&format!(
             "索引清理：全量扫描删除 {deleted_count} 条失效行（其中目录 {deleted_dirs} 个）"
@@ -2187,6 +2363,11 @@ fn flush_scan_pending(
         return Ok(());
     }
     let mut state = shared.lock_state();
+    if state.latest_scan_id != scan_id {
+        pending.clear();
+        *pending_rows = 0;
+        return Ok(());
+    }
     state.errors = errors;
     if state.conn.is_none() {
         pending.clear();
@@ -2304,4 +2485,43 @@ fn scan_worker(
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unc_share_root_trailing_backslash_is_unified() {
+        let plain = r"\\server\share";
+        let trailing = r"\\server\share\";
+        assert_eq!(absolute_path(plain), trailing);
+        assert_eq!(absolute_path(trailing), trailing);
+        // 直接子项的 parent 必须与配置根（带或不带尾随反斜杠）归一化后完全一致。
+        assert_eq!(dirname(r"\\server\share\file.txt"), trailing);
+        assert_eq!(dirname(r"\\server\share\file.txt"), absolute_path(plain));
+        assert_eq!(
+            dirname(r"\\server\share\dir\file.txt"),
+            r"\\server\share\dir"
+        );
+        assert_eq!(dirname(r"\\server\share\dir"), trailing);
+        assert_eq!(dirname(plain), trailing);
+        // 盘符根行为不变。
+        assert_eq!(dirname(r"C:\file.txt"), r"C:\");
+        assert_eq!(dirname(r"C:\dir\file.txt"), r"C:\dir");
+        assert_eq!(absolute_path(r"C:\"), r"C:\");
+        // 排除路径的前缀比较同样把两种写法视为同一根。
+        assert!(path_within(
+            &path_key(r"\\server\share\dir\file.txt"),
+            &path_key(trailing)
+        ));
+        assert!(path_within(
+            &path_key(r"\\server\share\dir\file.txt"),
+            &path_key(plain)
+        ));
+        assert!(!path_within(
+            &path_key(r"\\server\share\file.txt"),
+            &path_key(r"\\server\share\dir")
+        ));
+    }
 }

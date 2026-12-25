@@ -320,10 +320,10 @@ fn full_scan_cancel_midway_applies_processed_dirs_and_skips_cleanup() {
     assert!(paths.contains(&path_string(&root.join("added.txt"))));
     assert!(!paths.contains(&path_string(&root.join("config.txt"))));
     assert!(!paths.contains(&path_string(&removed)));
-    // removed 的深层旧行未处理，且取消后不做清理，仍留在库里。
-    assert!(paths.contains(&path_string(&removed.join("deep"))));
-    assert!(paths.contains(&path_string(&removed.join("deep").join("old.txt"))));
-    // kept 目录整棵未处理：新文件未收录，旧文件仍在。
+    // removed 是旧目录且已被根目录差量删除：它的严格后代行在同一事务里随目录一起删除；
+    // kept 目录整棵未处理：新文件未收录，旧文件仍在（取消后不做全量清理）。
+    assert!(!paths.contains(&path_string(&removed.join("deep"))));
+    assert!(!paths.contains(&path_string(&removed.join("deep").join("old.txt"))));
     assert!(!paths.contains(&path_string(&kept.join("added_in_kept.txt"))));
     assert!(paths.contains(&path_string(&kept.join("original.txt"))));
 }
