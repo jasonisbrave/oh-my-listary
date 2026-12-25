@@ -433,12 +433,12 @@ fn probe_pass2_contracts() {
     let _: ChangeBatch = ChangeBatch::default();
     let _: PathPredicate = Arc::new(|_: &str| false);
     let _: ChangeCallback = Arc::new(|_: &str| {});
-    let _: OverflowCallback = Arc::new(|| {});
+    let _: OverflowCallback = Arc::new(|_root: &str| {});
     let _: ErrorCallback = Arc::new(|_: &str| {});
     let _: fn(Option<&str>, Option<PathPredicate>, usize) -> ChangeCoalescer = ChangeCoalescer::new;
     let _: fn(&ChangeCoalescer) -> bool = ChangeCoalescer::overflowed;
     let _: fn(&ChangeCoalescer) -> usize = ChangeCoalescer::pending_count;
-    let _: fn(&ChangeCoalescer) = ChangeCoalescer::mark_overflow;
+    let _: fn(&ChangeCoalescer, &str) = ChangeCoalescer::mark_overflow;
     let _: fn(&ChangeCoalescer, &str) = ChangeCoalescer::add;
     let _: fn(&ChangeCoalescer, usize) -> ChangeBatch = ChangeCoalescer::take_batch;
     let _: fn(

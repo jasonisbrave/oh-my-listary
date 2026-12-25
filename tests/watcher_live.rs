@@ -86,7 +86,7 @@ fn recorder_watcher(root: &Path, excluded: Option<PathPredicate>) -> (DirectoryW
         excluded,
         Some(Arc::new({
             let rec = recorder.clone();
-            move || {
+            move |_root: &str| {
                 rec.overflows.fetch_add(1, Ordering::SeqCst);
             }
         })),

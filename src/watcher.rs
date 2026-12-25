@@ -98,7 +98,10 @@ fn decode_utf16_lenient(raw: &[u8]) -> String {
 pub struct ChangeBatch {
     pub dirs: Vec<String>,
     pub subtrees: Vec<String>,
-    pub overflow: bool,
+    /// 发生溢出的根目录（按首次出现顺序去重）。
+    pub overflow_roots: Vec<String>,
+    /// 溢出来源未知（如队列满）：调用方应视为全部根目录溢出。
+    pub overflow_all: bool,
 }
 
 /// 排除判定回调（入参为归一化后的绝对路径）。
@@ -135,12 +138,24 @@ impl OrderedSet {
         self.index.remove(&value);
         Some(value)
     }
+
+    fn drain_all(&mut self) -> Vec<String> {
+        self.index.clear();
+        self.order.drain(..).collect()
+    }
 }
 
 struct Pending {
     dirs: OrderedSet,
     subtrees: OrderedSet,
-    overflow: bool,
+    overflow_roots: OrderedSet,
+    overflow_all: bool,
+}
+
+impl Pending {
+    fn overflowed(&self) -> bool {
+        self.overflow_all || self.overflow_roots.len() > 0
+    }
 }
 
 /// 跨线程合并目录变化通知。
@@ -168,13 +183,14 @@ impl ChangeCoalescer {
             pending: Mutex::new(Pending {
                 dirs: OrderedSet::default(),
                 subtrees: OrderedSet::default(),
-                overflow: false,
+                overflow_roots: OrderedSet::default(),
+                overflow_all: false,
             }),
         }
     }
 
     pub fn overflowed(&self) -> bool {
-        lock(&self.pending).overflow
+        lock(&self.pending).overflowed()
     }
 
     pub fn pending_count(&self) -> usize {
@@ -182,9 +198,10 @@ impl ChangeCoalescer {
         pending.dirs.len() + pending.subtrees.len()
     }
 
-    pub fn mark_overflow(&self) {
+    /// 记录一次溢出并清空待处理队列。`root` 是发生溢出的根目录。
+    pub fn mark_overflow(&self, root: &str) {
         let mut pending = lock(&self.pending);
-        pending.overflow = true;
+        pending.overflow_roots.insert(absolute_path(root));
         pending.dirs.clear();
         pending.subtrees.clear();
     }
@@ -201,7 +218,9 @@ impl ChangeCoalescer {
         }
         let parent = parent_dir(&absolute);
         let mut pending = lock(&self.pending);
-        if pending.overflow {
+        // `overflow_all` 表示所有根的待处理变化都会被整轮重扫覆盖，可安全丢弃新事件；
+        // 单根溢出只覆盖该根，其它根的新事件必须保留到下一批，避免丢失更新。
+        if pending.overflow_all {
             return;
         }
         if let Some(parent) = parent {
@@ -209,7 +228,7 @@ impl ChangeCoalescer {
         }
         pending.subtrees.insert(absolute);
         if pending.dirs.len() + pending.subtrees.len() > self.max_pending {
-            pending.overflow = true;
+            pending.overflow_all = true;
             pending.dirs.clear();
             pending.subtrees.clear();
         }
@@ -218,12 +237,16 @@ impl ChangeCoalescer {
     pub fn take_batch(&self, max_dirs: usize) -> ChangeBatch {
         let limit = max_dirs.max(1);
         let mut pending = lock(&self.pending);
-        if pending.overflow {
-            pending.overflow = false;
+        if pending.overflowed() {
+            let overflow_roots = pending.overflow_roots.drain_all();
+            let overflow_all = pending.overflow_all;
+            pending.overflow_all = false;
+            // 保留溢出后新登记的 dirs / subtrees，留给下一批处理。
             return ChangeBatch {
                 dirs: Vec::new(),
                 subtrees: Vec::new(),
-                overflow: true,
+                overflow_roots,
+                overflow_all,
             };
         }
         let mut dirs = Vec::new();
@@ -243,7 +266,8 @@ impl ChangeCoalescer {
         ChangeBatch {
             dirs,
             subtrees,
-            overflow: false,
+            overflow_roots: Vec::new(),
+            overflow_all: false,
         }
     }
 
@@ -257,7 +281,7 @@ impl ChangeCoalescer {
 }
 
 pub type ChangeCallback = Arc<dyn Fn(&str) + Send + Sync>;
-pub type OverflowCallback = Arc<dyn Fn() + Send + Sync>;
+pub type OverflowCallback = Arc<dyn Fn(&str) + Send + Sync>;
 pub type ErrorCallback = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// 被弃资源上限：达到后服务层不再自动重启监听，避免错误路径无限积累。
@@ -443,7 +467,8 @@ impl WatcherInner {
         let Some(callback) = &self.on_overflow else {
             return;
         };
-        if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback()))
+        if let Err(payload) =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback(&self.root)))
         {
             logging::error(&format!(
                 "目录监听溢出回调发生 panic：{}（{}）",

@@ -73,7 +73,6 @@ struct State {
     watch_degraded: bool,
     index: Option<Arc<IndexHandle>>,
     force_full_scan: bool,
-    pending_full_scan: bool,
     watch_errors: i64,
     maintenance_errors: i64,
     retry_counts: HashMap<String, usize>,
@@ -83,6 +82,8 @@ struct State {
     deferred_rescans: HashMap<String, (String, Instant)>,
     /// 实际生效的最小重扫间隔；默认 `MIN_RESCAN_INTERVAL`，测试可注入。
     min_rescan_interval: Duration,
+    /// 目录监听读缓冲区大小；默认 `WATCH_BUFFER_SIZE`，测试可注入。
+    watch_buffer_size: usize,
     watch_restart_times: HashMap<String, Instant>,
     watchers: Vec<WatcherEntry>,
     coalescer: Option<Arc<ChangeCoalescer>>,
@@ -230,13 +231,13 @@ impl IndexService {
             watch_degraded: false,
             index: None,
             force_full_scan: false,
-            pending_full_scan: false,
             watch_errors: 0,
             maintenance_errors: 0,
             retry_counts: HashMap::new(),
             last_rescan_success: HashMap::new(),
             deferred_rescans: HashMap::new(),
             min_rescan_interval: MIN_RESCAN_INTERVAL,
+            watch_buffer_size: WATCH_BUFFER_SIZE,
             watch_restart_times: HashMap::new(),
             watchers: Vec::new(),
             coalescer: None,
@@ -268,6 +269,19 @@ impl IndexService {
             return Err("索引服务已启动，不能修改最小重扫间隔".to_string());
         }
         state.min_rescan_interval = interval;
+        Ok(())
+    }
+
+    /// 测试注入：调整目录监听的读缓冲区大小，默认 `WATCH_BUFFER_SIZE`。
+    ///
+    /// 只在 `start()` 之前（索引尚未打开时）调用有效；`start()` 之后再调用返回 `Err`。
+    #[doc(hidden)]
+    pub fn set_watch_buffer_size(&self, size: usize) -> Result<(), String> {
+        let mut state = self.inner.lock_state();
+        if state.started {
+            return Err("索引服务已启动，不能修改监听缓冲区大小".to_string());
+        }
+        state.watch_buffer_size = size;
         Ok(())
     }
 
@@ -346,7 +360,6 @@ impl IndexService {
         }
         let mut state = self.inner.lock_state();
         if state.generation == generation && !state.stopping {
-            state.pending_full_scan = false;
             state.force_full_scan = false;
             state.retry_counts.clear();
             state.last_rescan_success.clear();
@@ -462,7 +475,6 @@ impl IndexService {
             state.active = false;
             state.started = false;
             state.force_full_scan = false;
-            state.pending_full_scan = false;
         }
         self.stop_runtime(true);
         {
@@ -551,34 +563,26 @@ impl IndexService {
         };
         let stats = handle.index.stats();
         let need_scan = force || scan_too_old(stats.last_scan_iso.as_deref());
-        if !need_scan {
+        if !need_scan || stats.scanning {
+            // 正在跑的扫描足够新，不排队重扫；需要重扫时等下一轮判断。
             return;
         }
-        if !stats.scanning {
-            match handle.index.start_scan(false, None) {
-                Ok(()) => {
-                    let mut state = self.inner.lock_state();
-                    if state.generation == generation && !state.stopping {
-                        state.force_full_scan = false;
-                        state.pending_full_scan = false;
-                        state.retry_counts.clear();
-                        state.last_rescan_success.clear();
-                        state.deferred_rescans.clear();
-                    }
-                }
-                Err(err) => {
-                    crate::logging::warn(&format!("启动全量扫描失败：{err}"));
-                    let mut state = self.inner.lock_state();
-                    if state.generation == generation && !state.stopping {
-                        state.force_full_scan = true;
-                    }
+        match handle.index.start_scan(false, None) {
+            Ok(()) => {
+                let mut state = self.inner.lock_state();
+                if state.generation == generation && !state.stopping {
+                    state.force_full_scan = false;
+                    state.retry_counts.clear();
+                    state.last_rescan_success.clear();
+                    state.deferred_rescans.clear();
                 }
             }
-        } else {
-            // 当前扫描忙时不吞掉请求，等它结束后由维护线程补一次全量扫描。
-            let mut state = self.inner.lock_state();
-            if state.generation == generation && !state.stopping {
-                state.pending_full_scan = true;
+            Err(err) => {
+                crate::logging::warn(&format!("启动全量扫描失败：{err}"));
+                let mut state = self.inner.lock_state();
+                if state.generation == generation && !state.stopping {
+                    state.force_full_scan = true;
+                }
             }
         }
     }
@@ -660,10 +664,11 @@ impl IndexService {
         }
 
         let _op = lock_mutex(&self.inner.watchers_op);
-        let (watchers, coalescer) = {
+        let watchers = {
             let mut state = self.inner.lock_state();
             state.watch_restart_times.clear();
-            (std::mem::take(&mut state.watchers), state.coalescer.take())
+            state.coalescer = None;
+            std::mem::take(&mut state.watchers)
         };
         for entry in watchers {
             entry.watcher.stop(WATCHER_STOP_TIMEOUT);
@@ -674,9 +679,6 @@ impl IndexService {
             if close_index {
                 let _ = handle.index.close(Some(CLOSE_TIMEOUT));
             }
-        }
-        if let Some(coalescer) = coalescer {
-            coalescer.mark_overflow();
         }
     }
 }
@@ -713,7 +715,6 @@ fn process_changes(inner: &Arc<Inner>) {
     let Some(handle) = handle else {
         return;
     };
-    maybe_start_pending_scan(inner, &handle, generation);
     ensure_watchers(inner, &handle, generation);
     let coalescer = {
         let state = inner.lock_state();
@@ -723,11 +724,11 @@ fn process_changes(inner: &Arc<Inner>) {
         return;
     };
     let batch = coalescer.take_batch(MAINTENANCE_BATCH);
-    if batch.overflow {
-        let mut state = inner.lock_state();
-        state.pending_full_scan = true;
-        return;
-    }
+    let overflow_roots: Vec<String> = if batch.overflow_all {
+        handle.roots.clone()
+    } else {
+        batch.overflow_roots.clone()
+    };
     // 先取走本 tick 的变更批，再处理已到期的延后重扫：批里已包含的目录交给下面的批处理
     // （`defer_rescan_if_throttled` 到期时清掉延后标记并立即重扫），批里没有的目录才在这里补扫。
     let batch_dir_keys: HashSet<String> = batch.dirs.iter().map(|path| retry_key(path)).collect();
@@ -768,6 +769,14 @@ fn process_changes(inner: &Arc<Inner>) {
         match result {
             Ok(()) => record_rescan_success(inner, &directory),
             Err(_) => handle_maintenance_failure(inner, &coalescer, &directory),
+        }
+    }
+    for root in overflow_roots {
+        crate::logging::warn(&format!("监听缓冲区溢出，重扫根目录：{root}"));
+        if handle.index.rescan_tree(&root).is_err() {
+            let mut state = inner.lock_state();
+            state.maintenance_errors = state.maintenance_errors.saturating_add(1);
+            crate::logging::warn(&format!("监听溢出后重扫根目录失败：{root}"));
         }
     }
 }
@@ -853,37 +862,6 @@ fn clear_deferred(inner: &Arc<Inner>, path: &str) {
     let key = retry_key(path);
     let mut state = inner.lock_state();
     state.deferred_rescans.remove(&key);
-}
-
-fn maybe_start_pending_scan(inner: &Arc<Inner>, handle: &Arc<IndexHandle>, generation: u64) {
-    {
-        let state = inner.lock_state();
-        if state.generation != generation
-            || !state.pending_full_scan
-            || !state.active
-            || state.stopping
-            || !state
-                .index
-                .as_ref()
-                .is_some_and(|current| Arc::ptr_eq(current, handle))
-        {
-            return;
-        }
-    }
-    let _scan = lock_mutex(&inner.scan_op);
-    if handle.index.stats().scanning {
-        return;
-    }
-    if handle.index.start_scan(false, None).is_err() {
-        return;
-    }
-    let mut state = inner.lock_state();
-    if state.generation == generation && !state.stopping {
-        state.pending_full_scan = false;
-        state.force_full_scan = false;
-        state.retry_counts.clear();
-        state.last_rescan_success.clear();
-    }
 }
 
 fn clear_retry(inner: &Arc<Inner>, path: &str) {
@@ -1196,7 +1174,9 @@ fn make_watcher(
     }));
 
     let overflow_coalescer = Arc::clone(coalescer);
-    let on_overflow: OverflowCallback = Arc::new(move || overflow_coalescer.mark_overflow());
+    let overflow_root = root.to_string();
+    let on_overflow: OverflowCallback =
+        Arc::new(move |_root: &str| overflow_coalescer.mark_overflow(&overflow_root));
 
     let error_inner = Arc::clone(inner);
     let on_error: ErrorCallback = Arc::new(move |_message: &str| {
@@ -1204,13 +1184,17 @@ fn make_watcher(
         state.watch_errors = state.watch_errors.saturating_add(1);
     });
 
+    let buffer_size = {
+        let state = inner.lock_state();
+        state.watch_buffer_size
+    };
     DirectoryWatcher::new(
         root,
         on_change,
         is_excluded,
         Some(on_overflow),
         Some(on_error),
-        WATCH_BUFFER_SIZE,
+        buffer_size,
     )
 }
 

@@ -1,0 +1,336 @@
+//! 监听缓冲区溢出：只重扫溢出的根目录，不再排队整库全量扫描。
+//!
+//! 本文件中的服务层测试共享进程级 `ENUM_HOOK` 与日志单例，用全局 `TEST_LOCK` 串行化，
+//! 结束时清理钩子与临时目录。所有测试只操作自建临时目录。
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use oml::config::BuiltinConfig;
+use oml::index_service::IndexService;
+use oml::indexer::{ENUM_HOOK, INDEX_FILENAME, IndexTestHook};
+use oml::logging;
+use oml::watcher::DirectoryWatcher;
+use rusqlite::Connection;
+
+static TEST_LOCK: Mutex<()> = Mutex::new(());
+static TEMP_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let sequence = TEMP_SEQ.fetch_add(1, Ordering::SeqCst);
+        let path = std::env::temp_dir().join(format!(
+            "oml-rust-test-overflow-{}-{}-{}",
+            std::process::id(),
+            tag,
+            sequence
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("创建临时目录");
+        Self { path }
+    }
+
+    fn root(&self) -> PathBuf {
+        let root = self.path.join("root");
+        fs::create_dir_all(&root).expect("创建根目录");
+        root
+    }
+
+    fn data(&self) -> PathBuf {
+        self.path.join("data")
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn lock_tests() -> std::sync::MutexGuard<'static, ()> {
+    TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+fn path_string(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+fn builtin(root: &Path) -> BuiltinConfig {
+    BuiltinConfig {
+        roots: vec![path_string(root)],
+        exclude_names: Vec::new(),
+        exclude_paths: Vec::new(),
+    }
+}
+
+fn wait_until<F: FnMut() -> bool>(timeout: Duration, mut predicate: F) -> bool {
+    let started = Instant::now();
+    loop {
+        if predicate() {
+            return true;
+        }
+        if started.elapsed() >= timeout {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn wait_scanned(service: &IndexService, timeout: Duration) -> bool {
+    wait_until(timeout, || {
+        let status = service.status();
+        !status.scanning && status.last_scan_iso.is_some()
+    })
+}
+
+/// 读取 `meta` 表的 `scan_id`（全量扫描完成时递增）。
+fn read_scan_id(data: &Path) -> Option<String> {
+    let conn = Connection::open(data.join(INDEX_FILENAME)).ok()?;
+    conn.busy_timeout(Duration::from_millis(200)).ok()?;
+    conn.query_row("SELECT value FROM meta WHERE key = 'scan_id'", [], |row| {
+        row.get::<_, String>(0)
+    })
+    .ok()
+}
+
+/// 统计名字以 `prefix` 开头的已索引条目数；数据库瞬态锁失败时返回 `None`。
+fn count_entries_with_prefix(data: &Path, prefix: &str) -> Option<i64> {
+    let conn = Connection::open(data.join(INDEX_FILENAME)).ok()?;
+    conn.busy_timeout(Duration::from_millis(200)).ok()?;
+    conn.query_row(
+        "SELECT COUNT(*) FROM entries WHERE name LIKE ?1",
+        [format!("{prefix}%")],
+        |row| row.get::<_, i64>(0),
+    )
+    .ok()
+}
+
+/// 多线程并发创建一批长文件名文件，尽快填满监听缓冲区（返回创建的文件数）。
+fn create_parallel_burst(root: &Path, burst: usize) -> usize {
+    const THREADS: usize = 8;
+    const PER_THREAD: usize = 500;
+    let root = root.to_path_buf();
+    thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(THREADS);
+        for thread_index in 0..THREADS {
+            let root = root.clone();
+            let base = thread_index * PER_THREAD;
+            handles.push(scope.spawn(move || {
+                let padding = "x".repeat(100);
+                for index in 0..PER_THREAD {
+                    let name = format!(
+                        "overflowneedle-{burst:02}-{:05}-{padding}.txt",
+                        base + index
+                    );
+                    fs::write(root.join(&name), "x").expect("写入测试文件");
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("创建文件线程不应 panic");
+        }
+    });
+    THREADS * PER_THREAD
+}
+
+fn install_blocking_enum() -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+    let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let release_rx = Arc::new(Mutex::new(release_rx));
+    let first = Arc::new(AtomicBool::new(true));
+    let hook: IndexTestHook = Arc::new(move || {
+        if first.swap(false, Ordering::SeqCst) {
+            let _ = entered_tx.send(());
+            let guard = release_rx.lock().unwrap_or_else(|error| error.into_inner());
+            let _ = guard.recv_timeout(Duration::from_secs(10));
+        }
+    });
+    *ENUM_HOOK.lock().unwrap_or_else(|error| error.into_inner()) = Some(hook);
+    (entered_rx, release_tx)
+}
+
+struct HookGuard;
+
+impl HookGuard {
+    fn clear() -> Self {
+        *ENUM_HOOK.lock().unwrap_or_else(|error| error.into_inner()) = None;
+        HookGuard
+    }
+}
+
+impl Drop for HookGuard {
+    fn drop(&mut self) {
+        *ENUM_HOOK.lock().unwrap_or_else(|error| error.into_inner()) = None;
+    }
+}
+
+#[test]
+fn live_overflow_reports_watched_root() {
+    let _lock = lock_tests();
+    let temp = TempDir::new("live-root");
+    let root = temp.root();
+    let expected = path_string(&std::path::absolute(&root).expect("绝对路径"));
+    let overflows: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let watcher = DirectoryWatcher::new(
+        &path_string(&root),
+        Arc::new({
+            // 第一次回调时阻塞监听线程，让后续变更在缓冲区里堆积，从而稳定触发溢出。
+            let delayed = AtomicBool::new(false);
+            move |_relative: &str| {
+                if !delayed.swap(true, Ordering::SeqCst) {
+                    thread::sleep(Duration::from_millis(500));
+                }
+            }
+        }),
+        None,
+        Some(Arc::new({
+            let overflows = Arc::clone(&overflows);
+            move |reported: &str| {
+                overflows
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .push(reported.to_string());
+            }
+        })),
+        None,
+        1024,
+    )
+    .expect("创建监听");
+    watcher.start().expect("启动监听");
+    thread::sleep(Duration::from_millis(200));
+
+    let total = create_parallel_burst(&root, 0);
+    let overflowed = wait_until(Duration::from_secs(3), || {
+        !overflows
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .is_empty()
+    });
+    watcher.stop(Duration::from_secs(2));
+
+    let reported = overflows
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone();
+    assert!(
+        overflowed && !reported.is_empty(),
+        "1024 字节缓冲区在并发生成 {total} 个长文件名后应触发溢出回调"
+    );
+    assert!(
+        reported.iter().all(|item| item == &expected),
+        "溢出回调应携带被监听的根目录 {expected}，实际：{reported:?}"
+    );
+}
+
+#[test]
+fn service_overflow_rescans_only_root_without_full_scan() {
+    let _lock = lock_tests();
+    let temp = TempDir::new("service-root");
+    let root = temp.root();
+    let data = temp.data();
+    let log_dir = temp.path.join("logs");
+    logging::init(&log_dir).expect("初始化日志");
+
+    let service = IndexService::new(&builtin(&root), &data);
+    // 注入 1 KiB 缓冲区，让真实监听在测试时间窗口内稳定溢出。
+    service
+        .set_watch_buffer_size(1024)
+        .expect("start 之前应可注入监听缓冲区大小");
+    service.start().expect("start");
+    service.activate().expect("activate");
+    assert!(
+        wait_scanned(&service, Duration::from_secs(10)),
+        "初始扫描应完成"
+    );
+    assert!(
+        wait_until(Duration::from_secs(5), || service.status().watching),
+        "监听应已启动"
+    );
+    let before_scan_id = read_scan_id(&data).expect("初始扫描后应有 scan_id");
+    assert_eq!(before_scan_id, "1");
+    thread::sleep(Duration::from_millis(200));
+
+    let total = create_parallel_burst(&root, 0) as i64;
+    let overflowed = wait_until(Duration::from_secs(5), || {
+        fs::read_to_string(log_dir.join("oml.log"))
+            .unwrap_or_default()
+            .contains("监听缓冲区溢出")
+    });
+    assert!(
+        overflowed,
+        "1024 字节缓冲区并发生成 {total} 个长文件名文件应触发监听缓冲区溢出并写入 warn 日志"
+    );
+
+    assert!(
+        wait_until(Duration::from_secs(20), || {
+            count_entries_with_prefix(&data, "overflowneedle-") == Some(total)
+        }),
+        "溢出时正在写入的文件应在差量重扫后全部入索引（期望 {total} 条）"
+    );
+    let log = fs::read_to_string(log_dir.join("oml.log")).unwrap_or_default();
+    assert!(
+        log.contains("监听缓冲区溢出，重扫根目录："),
+        "warn 日志应说明只重扫溢出根目录，实际日志：{log}"
+    );
+    assert_eq!(
+        read_scan_id(&data).as_deref(),
+        Some(before_scan_id.as_str()),
+        "单根溢出重扫不应改变 meta.scan_id（不触发全量扫描）"
+    );
+    assert!(!service.status().scanning);
+    service.shutdown();
+}
+
+#[test]
+fn ensure_ready_during_scan_does_not_queue_second_scan() {
+    let _lock = lock_tests();
+    let _guard = HookGuard::clear();
+    let temp = TempDir::new("ensure-during-scan");
+    let root = temp.root();
+    fs::write(root.join("alpha.txt"), "x").expect("写入测试文件");
+    let data = temp.data();
+
+    let (entered_rx, release_tx) = install_blocking_enum();
+    let service = IndexService::new(&builtin(&root), &data);
+    service.start().expect("start");
+    service.activate().expect("activate");
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("首次全量扫描应进入目录枚举钩子");
+    assert!(service.status().scanning);
+    service.ensure_ready().expect("扫描期间 ensure_ready");
+
+    release_tx.send(()).expect("释放枚举钩子");
+    assert!(
+        wait_scanned(&service, Duration::from_secs(10)),
+        "首次全量扫描应完成"
+    );
+    let first_scan_id = read_scan_id(&data).expect("应写入 scan_id");
+    assert_eq!(first_scan_id, "1");
+
+    // 旧逻辑会在扫描结束后由维护线程补一轮全量扫描（scan_id 变 2）；
+    // 观察超过一个维护周期确认不会发生。
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        let current = read_scan_id(&data);
+        assert_eq!(
+            current.as_deref(),
+            Some(first_scan_id.as_str()),
+            "扫描进行中 ensure_ready 不应排队第二轮全量扫描"
+        );
+        if Instant::now() >= deadline {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!service.status().scanning);
+    service.shutdown();
+}
