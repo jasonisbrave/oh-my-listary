@@ -48,8 +48,6 @@ const CREATE_PARENT_INDEX_SQL: &str =
     "CREATE INDEX IF NOT EXISTS idx_entries_parent ON entries(parent)";
 const CREATE_META_SQL: &str =
     "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)";
-const CREATE_FAILED_SUBTREE_SQL: &str = "CREATE TEMP TABLE IF NOT EXISTS failed_subtree (\
-dir TEXT NOT NULL, prefix TEXT NOT NULL, upper TEXT NOT NULL)";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IndexError {
@@ -245,18 +243,6 @@ fn path_within(path_key: &str, base_key: &str) -> bool {
         format!("{base_key}\\")
     };
     path_key.starts_with(&prefix)
-}
-
-fn path_under(path: &str, directory: &str) -> bool {
-    if path == directory {
-        return true;
-    }
-    let prefix = if directory.ends_with('\\') {
-        directory.to_string()
-    } else {
-        format!("{directory}\\")
-    };
-    path.starts_with(&prefix)
 }
 
 fn subtree_bounds(directory: &str) -> (String, String, String) {
@@ -687,15 +673,26 @@ impl FileIndex {
         }
     }
 
+    /// 测试接缝：自数据库连接打开以来累计的 SQLite 行改动数（`total_changes()`）。
+    #[doc(hidden)]
+    pub fn total_changes(&self) -> u64 {
+        let state = self.shared.lock_state();
+        state
+            .conn
+            .as_ref()
+            .map(|conn| conn.total_changes())
+            .unwrap_or(0)
+    }
+
     /// 重扫单个目录，使其直接子项与磁盘一致，返回重扫后的直接子项数。
     ///
-    /// 锁内只写差异（不再整批删除再整批插入）：
-    /// - 新增路径插入；消失路径删除；`is_dir` 变化的行原地更新；
-    /// - 其余行的 `rowid` 与字段保持不变，只把过期的 `scan_id` 补盖为当前扫描号。
+    /// 锁内只写差异（不整批删除再整批插入）：
+    /// - 新增路径插入（带当前扫描号）；消失路径删除；`is_dir` 变化的行原地更新；
+    /// - 其余行的 `rowid`、字段与 `scan_id` 保持不变，不做逐行盖扫描号。
     ///
     /// 不变量：
-    /// - 重扫完成后，`parent` 等于该目录的行恰好等于本次枚举到的子项，逐字段相同，
-    ///   且 `scan_id` 都等于当前扫描号——与整批替换时完全一致；
+    /// - 重扫完成后，`parent` 等于该目录的行恰好等于本次枚举到的子项，逐字段相同；
+    ///   新插入行带当前扫描号，未变化行的扫描号保留原值；
     /// - 子项没有变化时不产生任何页写入（行的 `rowid` 不变；整批删除再插入会改变 `rowid`）；
     /// - 目录枚举仍在锁外；数据库读写都在 `lock_state()` 下；不引入重入。
     pub fn rescan_dir(&self, path: &str) -> Result<usize, IndexError> {
@@ -789,10 +786,6 @@ impl FileIndex {
         if !to_insert.is_empty() {
             insert_entries(&tx, &to_insert, scan_id)?;
         }
-        tx.execute(
-            "UPDATE entries SET scan_id=?2 WHERE parent=?1 AND scan_id<>?2",
-            params![directory, scan_id],
-        )?;
         tx.commit()?;
         Ok((old_count, old_dirs))
     }
@@ -827,6 +820,14 @@ impl FileIndex {
         Ok((old_count as usize, old_dirs as usize))
     }
 
+    /// 重扫一棵子树：按目录流式写差量，结束后只清理该子树中的失效行。
+    ///
+    /// 每枚举完一个目录就在锁内复查扫描代次/取消标志，并用
+    /// [`Self::apply_rescan_delta`] 只写该目录直接子项的差异；不再攒整棵子树、
+    /// 也不再整棵先删后插。子树根自己的行不存在时插入，存在且各字段相同就不写。
+    /// 失败目录的行保留；排除路径与 reparse point 根仍交给 `remove_subtree`。
+    /// 返回值仍是与改造前相同口径的“本次枚举到的新增/有效行数”（成功完成目录的
+    /// 直接子项行 + 子树根行，减去失败目录自身的行）。
     pub fn rescan_tree(&self, path: &str) -> Result<usize, IndexError> {
         let root_path = expand_path(path);
         if self.shared.is_path_excluded(&root_path) || !Path::new(&root_path).is_dir() {
@@ -874,9 +875,9 @@ impl FileIndex {
             }
         }
 
-        let mut new_rows: Vec<EntryRow> = Vec::new();
         let mut failed_dirs: Vec<String> = Vec::new();
         let mut errors_found: i64 = 0;
+        let mut enumerated_rows: i64 = 0;
         let mut stack = vec![root_path.clone()];
         while let Some(directory) = stack.pop() {
             if self.shared.is_excluded_path(&path_key(&directory)) {
@@ -894,90 +895,100 @@ impl FileIndex {
                 failed_dirs.push(directory);
                 continue;
             }
-            new_rows.extend(collected.rows);
-            stack.extend(collected.subdirs);
+
+            let mut state = self.shared.lock_state();
+            if state.conn.is_none() {
+                return Err(IndexError::Closed);
+            }
+            if state.latest_scan_id != scan_id || stop.load(Ordering::SeqCst) {
+                return Err(IndexError::Rescan {
+                    path: root_path.clone(),
+                    message: "目录枚举未完成或已取消，已保留未处理部分旧索引".to_string(),
+                });
+            }
+            let new_count = collected.rows.len() as i64;
+            let new_dirs = collected.dirs_inc;
+            let (root_entries_delta, root_dirs_delta, old_count, old_dirs) = {
+                let conn = state.conn.as_ref().expect("连接已检查");
+                let (root_entries_delta, root_dirs_delta) = if directory == root_path
+                    && let Some(row) = root_row.as_ref()
+                {
+                    apply_root_row_delta(conn, row, scan_id).map_err(sqlite_error)?
+                } else {
+                    (0, 0)
+                };
+                let (old_count, old_dirs) =
+                    Self::apply_rescan_delta(conn, &directory, &collected.rows, scan_id)
+                        .map_err(sqlite_error)?;
+                (root_entries_delta, root_dirs_delta, old_count, old_dirs)
+            };
+            state.counts.entries =
+                (state.counts.entries + root_entries_delta + new_count - old_count).max(0);
+            state.counts.dirs = (state.counts.dirs + root_dirs_delta + new_dirs - old_dirs).max(0);
+            state.counts.files = (state.counts.files
+                + (root_entries_delta - root_dirs_delta)
+                + (new_count - new_dirs)
+                - (old_count - old_dirs))
+                .max(0);
+            enumerated_rows += new_count;
+            let subdirs = collected.subdirs;
+            drop(state);
+            stack.extend(subdirs);
         }
 
-        if !failed_dirs.is_empty() {
-            new_rows.retain(|row| {
-                !failed_dirs
-                    .iter()
-                    .any(|failed| path_under(&row.path, failed))
-            });
-        }
-        let mut all_new: Vec<EntryRow> = Vec::new();
-        if let Some(row) = root_row {
-            all_new.push(row);
-        }
-        all_new.extend(new_rows);
-
-        let (directory, prefix, upper) = subtree_bounds(&root_path);
-        let failed_exists = "EXISTS (SELECT 1 FROM failed_subtree f \
-WHERE entries.path = f.dir \
-OR (entries.path >= f.prefix AND entries.path < f.upper))";
+        let (directory, _, upper) = subtree_bounds(&root_path);
+        let invalid = match collect_invalid_paths(
+            &self.shared,
+            Some((directory.as_str(), upper.as_str())),
+            Some(&directory),
+            scan_id,
+            &stop,
+        )? {
+            Some(paths) => paths,
+            None => {
+                return Err(IndexError::Rescan {
+                    path: root_path,
+                    message: "目录枚举未完成或已取消，已保留未处理部分旧索引".to_string(),
+                });
+            }
+        };
+        let deleted_count = invalid.len() as i64;
+        let deleted_dirs = invalid.iter().filter(|(_, is_dir)| *is_dir).count() as i64;
         let mut state = self.shared.lock_state();
         if state.conn.is_none() {
             return Err(IndexError::Closed);
         }
         if state.latest_scan_id != scan_id || stop.load(Ordering::SeqCst) {
             return Err(IndexError::Rescan {
-                path: root_path.clone(),
-                message: "目录枚举未完成或已取消，已保留旧索引".to_string(),
+                path: root_path,
+                message: "目录枚举未完成或已取消，已保留未处理部分旧索引".to_string(),
             });
         }
-        let conn = state.conn.as_ref().expect("连接已检查");
-        let totals_sql = format!(
-            "SELECT COUNT(*), \
-COALESCE(SUM(CASE WHEN is_dir=1 THEN 1 ELSE 0 END), 0), \
-COALESCE(SUM(CASE WHEN {failed_exists} THEN 1 ELSE 0 END), 0), \
-COALESCE(SUM(CASE WHEN is_dir=1 AND {failed_exists} THEN 1 ELSE 0 END), 0) \
-FROM entries WHERE path = ?1 OR (path >= ?2 AND path < ?3)"
-        );
-        let (old_count, old_dirs, preserved_count, preserved_dirs) = {
+        if !invalid.is_empty() {
+            let conn = state.conn.as_ref().expect("连接已检查");
             let tx = conn.unchecked_transaction().map_err(sqlite_error)?;
-            set_failed_subtrees(&tx, &failed_dirs).map_err(sqlite_error)?;
-            let totals = tx
-                .query_row(&totals_sql, params![directory, prefix, upper], |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, i64>(2)?,
-                        row.get::<_, i64>(3)?,
-                    ))
-                })
-                .map_err(sqlite_error)?;
-            if failed_dirs.is_empty() {
-                tx.execute(
-                    "DELETE FROM entries WHERE path = ?1 OR (path >= ?2 AND path < ?3)",
-                    params![directory, prefix, upper],
-                )
-                .map_err(sqlite_error)?;
-            } else {
-                let delete_sql = format!(
-                    "DELETE FROM entries WHERE (path = ?1 OR (path >= ?2 AND path < ?3)) AND NOT {failed_exists}"
-                );
-                tx.execute(&delete_sql, params![directory, prefix, upper])
+            for (invalid_path, _) in &invalid {
+                tx.execute("DELETE FROM entries WHERE path=?1", params![invalid_path])
                     .map_err(sqlite_error)?;
             }
-            if !all_new.is_empty() {
-                insert_entries(&tx, &all_new, scan_id).map_err(sqlite_error)?;
-            }
             tx.commit().map_err(sqlite_error)?;
-            totals
-        };
-        let deleted_count = old_count - preserved_count;
-        let deleted_dirs = old_dirs - preserved_dirs;
-        let inserted_count = all_new.len() as i64;
-        let inserted_dirs = all_new.iter().filter(|row| row.is_dir != 0).count() as i64;
-        state.counts.entries = (state.counts.entries + inserted_count - deleted_count).max(0);
-        state.counts.dirs = (state.counts.dirs + inserted_dirs - deleted_dirs).max(0);
-        state.counts.files = (state.counts.files + (inserted_count - inserted_dirs)
-            - (deleted_count - deleted_dirs))
-            .max(0);
+        }
+        state.counts.entries = (state.counts.entries - deleted_count).max(0);
+        state.counts.dirs = (state.counts.dirs - deleted_dirs).max(0);
+        state.counts.files = (state.counts.files - (deleted_count - deleted_dirs)).max(0);
         if !failed_dirs.is_empty() || errors_found > 0 {
             state.errors += errors_found.max(1);
         }
-        Ok(inserted_count as usize)
+        drop(state);
+        if deleted_count > 0 {
+            crate::logging::info(&format!(
+                "索引清理：子树 {} 删除 {deleted_count} 条失效行（其中目录 {deleted_dirs} 个）",
+                root_path
+            ));
+        }
+        let inserted_count =
+            enumerated_rows + i64::from(root_row.is_some()) - failed_dirs.len() as i64;
+        Ok(inserted_count.max(0) as usize)
     }
 
     pub fn search(&self, terms: &[String], limit: usize) -> Vec<FileHit> {
@@ -1114,7 +1125,6 @@ fn create_schema(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(CREATE_BUCKET_NAME_INDEX_SQL)?;
     conn.execute_batch(CREATE_PARENT_INDEX_SQL)?;
     conn.execute_batch(CREATE_META_SQL)?;
-    conn.execute_batch(CREATE_FAILED_SUBTREE_SQL)?;
     Ok(())
 }
 
@@ -1147,18 +1157,172 @@ FROM entries",
     Ok(())
 }
 
-fn set_failed_subtrees(conn: &Connection, failed_dirs: &[String]) -> rusqlite::Result<()> {
-    conn.execute("DELETE FROM failed_subtree", [])?;
-    if failed_dirs.is_empty() {
-        return Ok(());
+/// 按 path 顺序分批扫描 `entries`，找出父目录不存在的失效行。
+///
+/// 用法：`range` 为 `None` 时扫描全表（全量扫描收尾）；为 `Some((lower, upper))`
+/// 时只扫描 `path >= lower && path < upper`（子树重扫收尾），并把 `extra_root`
+/// 当作有效的顶层目录。`shared.roots` 中的配置根目录始终视为有效父目录。
+///
+/// 每批在短锁内查询 20000 行，锁外推进“当前仍有效的目录”栈，避免长时间持有状态锁。
+/// 栈顶保留尚未越过上界（`目录\` + U+10FFFF）的目录；由于目录路径不带结尾反斜杠，
+/// 同父目录下的 `dir.txt` 这类以目录名为前缀的兄弟文件会排在 `dir\...` 之前且仍在
+/// 目录上界内，所以出栈只看是否越过上界。判断某行父目录是否有效时必须在当前栈中
+/// 查找（而不是只看栈顶）：上述兄弟文件的父目录是栈中更上层的目录。
+/// 扫描代次变化或取消时返回 `Ok(None)`，由调用方放弃清理。
+fn collect_invalid_paths(
+    shared: &Shared,
+    range: Option<(&str, &str)>,
+    extra_root: Option<&str>,
+    scan_id: i64,
+    stop: &AtomicBool,
+) -> Result<Option<Vec<(String, bool)>>, IndexError> {
+    const BATCH_SIZE: i64 = 20_000;
+    let mut base_roots: HashSet<&str> = shared.roots.iter().map(String::as_str).collect();
+    if let Some(root) = extra_root {
+        base_roots.insert(root);
     }
-    let mut statement =
-        conn.prepare("INSERT INTO failed_subtree (dir, prefix, upper) VALUES (?1, ?2, ?3)")?;
-    for directory in failed_dirs {
-        let (dir, prefix, upper) = subtree_bounds(directory);
-        statement.execute(params![dir, prefix, upper])?;
+
+    let mut stack: Vec<(String, String)> = Vec::new();
+    let mut cursor = String::new();
+    let mut invalid: Vec<(String, bool)> = Vec::new();
+    loop {
+        let batch: Vec<(String, String, bool)> = {
+            let state = shared.lock_state();
+            if state.latest_scan_id != scan_id || stop.load(Ordering::SeqCst) {
+                return Ok(None);
+            }
+            let Some(conn) = state.conn.as_ref() else {
+                return Err(IndexError::Closed);
+            };
+            match range {
+                Some((lower, upper)) => {
+                    let mut statement = conn
+                        .prepare(
+                            "SELECT path, parent, is_dir FROM entries \
+                             WHERE path >= ?1 AND path < ?2 AND path > ?3 \
+                             ORDER BY path LIMIT ?4",
+                        )
+                        .map_err(sqlite_error)?;
+                    let rows = statement
+                        .query_map(params![lower, upper, cursor, BATCH_SIZE], |row| {
+                            Ok((
+                                row.get::<_, String>(0)?,
+                                row.get::<_, String>(1)?,
+                                row.get::<_, i64>(2)? != 0,
+                            ))
+                        })
+                        .map_err(sqlite_error)?;
+                    rows.collect::<rusqlite::Result<Vec<_>>>()
+                        .map_err(sqlite_error)?
+                }
+                None => {
+                    let mut statement = conn
+                        .prepare(
+                            "SELECT path, parent, is_dir FROM entries \
+                             WHERE path > ?1 ORDER BY path LIMIT ?2",
+                        )
+                        .map_err(sqlite_error)?;
+                    let rows = statement
+                        .query_map(params![cursor, BATCH_SIZE], |row| {
+                            Ok((
+                                row.get::<_, String>(0)?,
+                                row.get::<_, String>(1)?,
+                                row.get::<_, i64>(2)? != 0,
+                            ))
+                        })
+                        .map_err(sqlite_error)?;
+                    rows.collect::<rusqlite::Result<Vec<_>>>()
+                        .map_err(sqlite_error)?
+                }
+            }
+        };
+        if batch.is_empty() {
+            break;
+        }
+        for (path, parent, is_dir) in batch {
+            cursor.clone_from(&path);
+            while let Some((_, upper)) = stack.last() {
+                if path.as_str() >= upper.as_str() {
+                    stack.pop();
+                } else {
+                    break;
+                }
+            }
+            let is_scope_root = extra_root.is_some_and(|root| path == root);
+            let parent_valid = is_scope_root
+                || base_roots.contains(parent.as_str())
+                || stack
+                    .iter()
+                    .rev()
+                    .any(|(directory, _)| directory.as_str() == parent.as_str());
+            if parent_valid {
+                if is_dir {
+                    let (_, _, upper) = subtree_bounds(&path);
+                    stack.push((path, upper));
+                }
+            } else {
+                invalid.push((path, is_dir));
+            }
+        }
     }
-    Ok(())
+    Ok(Some(invalid))
+}
+
+/// 只为子树根自己的行写差异：不存在则插入，存在且各字段相同则不写，
+/// 不同则原地更新（不补盖 `scan_id`）。返回 `(entries 增量, dirs 增量)`。
+fn apply_root_row_delta(
+    conn: &Connection,
+    row: &EntryRow,
+    scan_id: i64,
+) -> rusqlite::Result<(i64, i64)> {
+    let tx = conn.unchecked_transaction()?;
+    let existing = tx
+        .query_row(
+            "SELECT name, parent, is_dir, bucket, name_cf FROM entries WHERE path=?1",
+            params![row.path],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            },
+        )
+        .optional()?;
+    let delta = match existing {
+        None => {
+            insert_entries(&tx, std::slice::from_ref(row), scan_id)?;
+            (1, i64::from(row.is_dir != 0))
+        }
+        Some((name, parent, is_dir, bucket, name_cf))
+            if name == row.name
+                && parent == row.parent
+                && is_dir == row.is_dir
+                && bucket == row.bucket
+                && name_cf == row.name_cf =>
+        {
+            (0, 0)
+        }
+        Some((_, _, is_dir, _, _)) => {
+            tx.execute(
+                "UPDATE entries SET name=?1, parent=?2, is_dir=?3, bucket=?4, name_cf=?5 \
+                 WHERE path=?6",
+                params![
+                    row.name,
+                    row.parent,
+                    row.is_dir,
+                    row.bucket,
+                    row.name_cf,
+                    row.path
+                ],
+            )?;
+            (0, i64::from(row.is_dir != 0) - i64::from(is_dir != 0))
+        }
+    };
+    tx.commit()?;
+    Ok(delta)
 }
 
 fn insert_entries(conn: &Connection, rows: &[EntryRow], scan_id: i64) -> rusqlite::Result<()> {
@@ -1180,44 +1344,62 @@ VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
     Ok(())
 }
 
-fn write_batch(conn: &Connection, rows: &[EntryRow], scan_id: i64) -> rusqlite::Result<()> {
-    let tx = conn.unchecked_transaction()?;
-    insert_entries(&tx, rows, scan_id)?;
-    tx.commit()
-}
-
+/// 全量扫描收尾：按“父目录必须存在（或是配置根目录）”清理失效行，再写 meta。
+///
+/// 清理读取在锁外分批进行；删除与 meta 更新在一个短事务里完成，随后在同一个
+/// 状态锁临界区内刷新 `state.counts`。扫描代次变化或取消时返回 `Ok(None)`。
 fn finish_full_scan(
-    conn: &Connection,
+    shared: &Shared,
     scan_id: i64,
     failed_dirs: &[String],
     errors: i64,
-) -> rusqlite::Result<String> {
-    let tx = conn.unchecked_transaction()?;
-    set_failed_subtrees(&tx, failed_dirs)?;
-    if failed_dirs.is_empty() {
-        tx.execute("DELETE FROM entries WHERE scan_id < ?1", params![scan_id])?;
-    } else {
-        tx.execute(
-            "DELETE FROM entries WHERE scan_id < ?1 AND NOT EXISTS (\
-SELECT 1 FROM failed_subtree f \
-WHERE entries.path = f.dir \
-OR (entries.path >= f.prefix AND entries.path < f.upper))",
-            params![scan_id],
-        )?;
-    }
+    stop: &AtomicBool,
+) -> Result<Option<String>, IndexError> {
+    let Some(invalid) = collect_invalid_paths(shared, None, None, scan_id, stop)? else {
+        return Ok(None);
+    };
+    let deleted_count = invalid.len() as i64;
+    let deleted_dirs = invalid.iter().filter(|(_, is_dir)| *is_dir).count() as i64;
     let finished = local_iso_now();
-    for (key, value) in [
-        ("last_scan_iso", finished.clone()),
-        ("last_errors", errors.to_string()),
-        ("last_scan_errors", failed_dirs.len().to_string()),
-    ] {
-        tx.execute(
-            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
-            params![key, value],
-        )?;
+    {
+        let mut state = shared.lock_state();
+        if state.conn.is_none() {
+            return Err(IndexError::Closed);
+        }
+        if state.latest_scan_id != scan_id || stop.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        {
+            let conn = state.conn.as_ref().expect("连接已检查");
+            let tx = conn.unchecked_transaction().map_err(sqlite_error)?;
+            for (path, _) in &invalid {
+                tx.execute("DELETE FROM entries WHERE path=?1", params![path])
+                    .map_err(sqlite_error)?;
+            }
+            for (key, value) in [
+                ("last_scan_iso", finished.clone()),
+                ("last_errors", errors.to_string()),
+                ("last_scan_errors", failed_dirs.len().to_string()),
+            ] {
+                tx.execute(
+                    "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+                    params![key, value],
+                )
+                .map_err(sqlite_error)?;
+            }
+            tx.commit().map_err(sqlite_error)?;
+        }
+        state.errors = errors;
+        state.last_scan_errors = failed_dirs.len() as i64;
+        state.last_scan_iso = Some(finished.clone());
+        refresh_counts_locked(&mut state).map_err(sqlite_error)?;
     }
-    tx.commit()?;
-    Ok(finished)
+    if deleted_count > 0 {
+        crate::logging::info(&format!(
+            "索引清理：全量扫描删除 {deleted_count} 条失效行（其中目录 {deleted_dirs} 个）"
+        ));
+    }
+    Ok(Some(finished))
 }
 
 struct Collected {
@@ -1412,10 +1594,7 @@ fn scan_worker(
             cancelled = true;
             break;
         }
-        if !collected.completed {
-            failed_dirs.push(directory);
-        }
-        if collected.completed && !collected.rows.is_empty() {
+        if collected.completed {
             let mut state = shared.lock_state();
             let allowed = state.conn.as_ref().is_some() && scan_id == state.latest_scan_id;
             if !allowed {
@@ -1423,7 +1602,7 @@ fn scan_worker(
                 break;
             }
             let conn = state.conn.as_ref().expect("连接已检查");
-            if write_batch(conn, &collected.rows, scan_id).is_err() {
+            if FileIndex::apply_rescan_delta(conn, &directory, &collected.rows, scan_id).is_err() {
                 return Err(errors);
             }
             state.errors = errors;
@@ -1432,7 +1611,8 @@ fn scan_worker(
                 dirs: dirs_count,
                 files: files_count,
             };
-        } else if !collected.completed {
+        } else {
+            failed_dirs.push(directory);
             let mut state = shared.lock_state();
             if scan_id == state.latest_scan_id {
                 state.errors = errors;
@@ -1452,34 +1632,32 @@ fn scan_worker(
         cancelled = true;
     }
 
-    let finished_iso = {
+    let can_finish = {
         let mut state = shared.lock_state();
         let latest = scan_id == state.latest_scan_id;
         if latest {
             state.errors = errors;
         }
-        let can_finish =
-            state.conn.is_some() && !cancelled && !stop.load(Ordering::SeqCst) && latest;
-        if can_finish {
-            let finished = {
-                let conn = state.conn.as_ref().expect("连接已检查");
-                match finish_full_scan(conn, scan_id, &failed_dirs, errors) {
-                    Ok(finished) => finished,
-                    Err(_) => return Err(errors),
+        state.conn.is_some() && !cancelled && !stop.load(Ordering::SeqCst) && latest
+    };
+    let finished_iso = if can_finish {
+        match finish_full_scan(shared, scan_id, &failed_dirs, errors, stop) {
+            Ok(Some(finished)) => Some(finished),
+            Ok(None) => {
+                let mut state = shared.lock_state();
+                if state.conn.is_some() && refresh_counts_locked(&mut state).is_err() {
+                    return Err(errors);
                 }
-            };
-            state.last_scan_errors = failed_dirs.len() as i64;
-            state.last_scan_iso = Some(finished.clone());
-            if refresh_counts_locked(&mut state).is_err() {
-                return Err(errors);
+                None
             }
-            Some(finished)
-        } else {
-            if state.conn.is_some() && refresh_counts_locked(&mut state).is_err() {
-                return Err(errors);
-            }
-            None
+            Err(_) => return Err(errors),
         }
+    } else {
+        let mut state = shared.lock_state();
+        if state.conn.is_some() && refresh_counts_locked(&mut state).is_err() {
+            return Err(errors);
+        }
+        None
     };
 
     if finished_iso.is_some()
