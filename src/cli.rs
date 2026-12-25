@@ -68,6 +68,11 @@ pub trait CliOps {
     fn show_startup_error(&mut self, text: &str);
     /// 等待 `restart` 轮询间隔。
     fn sleep(&mut self, duration: Duration);
+
+    /// 自建索引状态文字（`status` 命令附加输出）；测试替身默认不提供。
+    fn index_status_line(&mut self) -> Option<String> {
+        None
+    }
 }
 
 /// 真实副作用实现。
@@ -164,6 +169,18 @@ impl CliOps for RealCliOps {
 
     fn sleep(&mut self, duration: Duration) {
         std::thread::sleep(duration);
+    }
+
+    fn index_status_line(&mut self) -> Option<String> {
+        let config = config::Config::load();
+        let configured = !config.file_search.builtin.roots.is_empty();
+        let mode = crate::app::normalize_file_search_mode(&config.file_search.mode).to_string();
+        let available = mode == "auto"
+            && configured
+            && crate::everything::EverythingClient::new().is_available();
+        Some(crate::app::index_status_text_for(
+            &mode, configured, available, None,
+        ))
     }
 }
 
@@ -474,6 +491,9 @@ fn execute(
         Command::Status => {
             if ops.find_control().is_some() {
                 let _ = writeln!(out, "oh-my-listary 正在运行");
+                if let Some(line) = ops.index_status_line() {
+                    let _ = writeln!(out, "{line}");
+                }
                 0
             } else {
                 let _ = writeln!(out, "oh-my-listary 未在运行");

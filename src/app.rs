@@ -39,7 +39,7 @@ use crate::ui::Palette;
 use crate::ui::settings::{SettingsDialog, SettingsHooks};
 use crate::win::dpi;
 use crate::win::error::WinError;
-use crate::win::msg;
+use crate::win::msg::{self, WM_APP_INDEX_SWITCHED};
 
 const TRAY_TOOLTIP: &str = "oh-my-listary";
 const TRAY_RETRY_DELAYS: [Duration; 3] = [
@@ -235,6 +235,34 @@ pub fn index_status_text(status: Option<&ServiceStatus>) -> String {
             }
         }
     }
+}
+
+/// 按模式、配置与 Everything 可用性区分的索引状态文字（供设置窗口与 CLI 使用）。
+/// `status` 为 `None` 时按模式与 Everything 可用性推断（CLI 无法直接读取运行中服务的状态）。
+pub fn index_status_text_for(
+    mode: &str,
+    configured: bool,
+    everything_available: bool,
+    status: Option<&ServiceStatus>,
+) -> String {
+    if !configured {
+        return "未配置".to_string();
+    }
+    let mode = normalize_file_search_mode(mode);
+    let active = match status {
+        Some(status) => status.active || status.scanning,
+        None => mode != "everything" && (mode == "builtin" || !everything_available),
+    };
+    if active {
+        return "自建索引启用中".to_string();
+    }
+    if mode == "everything" {
+        return "自建索引已停用（仅使用 Everything）".to_string();
+    }
+    if everything_available {
+        return "自建索引已停用（Everything 可用）".to_string();
+    }
+    "自建索引未启用".to_string()
 }
 
 fn plain_item(cmd: TrayCommand, label: &str, checked: bool) -> TrayMenuItem {
@@ -1410,13 +1438,30 @@ fn settings_hooks(control_hwnd: isize) -> SettingsHooks {
             rebuild_index(&cell)
         })),
         index_status: Arc::new(move || {
-            let status = msg::state_cell::<ControlState>(status_hwnd)
-                .and_then(|cell| {
-                    cell.try_with(|state| state.runtime.index_service.clone())
-                        .flatten()
+            let Some(cell) = msg::state_cell::<ControlState>(status_hwnd) else {
+                return "未配置".to_string();
+            };
+            let (service, configured, mode) = cell
+                .try_with(|state| {
+                    (
+                        state.runtime.index_service.clone(),
+                        !state.config.file_search.builtin.roots.is_empty(),
+                        normalize_file_search_mode(&state.config.file_search.mode).to_string(),
+                    )
                 })
-                .and_then(|service| tray_status(Some(&service)));
-            index_status_text(status.as_ref())
+                .unwrap_or((None, false, "auto".to_string()));
+            if !configured {
+                return index_status_text_for(&mode, false, false, None);
+            }
+            let status = service
+                .as_ref()
+                .and_then(|service| tray_status(Some(service)));
+            let available = if mode == "auto" {
+                everything_available()
+            } else {
+                false
+            };
+            index_status_text_for(&mode, configured, available, status.as_ref())
         }),
     }
 }
@@ -1585,6 +1630,10 @@ fn handle_control_message(
                 TrayEvent::ContextMenu => open_tray_menu(cell, control_hwnd),
                 TrayEvent::Other => {}
             }
+            0
+        }
+        WM_APP_INDEX_SWITCHED => {
+            refresh_tray_tip(cell);
             0
         }
         WM_APP_PROBE_RESULT => {
