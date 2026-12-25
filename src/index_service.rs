@@ -43,6 +43,9 @@ const MAX_CONSECUTIVE_BATCH_FAILURES: u32 = 3;
 const SCAN_START_RETRY_BACKOFF: Duration = Duration::from_secs(10);
 /// 全量扫描启动失败日志的节流间隔：第 1 次失败和之后每第 6 次失败各写一条。
 const SCAN_START_FAILURE_LOG_EVERY: u32 = 6;
+
+/// 扫描请求连续得不到满足时，重试退避逐次翻倍的上限（10 秒起翻 6 次 = 640 秒，封顶 10 分钟）。
+const SCAN_RETRY_BACKOFF_MAX: Duration = Duration::from_secs(600);
 const SCAN_WAIT_TIMEOUT: Duration = Duration::from_secs(1);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 /// 在途打开被停止/重配操作作废时返回的错误。
@@ -144,6 +147,9 @@ struct State {
     scan_start_retry_backoff: Duration,
     /// 连续启动全量扫描失败次数；成功启动后清零，用于节流失败日志。
     scan_start_failures: u32,
+    /// 扫描请求连续得不到满足的次数（启动失败、扫描没跑完都算），成功完成一次才清零。
+    /// 退避时长随它翻倍：索引库持续出错时不会固定每 10 秒扫一遍盘。
+    scan_retry_streak: u32,
     watch_errors: i64,
     maintenance_errors: i64,
     /// 服务层调用 `FileIndex::run_maintenance` 的次数（仅供测试统计批提交）。
@@ -236,6 +242,15 @@ impl Round {
     fn is_live_now(&self, inner: &Arc<Inner>) -> bool {
         self.is_live(&inner.lock_state())
     }
+}
+
+/// 扫描请求连续第 `streak` 次得不到满足时的重试退避：基数逐次翻倍，封顶 [`SCAN_RETRY_BACKOFF_MAX`]。
+/// `streak` 为 0 时按 1 计。
+fn scan_retry_backoff(base: Duration, streak: u32) -> Duration {
+    let doublings = streak.max(1).saturating_sub(1).min(16);
+    base.checked_mul(1_u32 << doublings)
+        .unwrap_or(SCAN_RETRY_BACKOFF_MAX)
+        .min(SCAN_RETRY_BACKOFF_MAX)
 }
 
 /// 取一个新扫描请求序号；调用方必须持有状态锁。
@@ -358,6 +373,7 @@ fn deactivate_locked(state: &mut State) {
     state.full_scan_request = None;
     state.scan_start_retry_at = None;
     state.scan_start_failures = 0;
+    state.scan_retry_streak = 0;
     // 重新启用时会强制全量扫描，限频、重试与延后状态不再需要。
     state.retry_counts.clear();
     state.root_retry_counts.clear();
@@ -388,6 +404,7 @@ impl IndexService {
             scan_start_retry_at: None,
             scan_start_retry_backoff: SCAN_START_RETRY_BACKOFF,
             scan_start_failures: 0,
+            scan_retry_streak: 0,
             watch_errors: 0,
             maintenance_errors: 0,
             maintenance_batches: 0,
@@ -797,6 +814,7 @@ impl IndexService {
             state.force_full_scan = true;
             state.scan_start_retry_at = None;
             state.scan_start_failures = 0;
+            state.scan_retry_streak = 0;
             state.retry_counts.clear();
             state.root_retry_counts.clear();
             state.last_rescan_success.clear();
@@ -840,6 +858,7 @@ impl IndexService {
             state.full_scan_request = None;
             state.scan_start_retry_at = None;
             state.scan_start_failures = 0;
+            state.scan_retry_streak = 0;
             state.started = false;
             state.index = None;
             state.stopping = false;
@@ -941,6 +960,7 @@ impl IndexService {
             state.full_scan_request = None;
             state.scan_start_retry_at = None;
             state.scan_start_failures = 0;
+            state.scan_retry_streak = 0;
             state.pending_post_scan_rescans.clear();
             state.consecutive_batch_failures = 0;
         }
@@ -1205,7 +1225,9 @@ fn ensure_initial_scan_for(inner: &Arc<Inner>, handle: &Arc<IndexHandle>, genera
             if state.generation == generation && !state.stopping {
                 state.force_full_scan = true;
                 state.scan_start_failures = state.scan_start_failures.saturating_add(1);
-                let backoff = state.scan_start_retry_backoff;
+                state.scan_retry_streak = state.scan_retry_streak.saturating_add(1);
+                let backoff =
+                    scan_retry_backoff(state.scan_start_retry_backoff, state.scan_retry_streak);
                 state.scan_start_retry_at = Some(Instant::now() + backoff);
                 let failures = state.scan_start_failures;
                 if failures == 1 || failures.is_multiple_of(SCAN_START_FAILURE_LOG_EVERY) {
@@ -1375,6 +1397,8 @@ fn reconcile_full_scan_request(inner: &Arc<Inner>, handle: &Arc<IndexHandle>, ge
         // 扫描已经结束却没有成功完成（出错，或被取代后没有后继）：标志保留，之后由
         // `ensure_initial_scan_for` 重新启动。重试同样要退避——否则索引库持续出错时，
         // 每一轮维护都会重新扫一遍盘。`scan_start_retry_at` 在各重置点清空，扫描成功启动时也清空。
+        // 退避随连续次数翻倍（`scan_retry_streak`，成功完成才清零），持续出错时最长 10 分钟一次。
+        let mut retry_log: Option<(u32, Duration)> = None;
         let mut state = inner.lock_state();
         if state.generation == generation
             && state.scan_start_retry_at.is_none()
@@ -1383,8 +1407,19 @@ fn reconcile_full_scan_request(inner: &Arc<Inner>, handle: &Arc<IndexHandle>, ge
                 .as_ref()
                 .is_some_and(|current| current.seq == request.seq)
         {
-            let backoff = state.scan_start_retry_backoff;
+            state.scan_retry_streak = state.scan_retry_streak.saturating_add(1);
+            let streak = state.scan_retry_streak;
+            let backoff = scan_retry_backoff(state.scan_start_retry_backoff, streak);
+            if streak == 1 || streak.is_multiple_of(SCAN_START_FAILURE_LOG_EVERY) {
+                retry_log = Some((streak, backoff));
+            }
             state.scan_start_retry_at = Some(Instant::now() + backoff);
+        }
+        if let Some((streak, backoff)) = retry_log {
+            crate::logging::warn(&format!(
+                "全量扫描没有成功完成，{} 秒后重试（连续第 {streak} 次）",
+                backoff.as_secs()
+            ));
         }
         return;
     }
@@ -1408,6 +1443,7 @@ fn reconcile_full_scan_request(inner: &Arc<Inner>, handle: &Arc<IndexHandle>, ge
     {
         return;
     }
+    state.scan_retry_streak = 0;
     state.force_full_scan = false;
     state.retry_full_scan_after_discard = false;
     state.full_scan_request = None;
@@ -2648,4 +2684,35 @@ fn expand_path(path: &str) -> String {
 
 fn path_key(path: &str) -> String {
     expand_path(path).replace('/', "\\").to_lowercase()
+}
+
+#[cfg(test)]
+mod scan_retry_tests {
+    use super::{SCAN_RETRY_BACKOFF_MAX, scan_retry_backoff};
+    use std::time::Duration;
+
+    #[test]
+    fn backoff_doubles_then_caps() {
+        let base = Duration::from_secs(10);
+        let expected = [10, 10, 20, 40, 80, 160, 320, 600, 600];
+        for (streak, seconds) in expected.into_iter().enumerate() {
+            assert_eq!(
+                scan_retry_backoff(base, streak as u32),
+                Duration::from_secs(seconds),
+                "streak={streak}"
+            );
+        }
+        assert_eq!(scan_retry_backoff(base, u32::MAX), SCAN_RETRY_BACKOFF_MAX);
+    }
+
+    #[test]
+    fn backoff_keeps_sub_second_base() {
+        let base = Duration::from_millis(200);
+        assert_eq!(scan_retry_backoff(base, 1), Duration::from_millis(200));
+        assert_eq!(scan_retry_backoff(base, 3), Duration::from_millis(800));
+        assert_eq!(
+            scan_retry_backoff(Duration::from_secs(1200), 1),
+            SCAN_RETRY_BACKOFF_MAX
+        );
+    }
 }
