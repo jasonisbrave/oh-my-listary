@@ -33,6 +33,11 @@ const DEFAULT_CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
 const SCAN_FLUSH_ROWS: usize = 50_000;
 /// 全量扫描/子树重扫攒批提交时，待写缓冲内的目录数阈值（单位：目录个数）。
 const SCAN_FLUSH_DIRS: usize = 256;
+/// 批量维护锁外准备阶段累计的行数阈值（单位：`EntryRow` 行数，含子树根行）。
+///
+/// 超过该值就先按一个事务写完已准备的部分，再继续准备剩余操作，避免一次批处理
+/// 把整个大目录树的枚举结果长期留在内存里；常规批量仍是一轮一个事务。
+const MAINTENANCE_PREPARE_ROWS: usize = 500_000;
 /// Windows `FILE_ATTRIBUTE_REPARSE_POINT`。
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 /// Windows `DRIVE_FIXED`。
@@ -1114,13 +1119,20 @@ impl FileIndex {
         Ok(inserted_count.max(0) as usize)
     }
 
-    /// 在一个写事务内批量执行维护操作，全部成功才提交；任一操作取消则整批回滚。
+    /// 批量执行维护操作：文件系统枚举在状态锁外完成，锁内只读旧行、写差异并提交。
     ///
     /// - `ops` 为空时直接返回，不开事务、不写库；
-    /// - 批处理期间持有状态锁（包括文件系统枚举），搜索等读请求会等待到提交或回滚之后；
-    ///   每个操作的枚举量有上界（`RescanTree` 超过 [`BATCH_TREE_DIR_LIMIT`] 个目录即延期）；
+    /// - 所有文件系统访问（`Path::is_dir`、`collect_directory`、子树遍历、`symlink_metadata`）
+    ///   都在状态锁外完成，搜索等读请求只在写事务期间等待；锁内只读旧行、写差异、提交；
+    /// - 常规情况下整批一个事务；准备阶段累计行数达到 [`MAINTENANCE_PREPARE_ROWS`] 时，
+    ///   先把已准备的部分按锁内流程写完提交，再继续准备剩下的操作（极端大的批退化成少数
+    ///   几个事务）；`RescanTree` 的准备量仍受 [`BATCH_TREE_DIR_LIMIT`] 个目录约束；
     /// - 成功操作进入 `done`（顺序与入参一致），枚举失败的进 `failed` 且行保持原样，
-    ///   超限子树进 `deferred` 且本次不改它的行。
+    ///   超限子树进 `deferred` 且本次不改它的行；
+    /// - 取消语义：准备阶段遇到 `stop` 置位立即返回取消错误（未达到行数上限时一行都没写；
+    ///   已因行数上限提交的批次保留）；锁内复查到 `stop` 或扫描号变化时当前批次整批回滚；
+    /// - 准备与写库之间到达的文件系统变更由目录监听触发的下一批维护补上，和
+    ///   [`FileIndex::rescan_dir`] 把枚举放在锁外的论证一样。
     pub fn run_maintenance(&self, ops: &[MaintOp]) -> Result<MaintOutcome, IndexError> {
         let mut outcome = MaintOutcome::default();
         if ops.is_empty() {
@@ -1134,9 +1146,89 @@ impl FileIndex {
             (state.latest_scan_id, Arc::clone(&state.stop))
         };
 
+        let mut prepared: Vec<PreparedOp> = Vec::with_capacity(ops.len());
+        let mut prepared_rows: usize = 0;
+        for op in ops {
+            if stop.load(Ordering::SeqCst) {
+                return Err(batch_cancelled(maint_op_path(op)));
+            }
+            let item = self.prepare_maint_op(op, &stop)?;
+            prepared_rows += item.prepared_rows();
+            prepared.push(item);
+            if prepared_rows >= MAINTENANCE_PREPARE_ROWS {
+                self.write_prepared_ops(scan_id, &stop, &mut prepared, &mut outcome)?;
+                prepared_rows = 0;
+            }
+        }
+        self.write_prepared_ops(scan_id, &stop, &mut prepared, &mut outcome)?;
+        Ok(outcome)
+    }
+
+    /// 锁外准备一个维护操作：完成它需要的全部文件系统访问，产出锁内写库要用的差异。
+    fn prepare_maint_op(&self, op: &MaintOp, stop: &AtomicBool) -> Result<PreparedOp, IndexError> {
+        match op {
+            MaintOp::RescanDir(path) => {
+                let directory = expand_path(path);
+                if !Path::new(&directory).is_dir() {
+                    return Ok(PreparedOp::RescanDirRemove {
+                        path: path.clone(),
+                        directory,
+                    });
+                }
+                let collected = if self.shared.is_path_excluded(&directory) {
+                    Collected::default()
+                } else {
+                    collect_directory(&self.shared, &directory, Some(stop))
+                };
+                if collected.cancelled || stop.load(Ordering::SeqCst) {
+                    return Err(batch_cancelled(path));
+                }
+                if !collected.completed {
+                    return Ok(PreparedOp::RescanDirFailed { path: path.clone() });
+                }
+                Ok(PreparedOp::RescanDirDelta {
+                    path: path.clone(),
+                    directory,
+                    new_dirs: collected.dirs_inc,
+                    rows: collected.rows,
+                })
+            }
+            MaintOp::RemoveSubtree(path) => Ok(PreparedOp::RemoveSubtree {
+                path: path.clone(),
+                directory: expand_path(path),
+            }),
+            MaintOp::RescanTree(path) => Ok(PreparedOp::Tree(prepare_tree_op(
+                &self.shared,
+                path,
+                &expand_path(path),
+                stop,
+            )?)),
+        }
+    }
+
+    /// 锁内写库：复查连接、扫描号与 `stop` 后，在一个事务里逐个应用已准备好的操作。
+    ///
+    /// 复查失败或提交失败时当前批次整批回滚，`state.counts` / `state.errors` 只在提交
+    /// 成功后更新；批量过大被拆成多次提交时，此前已提交的批次保留。
+    fn write_prepared_ops(
+        &self,
+        scan_id: i64,
+        stop: &AtomicBool,
+        prepared: &mut Vec<PreparedOp>,
+        outcome: &mut MaintOutcome,
+    ) -> Result<(), IndexError> {
+        if prepared.is_empty() {
+            return Ok(());
+        }
         let mut state = self.shared.lock_state();
         if state.conn.is_none() {
+            prepared.clear();
             return Err(IndexError::Closed);
+        }
+        if state.latest_scan_id != scan_id || stop.load(Ordering::SeqCst) {
+            let cancelled_path = prepared[0].path().to_string();
+            prepared.clear();
+            return Err(batch_cancelled(&cancelled_path));
         }
         let mut counts = state.counts.clone();
         let mut errors_delta = 0i64;
@@ -1144,86 +1236,122 @@ impl FileIndex {
         {
             let conn = state.conn.as_ref().expect("连接已检查");
             let tx = conn.unchecked_transaction().map_err(sqlite_error)?;
-            for op in ops {
-                if stop.load(Ordering::SeqCst) || state.latest_scan_id != scan_id {
-                    return Err(batch_cancelled(maint_op_path(op)));
-                }
-                match op {
-                    MaintOp::RescanDir(path) => {
-                        let directory = expand_path(path);
-                        if !Path::new(&directory).is_dir() {
-                            let (old_count, old_dirs) =
-                                remove_subtree_in_tx(&tx, &directory).map_err(sqlite_error)?;
-                            counts.entries = (counts.entries - old_count).max(0);
-                            counts.dirs = (counts.dirs - old_dirs).max(0);
-                            counts.files = (counts.files - (old_count - old_dirs)).max(0);
-                            outcome.done.push(path.clone());
-                            continue;
-                        }
-                        let collected = if self.shared.is_path_excluded(&directory) {
-                            Collected::default()
-                        } else {
-                            collect_directory(&self.shared, &directory, Some(&stop))
-                        };
-                        if collected.cancelled || stop.load(Ordering::SeqCst) {
-                            return Err(batch_cancelled(path));
-                        }
-                        if !collected.completed {
-                            outcome.failed.push(path.clone());
-                            continue;
-                        }
-                        let new_count = collected.rows.len() as i64;
-                        let new_dirs = collected.dirs_inc;
-                        let (old_count, old_dirs) = Self::apply_rescan_delta_in_tx(
-                            &tx,
-                            &directory,
-                            &collected.rows,
-                            scan_id,
-                        )
-                        .map_err(sqlite_error)?;
+            for item in prepared.drain(..) {
+                match item {
+                    PreparedOp::RescanDirRemove { path, directory } => {
+                        let (old_count, old_dirs) =
+                            remove_subtree_in_tx(&tx, &directory).map_err(sqlite_error)?;
+                        subtract_counts(&mut counts, old_count, old_dirs);
+                        outcome.done.push(path);
+                    }
+                    PreparedOp::RescanDirDelta {
+                        path,
+                        directory,
+                        rows,
+                        new_dirs,
+                    } => {
+                        let new_count = rows.len() as i64;
+                        let (old_count, old_dirs) =
+                            Self::apply_rescan_delta_in_tx(&tx, &directory, &rows, scan_id)
+                                .map_err(sqlite_error)?;
                         counts.entries += new_count - old_count;
                         counts.dirs += new_dirs - old_dirs;
                         counts.files += (new_count - new_dirs) - (old_count - old_dirs);
-                        outcome.done.push(path.clone());
+                        outcome.done.push(path);
                     }
-                    MaintOp::RemoveSubtree(path) => {
-                        let directory = expand_path(path);
+                    PreparedOp::RescanDirFailed { path } => outcome.failed.push(path),
+                    PreparedOp::RemoveSubtree { path, directory } => {
                         let (old_count, old_dirs) =
                             remove_subtree_in_tx(&tx, &directory).map_err(sqlite_error)?;
-                        counts.entries = (counts.entries - old_count).max(0);
-                        counts.dirs = (counts.dirs - old_dirs).max(0);
-                        counts.files = (counts.files - (old_count - old_dirs)).max(0);
-                        outcome.done.push(path.clone());
+                        subtract_counts(&mut counts, old_count, old_dirs);
+                        outcome.done.push(path);
                     }
-                    MaintOp::RescanTree(path) => {
-                        let root_path = expand_path(path);
-                        match run_tree_op_in_batch(
-                            &tx,
-                            &self.shared,
-                            &root_path,
-                            counts.clone(),
-                            scan_id,
-                            &stop,
-                        )? {
-                            BatchTreeResult::Done {
-                                counts: next_counts,
-                                errors_delta: op_errors,
-                                log,
-                            } => {
-                                counts = next_counts;
-                                errors_delta += op_errors;
-                                if let Some(message) = log {
-                                    logs.push(message);
-                                }
-                                outcome.done.push(path.clone());
-                            }
-                            BatchTreeResult::Failed => outcome.failed.push(path.clone()),
-                            BatchTreeResult::Deferred => outcome.deferred.push(path.clone()),
+                    PreparedOp::Tree(tree) => match tree.kind {
+                        PreparedTreeKind::RemoveSubtree => {
+                            let (old_count, old_dirs) =
+                                remove_subtree_in_tx(&tx, &tree.root_path).map_err(sqlite_error)?;
+                            subtract_counts(&mut counts, old_count, old_dirs);
+                            outcome.done.push(tree.path);
                         }
-                    }
+                        PreparedTreeKind::Failed => outcome.failed.push(tree.path),
+                        PreparedTreeKind::Deferred => outcome.deferred.push(tree.path),
+                        PreparedTreeKind::Rescan {
+                            dirs,
+                            lower,
+                            upper,
+                            errors_delta: op_errors,
+                        } => {
+                            for item in &dirs {
+                                let (root_entries_delta, root_dirs_delta) =
+                                    if let Some(row) = item.root_row.as_ref() {
+                                        apply_root_row_delta_in_tx(&tx, row, scan_id)
+                                            .map_err(sqlite_error)?
+                                    } else {
+                                        (0, 0)
+                                    };
+                                let new_count = item.rows.len() as i64;
+                                let new_dirs = item.new_dirs;
+                                let (old_count, old_dirs) = Self::apply_rescan_delta_in_tx(
+                                    &tx,
+                                    &item.directory,
+                                    &item.rows,
+                                    scan_id,
+                                )
+                                .map_err(sqlite_error)?;
+                                counts.entries = (counts.entries + root_entries_delta + new_count
+                                    - old_count)
+                                    .max(0);
+                                counts.dirs =
+                                    (counts.dirs + root_dirs_delta + new_dirs - old_dirs).max(0);
+                                counts.files = (counts.files
+                                    + (root_entries_delta - root_dirs_delta)
+                                    + (new_count - new_dirs)
+                                    - (old_count - old_dirs))
+                                    .max(0);
+                            }
+                            let invalid = match collect_invalid_paths_with_fetcher(
+                                &self.shared,
+                                Some(lower.as_str()),
+                                |cursor| {
+                                    if stop.load(Ordering::SeqCst) {
+                                        return Ok(None);
+                                    }
+                                    fetch_entries_batch(
+                                        &tx,
+                                        Some((lower.as_str(), upper.as_str())),
+                                        cursor,
+                                    )
+                                    .map(Some)
+                                    .map_err(sqlite_error)
+                                },
+                            )? {
+                                Some(paths) => paths,
+                                None => return Err(batch_cancelled(&tree.path)),
+                            };
+                            let deleted_count = invalid.len() as i64;
+                            let deleted_dirs =
+                                invalid.iter().filter(|(_, is_dir)| *is_dir).count() as i64;
+                            for (invalid_path, _) in &invalid {
+                                tx.execute(
+                                    "DELETE FROM entries WHERE path=?1",
+                                    params![invalid_path],
+                                )
+                                .map_err(sqlite_error)?;
+                            }
+                            subtract_counts(&mut counts, deleted_count, deleted_dirs);
+                            errors_delta += op_errors;
+                            if deleted_count > 0 {
+                                logs.push(format!(
+                                    "索引清理：子树 {} 删除 {deleted_count} 条失效行（其中目录 {deleted_dirs} 个）",
+                                    tree.root_path
+                                ));
+                            }
+                            outcome.done.push(tree.path);
+                        }
+                    },
                 }
             }
-            if stop.load(Ordering::SeqCst) || state.latest_scan_id != scan_id {
+            if state.latest_scan_id != scan_id || stop.load(Ordering::SeqCst) {
                 return Err(batch_cancelled("批量维护"));
             }
             tx.commit().map_err(sqlite_error)?;
@@ -1234,7 +1362,7 @@ impl FileIndex {
         for message in logs {
             crate::logging::info(&message);
         }
-        Ok(outcome)
+        Ok(())
     }
 
     pub fn search(&self, terms: &[String], limit: usize) -> Vec<FileHit> {
@@ -1416,57 +1544,104 @@ fn batch_cancelled(path: &str) -> IndexError {
     }
 }
 
-const BATCH_TREE_SAVEPOINT: &str = "oml_maint_tree";
-
-fn release_batch_tree_savepoint(conn: &Connection) -> rusqlite::Result<()> {
-    conn.execute_batch("RELEASE oml_maint_tree")
-}
-
-fn rollback_batch_tree_savepoint(conn: &Connection) -> rusqlite::Result<()> {
-    conn.execute_batch("ROLLBACK TO oml_maint_tree; RELEASE oml_maint_tree")
-}
-
-enum BatchTreeResult {
-    Done {
-        counts: Counts,
-        errors_delta: i64,
-        log: Option<String>,
+/// 一个已在锁外准备好、待锁内写入的维护操作。
+enum PreparedOp {
+    /// 目录已不存在：删除它整棵子树的旧行
+    RescanDirRemove { path: String, directory: String },
+    /// 目录存在：按差量写入它的直接子项
+    RescanDirDelta {
+        path: String,
+        directory: String,
+        rows: Vec<EntryRow>,
+        new_dirs: i64,
     },
-    Failed,
-    Deferred,
+    /// 目录枚举失败：保留旧行，计入 `failed`
+    RescanDirFailed { path: String },
+    /// 删除一个路径及其子树
+    RemoveSubtree { path: String, directory: String },
+    /// 已准备好的子树操作
+    Tree(PreparedTree),
 }
 
-/// 在批量维护的同一事务里处理一个 `RescanTree`。
+impl PreparedOp {
+    /// 该操作在入参里的原始路径（用于取消错误提示）。
+    fn path(&self) -> &str {
+        match self {
+            PreparedOp::RescanDirRemove { path, .. }
+            | PreparedOp::RescanDirDelta { path, .. }
+            | PreparedOp::RescanDirFailed { path }
+            | PreparedOp::RemoveSubtree { path, .. } => path,
+            PreparedOp::Tree(tree) => &tree.path,
+        }
+    }
+
+    /// 该操作在准备阶段占用的 `EntryRow` 行数，用于 [`MAINTENANCE_PREPARE_ROWS`] 上限。
+    fn prepared_rows(&self) -> usize {
+        match self {
+            PreparedOp::RescanDirDelta { rows, .. } => rows.len(),
+            PreparedOp::Tree(PreparedTree {
+                kind: PreparedTreeKind::Rescan { dirs, .. },
+                ..
+            }) => dirs
+                .iter()
+                .map(|item| item.rows.len() + usize::from(item.root_row.is_some()))
+                .sum(),
+            _ => 0,
+        }
+    }
+}
+
+/// 已准备好的子树操作。
+struct PreparedTree {
+    path: String,
+    root_path: String,
+    kind: PreparedTreeKind,
+}
+
+enum PreparedTreeKind {
+    /// 根路径被排除、不存在或为 reparse point：删除该子树旧行
+    RemoveSubtree,
+    /// 根目录枚举失败：保留旧行
+    Failed,
+    /// 超过 [`BATCH_TREE_DIR_LIMIT`]：延期处理，本次不改它的行
+    Deferred,
+    /// 枚举完成：按目录写差量，并按路径范围清理失效行
+    Rescan {
+        dirs: Vec<PendingScanDir>,
+        /// 失效行清理的路径范围 `(lower, upper)`，来自 [`subtree_bounds`]
+        lower: String,
+        upper: String,
+        errors_delta: i64,
+    },
+}
+
+fn subtract_counts(counts: &mut Counts, old_count: i64, old_dirs: i64) {
+    counts.entries = (counts.entries - old_count).max(0);
+    counts.dirs = (counts.dirs - old_dirs).max(0);
+    counts.files = (counts.files - (old_count - old_dirs)).max(0);
+}
+
+/// 锁外准备一个 `RescanTree`：完成整棵子树的文件系统枚举（仍受 [`BATCH_TREE_DIR_LIMIT`]
+/// 约束），产出锁内写库所需的各目录行、根自身的行与路径范围。
 ///
-/// 与单独调用 [`FileIndex::rescan_tree`] 的行/计数结果一致；先设保存点，
-/// 超限或根枚举失败时回滚到保存点，保证本次不改它的行。
-/// 枚举期间不重新获取状态锁（调用方已持有），同样受取消标志约束。
-fn run_tree_op_in_batch(
-    tx: &Connection,
+/// 归类与改造前一致：根被排除/不是目录/是 reparse point → `RemoveSubtree`；根枚举失败
+/// → `Failed`；目录数达到上限 → `Deferred`（这两类本次不改它的行）；其余进 `Rescan`。
+/// 失败目录保留旧行的语义不变；失效行判定需要看到本次差量写入后的库状态，仍留在锁内
+/// 事务里按原逻辑计算。
+fn prepare_tree_op(
     shared: &Shared,
+    path: &str,
     root_path: &str,
-    mut counts: Counts,
-    scan_id: i64,
     stop: &AtomicBool,
-) -> Result<BatchTreeResult, IndexError> {
-    tx.execute_batch(&format!("SAVEPOINT {BATCH_TREE_SAVEPOINT}"))
-        .map_err(sqlite_error)?;
-
-    let subtract_subtree = |counts: &mut Counts, old_count: i64, old_dirs: i64| {
-        counts.entries = (counts.entries - old_count).max(0);
-        counts.dirs = (counts.dirs - old_dirs).max(0);
-        counts.files = (counts.files - (old_count - old_dirs)).max(0);
+) -> Result<PreparedTree, IndexError> {
+    let mut prepared = PreparedTree {
+        path: path.to_string(),
+        root_path: root_path.to_string(),
+        kind: PreparedTreeKind::Failed,
     };
-
     if shared.is_path_excluded(root_path) || !Path::new(root_path).is_dir() {
-        let (old_count, old_dirs) = remove_subtree_in_tx(tx, root_path).map_err(sqlite_error)?;
-        release_batch_tree_savepoint(tx).map_err(sqlite_error)?;
-        subtract_subtree(&mut counts, old_count, old_dirs);
-        return Ok(BatchTreeResult::Done {
-            counts,
-            errors_delta: 0,
-            log: None,
-        });
+        prepared.kind = PreparedTreeKind::RemoveSubtree;
+        return Ok(prepared);
     }
 
     let root_key = path_key(root_path);
@@ -1475,20 +1650,12 @@ fn run_tree_op_in_batch(
     let mut root_row: Option<EntryRow> = None;
     if !configured_roots.contains(&root_key) {
         let Ok(metadata) = fs::symlink_metadata(root_path) else {
-            rollback_batch_tree_savepoint(tx).map_err(sqlite_error)?;
-            return Ok(BatchTreeResult::Failed);
+            return Ok(prepared);
         };
         use std::os::windows::fs::MetadataExt;
         if is_reparse_point(metadata.file_attributes()) {
-            let (old_count, old_dirs) =
-                remove_subtree_in_tx(tx, root_path).map_err(sqlite_error)?;
-            release_batch_tree_savepoint(tx).map_err(sqlite_error)?;
-            subtract_subtree(&mut counts, old_count, old_dirs);
-            return Ok(BatchTreeResult::Done {
-                counts,
-                errors_delta: 0,
-                log: None,
-            });
+            prepared.kind = PreparedTreeKind::RemoveSubtree;
+            return Ok(prepared);
         }
         let name = basename(root_path);
         let name_key = normalize_text_without_trim(&name).to_lowercase();
@@ -1508,14 +1675,15 @@ fn run_tree_op_in_batch(
     let mut failed_dirs: Vec<String> = Vec::new();
     let mut errors_found: i64 = 0;
     let mut directories_enumerated = 0usize;
+    let mut dirs: Vec<PendingScanDir> = Vec::new();
     let mut stack = vec![root_path.to_string()];
     while let Some(directory) = stack.pop() {
         if shared.is_excluded_path(&path_key(&directory)) {
             continue;
         }
         if directories_enumerated >= BATCH_TREE_DIR_LIMIT {
-            rollback_batch_tree_savepoint(tx).map_err(sqlite_error)?;
-            return Ok(BatchTreeResult::Deferred);
+            prepared.kind = PreparedTreeKind::Deferred;
+            return Ok(prepared);
         }
         if stop.load(Ordering::SeqCst) {
             return Err(batch_cancelled(root_path));
@@ -1528,75 +1696,38 @@ fn run_tree_op_in_batch(
         }
         if !collected.completed {
             if directory == root_path {
-                rollback_batch_tree_savepoint(tx).map_err(sqlite_error)?;
-                return Ok(BatchTreeResult::Failed);
+                return Ok(prepared);
             }
             failed_dirs.push(directory);
             continue;
         }
-
-        let new_count = collected.rows.len() as i64;
-        let new_dirs = collected.dirs_inc;
-        let (root_entries_delta, root_dirs_delta) = if directory == root_path
-            && let Some(row) = root_row.as_ref()
-        {
-            apply_root_row_delta_in_tx(tx, row, scan_id).map_err(sqlite_error)?
+        let root_for_dir = if directory == root_path {
+            root_row.take()
         } else {
-            (0, 0)
+            None
         };
-        let (old_count, old_dirs) =
-            FileIndex::apply_rescan_delta_in_tx(tx, &directory, &collected.rows, scan_id)
-                .map_err(sqlite_error)?;
-        counts.entries = (counts.entries + root_entries_delta + new_count - old_count).max(0);
-        counts.dirs = (counts.dirs + root_dirs_delta + new_dirs - old_dirs).max(0);
-        counts.files =
-            (counts.files + (root_entries_delta - root_dirs_delta) + (new_count - new_dirs)
-                - (old_count - old_dirs))
-                .max(0);
+        dirs.push(PendingScanDir {
+            directory,
+            rows: collected.rows,
+            new_dirs: collected.dirs_inc,
+            root_row: root_for_dir,
+        });
         stack.extend(collected.subdirs);
     }
 
-    let (directory, _, upper) = subtree_bounds(root_path);
-    let invalid =
-        match collect_invalid_paths_with_fetcher(shared, Some(directory.as_str()), |cursor| {
-            if stop.load(Ordering::SeqCst) {
-                return Ok(None);
-            }
-            fetch_entries_batch(tx, Some((directory.as_str(), upper.as_str())), cursor)
-                .map(Some)
-                .map_err(sqlite_error)
-        })? {
-            Some(paths) => paths,
-            None => return Err(batch_cancelled(root_path)),
-        };
-    let deleted_count = invalid.len() as i64;
-    let deleted_dirs = invalid.iter().filter(|(_, is_dir)| *is_dir).count() as i64;
-    for (invalid_path, _) in &invalid {
-        tx.execute("DELETE FROM entries WHERE path=?1", params![invalid_path])
-            .map_err(sqlite_error)?;
-    }
-    counts.entries = (counts.entries - deleted_count).max(0);
-    counts.dirs = (counts.dirs - deleted_dirs).max(0);
-    counts.files = (counts.files - (deleted_count - deleted_dirs)).max(0);
     let errors_delta = if !failed_dirs.is_empty() || errors_found > 0 {
         errors_found.max(1)
     } else {
         0
     };
-    release_batch_tree_savepoint(tx).map_err(sqlite_error)?;
-    let log = if deleted_count > 0 {
-        Some(format!(
-            "索引清理：子树 {} 删除 {deleted_count} 条失效行（其中目录 {deleted_dirs} 个）",
-            root_path
-        ))
-    } else {
-        None
-    };
-    Ok(BatchTreeResult::Done {
-        counts,
+    let (lower, _, upper) = subtree_bounds(root_path);
+    prepared.kind = PreparedTreeKind::Rescan {
+        dirs,
+        lower,
+        upper,
         errors_delta,
-        log,
-    })
+    };
+    Ok(prepared)
 }
 
 /// 按 path 顺序分批扫描 `entries`，找出父目录不存在的失效行。
