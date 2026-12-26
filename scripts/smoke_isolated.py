@@ -294,6 +294,43 @@ def rect(hwnd):
     return r
 
 
+def _print_log(lines):
+    print("日志 %d 行，末 3 行：%s" % (len(lines), lines[-3:]))
+    if os.environ.get("OML_SMOKE_FULL_LOG") == "1":
+        for line in lines:
+            print("    " + line)
+
+
+def everything_ready(timeout=60):
+    """等到 Everything 的窗口过程能应答只读查询（数据库已加载）为止。
+
+    刚启动的 Everything 客户端有一段时间不回应 IPC：这期间被测实例的探测会得到「不可用」，
+    auto 模式回落到自建索引，第 5、6 项就会失败。这里用和被测实例同一种只读查询
+    （`EVERYTHING_IPC_IS_DB_LOADED` = 401）确认它真的能用了再开跑。
+    """
+    hwnd = u.FindWindowW(EVERYTHING_CLASS, None)
+    if not hwnd:
+        return False
+    u.SendMessageTimeoutW.restype = ctypes.c_void_p
+    u.SendMessageTimeoutW.argtypes = [wintypes.HWND, ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t,
+                                      ctypes.c_uint, ctypes.c_uint, ctypes.POINTER(ctypes.c_size_t)]
+    WM_USER = 0x400
+    SMTO_ABORTIFHUNG, SMTO_BLOCK = 0x2, 0x1
+    deadline = time.time() + timeout
+    streak = 0
+    while time.time() < deadline:
+        result = ctypes.c_size_t(0)
+        if u.SendMessageTimeoutW(hwnd, WM_USER, 401, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 500,
+                                 ctypes.byref(result)) and result.value == 1:
+            streak += 1
+            if streak >= 3:
+                return True
+        else:
+            streak = 0
+        time.sleep(0.3)
+    return False
+
+
 class Smoke:
     def __init__(self, exe):
         self.exe = os.path.abspath(exe)
@@ -722,7 +759,7 @@ class Smoke:
             return self.record(name, False, "未生成 oml.log")
         with open(log, encoding="utf-8") as handle:
             lines = handle.read().splitlines()
-        print("日志 %d 行，末 3 行：%s" % (len(lines), lines[-3:]))
+        _print_log(lines)
         bad = [line for line in lines if any(mark in line for mark in self.BAD_LOG_MARKS)]
         return self.record(name, not bad, "违规 %d 行：%s" % (len(bad), bad[:3]))
 
@@ -752,7 +789,7 @@ class Smoke:
         if os.path.isfile(log) and not getattr(self, "log_printed", False):
             with open(log, encoding="utf-8") as handle:
                 lines = handle.read().splitlines()
-            print("日志 %d 行，末 3 行：%s" % (len(lines), lines[-3:]))
+            _print_log(lines)
         shutil.rmtree(self.data_dir, ignore_errors=True)
         shutil.rmtree(self.locate_dir, ignore_errors=True)
 
@@ -783,6 +820,20 @@ def main():
     with open(os.path.join(smoke.data_dir, "config.json"), "w", encoding="utf-8") as handle:
         json.dump({"double_ctrl": False, "hotkey": HOTKEY, "theme": "dark",
                    "file_search": {"mode": "auto"}}, handle)
+    # Everything 客户端刚启动（尤其是开机后第一次）要花几分钟把数据库装进自己的进程，这期间
+    # `IS_DB_LOADED` 返回 0；先等它就绪，再做一次桌面检查（等的过程中可能进屏保）。
+    ready_since = time.time()
+    blocker = None
+    while not everything_ready(timeout=15):
+        if time.time() - ready_since > 600:
+            blocker = "Everything 客户端 10 分钟内没有装载数据库（IS_DB_LOADED 一直为 0）"
+            break
+        print("等待 Everything 客户端装载数据库…（已等 %.0f 秒）" % (time.time() - ready_since))
+    blocker = blocker or desktop_blocker()
+    if blocker:
+        print("%s：热键不会投递、窗口也拿不到前台，前台相关步骤无法验证，本次不执行。" % blocker)
+        shutil.rmtree(smoke.data_dir, ignore_errors=True)
+        return 3
     print("等待 Everything 收录定位用的临时文件…")
     time.sleep(3)
     # 刚启动脚本时用户可能才点过「开始」，同样先等输入静下来。
