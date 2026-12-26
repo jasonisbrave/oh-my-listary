@@ -265,6 +265,14 @@ pub fn index_status_text_for(
     "自建索引未启用".to_string()
 }
 
+/// 自建索引能否运行：配置了根目录，或者没配置时能落到默认根（本地固定盘）。
+///
+/// 设置窗口与 `oml.exe status` 共用。两边以前只看 `roots` 是否非空，默认配置（不写 `builtin` 段）
+/// 会显示成「未配置」，而服务实际在用默认根目录建索引。
+pub fn builtin_index_configured(config: &Config) -> bool {
+    !config.file_search.builtin.roots.is_empty() || !crate::indexer::default_roots().is_empty()
+}
+
 fn plain_item(cmd: TrayCommand, label: &str, checked: bool) -> TrayMenuItem {
     TrayMenuItem {
         cmd,
@@ -1445,7 +1453,7 @@ fn settings_hooks(control_hwnd: isize) -> SettingsHooks {
                 .try_with(|state| {
                     (
                         state.runtime.index_service.clone(),
-                        !state.config.file_search.builtin.roots.is_empty(),
+                        builtin_index_configured(&state.config),
                         normalize_file_search_mode(&state.config.file_search.mode).to_string(),
                     )
                 })

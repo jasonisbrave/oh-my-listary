@@ -47,6 +47,22 @@ fn should_deactivate_table() {
 }
 
 #[test]
+fn builtin_index_configured_accepts_default_roots() {
+    use oml::app::builtin_index_configured;
+    use oml::config::Config;
+
+    let mut explicit = Config::default();
+    explicit.file_search.builtin.roots.push("C:\\".to_string());
+    assert!(builtin_index_configured(&explicit));
+    // 不写 roots 时服务会落到默认根目录（本地固定盘）：有固定盘的机器上应算「已配置」，
+    // 否则默认配置下设置窗口和 `oml.exe status` 会把正在建的自建索引显示成「未配置」。
+    assert_eq!(
+        builtin_index_configured(&Config::default()),
+        !oml::indexer::default_roots().is_empty()
+    );
+}
+
+#[test]
 fn index_status_text_distinguishes_states() {
     let active = ServiceStatus {
         active: true,

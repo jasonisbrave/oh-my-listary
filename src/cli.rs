@@ -173,7 +173,7 @@ impl CliOps for RealCliOps {
 
     fn index_status_line(&mut self) -> Option<String> {
         let config = config::Config::load();
-        let configured = !config.file_search.builtin.roots.is_empty();
+        let configured = crate::app::builtin_index_configured(&config);
         let mode = crate::app::normalize_file_search_mode(&config.file_search.mode).to_string();
         let available = mode == "auto"
             && configured
