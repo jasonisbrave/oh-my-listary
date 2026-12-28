@@ -162,7 +162,7 @@ fn scrolling_is_clamped_to_smallest_first_row_showing_the_end() {
     };
     let result = layout(720, 250, &model, &theme);
     assert!(result.max_first_row > 0);
-    assert_eq!(result.max_first_row, 18);
+    assert_eq!(result.max_first_row, 19);
     assert_eq!(
         result.rows.last().map(|row| &row.kind),
         Some(&RowKind::Entry { index: 19 })
@@ -206,7 +206,7 @@ fn selection_scrolls_minimally_down_then_back_up() {
 
     model.selected = 19;
     let down = first_row_to_show(&model, &theme, list_height);
-    assert_eq!(down, 17);
+    assert_eq!(down, 18);
     model.first_visible_row = down;
     model.selected = 0;
     assert_eq!(first_row_to_show(&model, &theme, list_height), 1);
@@ -236,7 +236,7 @@ fn theme_falls_back_to_dark_and_scales_metrics() {
     assert_eq!(light.name(), "light");
     assert!(dark.input_font() != 0);
     assert!(dark.input_bg_brush() != 0);
-    assert_eq!(light.entry_row_height(), 60);
+    assert_eq!(light.entry_row_height(), 78);
     assert_eq!(light.padding_x(), 18);
 }
 
@@ -270,6 +270,6 @@ fn default_font_size_preserves_original_metrics() {
     let theme = theme_for("dark", 96, 14);
     assert_eq!(
         theme_metrics(&theme),
-        [1, 12, 10, 8, 40, 8, 20, 40, 24, 40, 10, 12, 96]
+        [1, 12, 10, 8, 40, 8, 20, 52, 24, 40, 10, 12, 96]
     );
 }

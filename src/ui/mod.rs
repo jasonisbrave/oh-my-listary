@@ -398,10 +398,18 @@ fn relayout(cell: &StateCell<PaletteState>) {
     let hwnd = cell.with(|state| state.hwnd);
     let (width, height) = client_size(hwnd);
     let (edit_hwnd, input) = cell.with(|state| {
-        let mut layout = layout::layout(width, height, &state.model, &state.theme);
+        let show_process = state.config.show_process;
+        let mut layout =
+            layout::layout_with_process(width, height, &state.model, &state.theme, show_process);
         if state.model.first_visible_row > layout.max_first_row {
             state.model.first_visible_row = layout.max_first_row;
-            layout = layout::layout(width, height, &state.model, &state.theme);
+            layout = layout::layout_with_process(
+                width,
+                height,
+                &state.model,
+                &state.theme,
+                show_process,
+            );
         }
         state.layout = layout;
         (state.edit_hwnd, state.layout.input)
@@ -426,7 +434,12 @@ fn reveal_and_layout(cell: &StateCell<PaletteState>) {
     relayout(cell);
     let changed = cell.with(|state| {
         let list_height = state.layout.list.height();
-        let desired = layout::first_row_to_show(&state.model, &state.theme, list_height);
+        let desired = layout::first_row_to_show_with_process(
+            &state.model,
+            &state.theme,
+            list_height,
+            state.config.show_process,
+        );
         if desired != state.model.first_visible_row {
             state.model.first_visible_row = desired;
             true
@@ -1333,7 +1346,14 @@ impl Palette {
         };
         let width = dpi::scale(config.width, dpi).max(1);
         let work_height = monitor.work.height().max(1);
-        let height = layout::preferred_height(width, &model, &theme, work_height).max(1);
+        let height = layout::preferred_height_with_process(
+            width,
+            &model,
+            &theme,
+            work_height,
+            config.show_process,
+        )
+        .max(1);
         let rect = panel_rect(monitor.work, dpi, width, height);
         let ex_style = WS_EX_TOOLWINDOW
             | if config.topmost {
@@ -1463,6 +1483,8 @@ impl Palette {
                 config.font_size,
                 config.show_process,
             );
+        } else {
+            cell.with(|state| state.painter.set_show_process(config.show_process));
         }
 
         let edit_hwnd = cell.with(|state| state.edit_hwnd);
@@ -1488,8 +1510,14 @@ impl Palette {
 
             let width = dpi::scale(config.width, dpi).max(1);
             let work_height = monitor.work.height().max(1);
-            let height =
-                layout::preferred_height(width, &state.model, &state.theme, work_height).max(1);
+            let height = layout::preferred_height_with_process(
+                width,
+                &state.model,
+                &state.theme,
+                work_height,
+                state.config.show_process,
+            )
+            .max(1);
             panel_rect(monitor.work, dpi, width, height)
         });
         // SAFETY: 只移动并缩放本面板窗口，不改变 Z 序、不激活。
@@ -1745,9 +1773,14 @@ impl Palette {
             // 让全部条目行进入可见布局，同时保持窗口隐藏。
             let (hwnd, width, height) = cell.with(|state| {
                 let (width, _) = client_size(state.hwnd);
-                let height =
-                    layout::preferred_height(width, &state.model, &state.theme, i32::MAX / 4)
-                        .max(1);
+                let height = layout::preferred_height_with_process(
+                    width,
+                    &state.model,
+                    &state.theme,
+                    i32::MAX / 4,
+                    state.config.show_process,
+                )
+                .max(1);
                 (state.hwnd, width, height)
             });
             // SAFETY: `hwnd` 是本线程隐藏的面板窗口；仅调整尺寸，不移动、不激活、不显示。
@@ -1805,6 +1838,14 @@ impl Palette {
                     })
                 })
             })
+            .flatten()
+    }
+
+    /// 测试辅助：条目行的客户区矩形。
+    #[doc(hidden)]
+    pub fn debug_row_rect(&self, index: usize) -> Option<Rect> {
+        msg::state_cell::<PaletteState>(self.hwnd)
+            .and_then(|cell| cell.try_with(|state| layout::row_rect(&state.layout, index)))
             .flatten()
     }
 
