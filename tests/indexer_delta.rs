@@ -70,7 +70,13 @@ type ChildRow = (i64, String, i64, i64);
 /// 读取某目录直接子项的 `(rowid, path, is_dir, scan_id)`，按路径排序。
 fn child_rows(conn: &Connection, parent: &str) -> Vec<ChildRow> {
     let mut statement = conn
-        .prepare("SELECT rowid, path, is_dir, scan_id FROM entries WHERE parent=?1 ORDER BY path")
+        .prepare(
+            "SELECT e.rowid, \
+             CASE WHEN substr(d.path, -1) = '\\' THEN d.path || e.name \
+             ELSE d.path || '\\' || e.name END AS path, e.is_dir, e.scan_id \
+             FROM entries e JOIN dirs d ON d.id = e.dir_id \
+             WHERE d.path = ?1 COLLATE NOCASE ORDER BY path",
+        )
         .expect("准备子项查询");
     statement
         .query_map(params![parent], |row| {
@@ -253,8 +259,14 @@ fn delta_rescan_preserves_stale_scan_id_without_changing_rowid() {
             path_string(&directory.join("sub")),
         ];
         for path in &stale {
-            tx.execute("UPDATE entries SET scan_id=0 WHERE path=?1", params![path])
-                .expect("改小 scan_id");
+            tx.execute(
+                "UPDATE entries SET scan_id=0 WHERE id IN (\
+                 SELECT e.id FROM entries e JOIN dirs d ON d.id = e.dir_id \
+                 WHERE (CASE WHEN substr(d.path, -1) = '\\' THEN d.path || e.name \
+                 ELSE d.path || '\\' || e.name END) = ?1)",
+                params![path],
+            )
+            .expect("改小 scan_id");
         }
         tx.commit().expect("提交测试事务");
     }

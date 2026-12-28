@@ -15,7 +15,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use oml::indexer::{ENUM_HOOK, FileIndex, INDEX_FILENAME, IndexError, IndexTestHook, MaintOp};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 static TEST_LOCK: Mutex<()> = Mutex::new(());
 static TEMP_SEQ: AtomicUsize = AtomicUsize::new(0);
@@ -64,7 +64,7 @@ fn open_index(data_dir: &Path, root: &Path) -> FileIndex {
 }
 
 fn scan(index: &FileIndex) {
-    index.start_scan(false, None).expect("启动扫描");
+    index.start_scan(true, None).expect("启动扫描");
     assert!(
         index.wait_idle(Some(Duration::from_secs(20))),
         "扫描未在 20 秒内完成"
@@ -80,13 +80,39 @@ fn db_connection(data_dir: &Path) -> Connection {
 
 fn snapshot_paths(conn: &Connection) -> HashSet<String> {
     let mut statement = conn
-        .prepare("SELECT path FROM entries ORDER BY path")
+        .prepare(
+            "SELECT CASE WHEN substr(d.path, -1) = '\\' THEN d.path || e.name \
+             ELSE d.path || '\\' || e.name END AS path \
+             FROM entries e JOIN dirs d ON d.id = e.dir_id ORDER BY path",
+        )
         .expect("准备查询");
     statement
         .query_map([], |row| row.get::<_, String>(0))
         .expect("执行查询")
         .map(|row| row.expect("读取行"))
         .collect()
+}
+
+/// 取目录行的 id；不存在时以 `PENDING_MTIME` 占位建一行（测试直接改库用）。
+fn dir_id_for_test(conn: &Connection, path: &str) -> i64 {
+    if let Some(id) = conn
+        .query_row(
+            "SELECT id FROM dirs WHERE path = ?1",
+            params![path],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()
+        .expect("查询目录行")
+    {
+        return id;
+    }
+    let name = path.rsplit(['\\', '/']).next().unwrap_or(path).to_string();
+    conn.execute(
+        "INSERT INTO dirs (path, parent_id, name, mtime) VALUES (?1, NULL, ?2, -1)",
+        params![path, name],
+    )
+    .expect("插入目录行");
+    conn.last_insert_rowid()
 }
 
 fn db_totals(conn: &Connection) -> (i64, i64) {
@@ -104,6 +130,31 @@ fn assert_stats_match_db(index: &FileIndex, conn: &Connection) {
     assert_eq!(stats.entries, entries, "stats.entries 应与数据库一致");
     assert_eq!(stats.dirs, dirs, "stats.dirs 应与数据库一致");
     assert_eq!(stats.files, entries - dirs, "stats.files 应与数据库一致");
+}
+
+/// 测试直接改库后把 meta 计数同步为当前真实行数（v3 计数持久化在 meta，open 不再 COUNT(*)）。
+fn sync_counts_meta_for_test(conn: &Connection) {
+    let entries: i64 = conn
+        .query_row("SELECT COUNT(*) FROM entries", [], |row| row.get(0))
+        .expect("统计条目");
+    let dirs: i64 = conn
+        .query_row(
+            "SELECT COALESCE(SUM(CASE WHEN is_dir=1 THEN 1 ELSE 0 END),0) FROM entries",
+            [],
+            |row| row.get(0),
+        )
+        .expect("统计目录");
+    for (key, value) in [
+        ("count_entries", entries),
+        ("count_dirs", dirs),
+        ("count_files", entries - dirs),
+    ] {
+        conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+            params![key, value.to_string()],
+        )
+        .expect("同步计数 meta");
+    }
 }
 
 fn path_set(paths: &[String]) -> HashSet<String> {
@@ -226,12 +277,14 @@ fn extra_sibling_outcome(tag: &str, use_maintenance: bool) -> ExtraSiblingOutcom
     let extra = temp.path.join("r.txt");
     {
         let conn = db_connection(&data_dir);
+        let parent_id = dir_id_for_test(&conn, &path_string(&temp.path));
         conn.execute(
-            "INSERT INTO entries (path, name, parent, is_dir, bucket, name_cf, scan_id) \
-             VALUES (?1, 'r.txt', ?2, 0, 'r', 'r.txt', 1)",
-            params![path_string(&extra), path_string(&temp.path)],
+            "INSERT INTO entries (dir_id, name, is_dir, bucket, name_cf, scan_id) \
+             VALUES (?1, 'r.txt', 0, 'r', 'r.txt', 1)",
+            params![parent_id],
         )
         .expect("插入同前缀兄弟旧行");
+        sync_counts_meta_for_test(&conn);
     }
 
     let index = open_index(&data_dir, &root);
@@ -309,23 +362,31 @@ fn maintenance_tree_deletes_true_orphan_descendant() {
     drop(index);
     {
         let conn = db_connection(&data_dir);
+        let foo_id = dir_id_for_test(&conn, &path_string(&foo));
+        let orphan_id = dir_id_for_test(&conn, &path_string(&orphan));
         conn.execute(
-            "INSERT INTO entries (path, name, parent, is_dir, bucket, name_cf, scan_id) \
-             VALUES (?1, 'orphan', ?2, 1, 'o', 'orphan', 1)",
-            params![path_string(&orphan), path_string(&foo)],
+            "UPDATE dirs SET parent_id = ?1 WHERE id = ?2",
+            params![foo_id, orphan_id],
+        )
+        .expect("挂接孤儿目录行");
+        conn.execute(
+            "INSERT INTO entries (dir_id, name, is_dir, bucket, name_cf, scan_id) \
+             VALUES (?1, 'orphan', 1, 'o', 'orphan', 1)",
+            params![foo_id],
         )
         .expect("插入孤儿目录行");
         conn.execute(
-            "INSERT INTO entries (path, name, parent, is_dir, bucket, name_cf, scan_id) \
-             VALUES (?1, 'old.txt', ?2, 0, 'o', 'old.txt', 1)",
-            params![path_string(&orphan_file), path_string(&orphan)],
+            "INSERT INTO entries (dir_id, name, is_dir, bucket, name_cf, scan_id) \
+             VALUES (?1, 'old.txt', 0, 'o', 'old.txt', 1)",
+            params![orphan_id],
         )
         .expect("插入孤儿文件行");
         conn.execute(
-            "DELETE FROM entries WHERE path=?1",
-            params![path_string(&orphan)],
+            "DELETE FROM entries WHERE dir_id = ?1 AND name = 'orphan'",
+            params![foo_id],
         )
         .expect("删除孤儿目录行");
+        sync_counts_meta_for_test(&conn);
     }
 
     let index = open_index(&data_dir, &root);
@@ -345,6 +406,7 @@ fn maintenance_tree_deletes_true_orphan_descendant() {
         "父目录已不存在的孤儿行仍应被清理"
     );
     assert!(paths.contains(&path_string(&keep)));
+    // v3：entries 含目录条目（r\a、r\a\foo）与文件 keep.txt；配置根 r 只在 dirs 表。
     assert_eq!(db_totals(&conn), (3, 2));
     let stats = index.stats();
     assert_eq!((stats.entries, stats.dirs, stats.files), (3, 2, 1));
@@ -388,7 +450,7 @@ fn full_scan_in_progress_rejects_maintenance_and_tree_entries() {
         }
     });
     let guard = HookGuard::install(&ENUM_HOOK, hook);
-    index.start_scan(false, None).expect("启动全量扫描");
+    index.start_scan(true, None).expect("启动全量扫描");
     gate.wait_blocked();
     assert!(index.stats().scanning, "全量扫描应处于进行中状态");
     assert_eq!(snapshot_paths(&conn), before, "扫描阻塞期间库应仍是旧快照");
@@ -471,7 +533,7 @@ fn maintenance_write_after_prepare_returns_scanning_when_new_scan_started() {
     let hook: IndexTestHook = Arc::new(move || {
         if hook_calls.fetch_add(1, Ordering::SeqCst) == 0 {
             hook_index
-                .start_scan(false, None)
+                .start_scan(true, None)
                 .expect("在准备阶段启动新的全量扫描");
             assert!(
                 hook_index.wait_idle(Some(Duration::from_secs(10))),
@@ -511,7 +573,7 @@ fn rescan_dir_after_enumeration_returns_scanning_when_new_scan_started() {
     let hook: IndexTestHook = Arc::new(move || {
         if hook_calls.fetch_add(1, Ordering::SeqCst) == 0 {
             hook_index
-                .start_scan(false, None)
+                .start_scan(true, None)
                 .expect("在枚举阶段启动新的全量扫描");
             assert!(
                 hook_index.wait_idle(Some(Duration::from_secs(10))),

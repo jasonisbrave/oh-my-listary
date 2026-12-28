@@ -9,7 +9,7 @@
 //! - `OML_BENCH_DB`：现成索引库路径（先复制到临时目录，只用副本，不修改源文件）；
 //! - `OML_BENCH_OUT`：把结果报告同时写入该文件。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -176,7 +176,7 @@ fn like_escape(text: &str) -> String {
 }
 
 fn where_clause(terms: &[String]) -> String {
-    vec!["name_cf LIKE ? ESCAPE '\\'"; terms.len()].join(" AND ")
+    vec!["e.name_cf LIKE ? ESCAPE '\\'"; terms.len()].join(" AND ")
 }
 
 fn like_params(terms: &[String]) -> Vec<String> {
@@ -187,7 +187,10 @@ fn like_params(terms: &[String]) -> Vec<String> {
 }
 
 fn count_hits(conn: &Connection, terms: &[String]) -> i64 {
-    let sql = format!("SELECT COUNT(*) FROM entries WHERE {}", where_clause(terms));
+    let sql = format!(
+        "SELECT COUNT(*) FROM entries e WHERE {}",
+        where_clause(terms)
+    );
     let patterns = like_params(terms);
     conn.query_row(&sql, params_from_iter(patterns.iter()), |row| row.get(0))
         .expect("统计命中数失败")
@@ -195,7 +198,8 @@ fn count_hits(conn: &Connection, terms: &[String]) -> i64 {
 
 fn fetch_all_hits(conn: &Connection, terms: &[String]) -> Vec<FileHit> {
     let sql = format!(
-        "SELECT path, name, parent, is_dir FROM entries WHERE {}",
+        "SELECT CASE WHEN substr(d.path,-1)='\\' THEN d.path || e.name ELSE d.path || '\\' || e.name END, \
+         e.name, d.path, e.is_dir FROM entries e JOIN dirs d ON d.id = e.dir_id WHERE {}",
         where_clause(terms)
     );
     let patterns = like_params(terms);
@@ -541,9 +545,8 @@ fn generate_file_name(rng: &mut Lcg, index: u64) -> String {
 
 fn insert_entry(
     statement: &mut rusqlite::Statement<'_>,
-    path: &str,
+    dir_id: i64,
     name: &str,
-    parent: &str,
     is_dir: i64,
     scan_id: i64,
 ) -> rusqlite::Result<()> {
@@ -553,13 +556,11 @@ fn insert_entry(
         .next()
         .map(|ch| ch.to_string())
         .unwrap_or_default();
-    statement.execute(params![
-        path, name, parent, is_dir, bucket, name_cf, scan_id
-    ])?;
+    statement.execute(params![dir_id, name, is_dir, bucket, name_cf, scan_id])?;
     Ok(())
 }
 
-/// 用 rusqlite 直接批量写入合成数据（单事务 + prepared statement）。
+/// 用 rusqlite 直接批量写入合成数据（单事务 + prepared statement，schema v3）。
 fn populate_synthetic(data_dir: &Path, rows: u64) -> (usize, usize) {
     let (dirs, leaves) = build_tree();
     let dir_count = dirs.len();
@@ -574,14 +575,57 @@ fn populate_synthetic(data_dir: &Path, rows: u64) -> (usize, usize) {
         .expect("关闭同步失败");
 
     let tx = conn.transaction().expect("开启写入事务失败");
+    // 目录行：路径 → id。base 根目录不在 build_tree 的 dirs 里，按最浅路径补建。
+    let mut path_to_id: HashMap<String, i64> = HashMap::new();
+    let mut all_dir_paths: Vec<String> = Vec::with_capacity(dirs.len() + 1);
+    let mut seen_paths: HashSet<String> = HashSet::new();
+    if let Some(first) = dirs.first() {
+        let base = match first.parent.rfind('\\') {
+            Some(index) => first.parent[..index].to_string(),
+            None => first.parent.clone(),
+        };
+        if seen_paths.insert(base.to_lowercase()) {
+            all_dir_paths.push(base);
+        }
+    }
+    for dir in &dirs {
+        if seen_paths.insert(dir.path.to_lowercase()) {
+            all_dir_paths.push(dir.path.clone());
+        }
+    }
+    all_dir_paths.sort_by_key(|path| path.matches('\\').count());
+    let insert_dir_sql = "INSERT INTO dirs (path, parent_id, name, mtime, created, file_id) \
+                          VALUES (?1, ?2, ?3, 0, 0, '')";
+    {
+        let mut statement = tx.prepare(insert_dir_sql).expect("准备插入目录语句失败");
+        for path in &all_dir_paths {
+            let parent_path = path.rfind('\\').map(|index| path[..index].to_string());
+            let parent_id = parent_path
+                .as_ref()
+                .and_then(|parent| path_to_id.get(&parent.to_lowercase()).copied());
+            let name = match path.rfind('\\') {
+                Some(index) => path[index + 1..].to_string(),
+                None => path.clone(),
+            };
+            statement
+                .execute(params![path, parent_id, name])
+                .expect("插入目录行失败");
+            let id = tx.last_insert_rowid();
+            path_to_id.insert(path.to_lowercase(), id);
+        }
+    }
+
     let insert_sql = "INSERT OR REPLACE INTO entries \
-(path, name, parent, is_dir, bucket, name_cf, scan_id) \
-VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)";
+(dir_id, name, is_dir, bucket, name_cf, scan_id) \
+VALUES (?1, ?2, ?3, ?4, ?5, ?6)";
     {
         let mut statement = tx.prepare(insert_sql).expect("准备插入语句失败");
         for dir in &dirs {
-            insert_entry(&mut statement, &dir.path, &dir.name, &dir.parent, 1, 1)
-                .expect("插入目录行失败");
+            let parent_id = path_to_id
+                .get(&dir.parent.to_lowercase())
+                .copied()
+                .unwrap_or_else(|| panic!("缺少父目录行：{}", dir.parent));
+            insert_entry(&mut statement, parent_id, &dir.name, 1, 1).expect("插入目录行失败");
         }
 
         let leaf_count = leaves.len();
@@ -595,19 +639,21 @@ VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)";
             } else {
                 per_leaf
             };
+            let leaf_id = path_to_id
+                .get(&leaf.to_lowercase())
+                .copied()
+                .unwrap_or_else(|| panic!("缺少叶子目录行：{leaf}"));
             let mut used: HashSet<String> = HashSet::with_capacity(count * 2);
             for _ in 0..count {
                 let mut candidate = generate_file_name(&mut rng, file_index);
                 let mut suffix = 1u32;
                 while !used.insert(candidate.clone()) {
-                    // 同一目录内重名时附加序号，保证 path 唯一。
+                    // 同一目录内重名时附加序号，保证 (dir_id, name) 唯一。
                     candidate = format!("{}_{suffix}", generate_file_name(&mut rng, file_index));
                     suffix += 1;
                 }
                 file_index += 1;
-                let path = format!("{leaf}\\{candidate}");
-                insert_entry(&mut statement, &path, &candidate, leaf, 0, 1)
-                    .expect("插入文件行失败");
+                insert_entry(&mut statement, leaf_id, &candidate, 0, 1).expect("插入文件行失败");
             }
         }
     }
@@ -616,6 +662,17 @@ VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)";
         [],
     )
     .expect("写入 meta 失败");
+    for (key, value) in [
+        ("count_entries", dir_count + file_total),
+        ("count_dirs", dir_count),
+        ("count_files", file_total),
+    ] {
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+            params![key, value.to_string()],
+        )
+        .expect("写入计数 meta 失败");
+    }
     tx.commit().expect("提交合成数据失败");
     conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
         .expect("检查点失败");

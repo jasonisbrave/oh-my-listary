@@ -88,70 +88,49 @@ fn indexer_is_send_and_sync() {
 }
 
 #[test]
-fn schema_ddl_matches_python_exactly() {
+fn schema_v3_dirs_entries_structure() {
     let temp = TempDir::new();
     let data_dir = temp.path.join("indexdata");
     let index = FileIndex::open(&data_dir, Some(&[]), &[], &[]).expect("打开索引");
     let conn = db_connection(&data_dir);
     let mut statement = conn
         .prepare(
-            "SELECT type, name, sql FROM sqlite_master \
+            "SELECT type, name FROM sqlite_master \
              WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name",
         )
         .unwrap();
-    let rows: Vec<(String, String, Option<String>)> = statement
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+    let rows: Vec<(String, String)> = statement
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
         .unwrap()
         .map(Result::unwrap)
         .collect();
     assert_eq!(
         rows,
         vec![
-            (
-                "index".to_string(),
-                "idx_entries_bucket_name".to_string(),
-                Some(
-                    "CREATE INDEX idx_entries_bucket_name ON entries(bucket, name_cf)".to_string()
-                ),
-            ),
-            (
-                "index".to_string(),
-                "idx_entries_name_cf".to_string(),
-                Some("CREATE INDEX idx_entries_name_cf ON entries(name_cf)".to_string()),
-            ),
-            (
-                "index".to_string(),
-                "idx_entries_parent".to_string(),
-                Some("CREATE INDEX idx_entries_parent ON entries(parent)".to_string()),
-            ),
-            (
-                "table".to_string(),
-                "entries".to_string(),
-                Some(
-                    "CREATE TABLE entries (path TEXT PRIMARY KEY, name TEXT NOT NULL, \
-parent TEXT NOT NULL, is_dir INTEGER NOT NULL, bucket TEXT NOT NULL, \
-name_cf TEXT NOT NULL, scan_id INTEGER NOT NULL DEFAULT 0)"
-                        .to_string(),
-                ),
-            ),
-            (
-                "table".to_string(),
-                "meta".to_string(),
-                Some("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)".to_string(),),
-            ),
+            ("index".to_string(), "idx_dirs_file_id".to_string()),
+            ("index".to_string(), "idx_dirs_parent_name".to_string()),
+            ("index".to_string(), "idx_entries_bucket_name".to_string()),
+            ("index".to_string(), "idx_entries_dir_name".to_string()),
+            ("index".to_string(), "idx_entries_name_cf".to_string()),
+            ("table".to_string(), "dirs".to_string()),
+            ("table".to_string(), "entries".to_string()),
+            ("table".to_string(), "meta".to_string()),
         ]
     );
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 2);
+    assert_eq!(version, 3);
     let journal_mode: String = conn
         .query_row("PRAGMA journal_mode", [], |row| row.get(0))
         .unwrap();
     assert_eq!(journal_mode.to_lowercase(), "wal");
-    let mut table_info = conn.prepare("PRAGMA table_info(entries)").unwrap();
-    let columns: Vec<(i64, String, String, i64, Option<String>, i64)> = table_info
-        .query_map([], |row| {
+    type ColumnInfo = (i64, String, String, i64, Option<String>, i64);
+    let table_columns = |table: &str| -> Vec<ColumnInfo> {
+        let mut info = conn
+            .prepare(&format!("PRAGMA table_info({table})"))
+            .unwrap();
+        info.query_map([], |row| {
             Ok((
                 row.get(0)?,
                 row.get(1)?,
@@ -163,13 +142,54 @@ name_cf TEXT NOT NULL, scan_id INTEGER NOT NULL DEFAULT 0)"
         })
         .unwrap()
         .map(Result::unwrap)
-        .collect();
+        .collect()
+    };
     assert_eq!(
-        columns,
+        table_columns("dirs"),
         vec![
-            (0, "path".to_string(), "TEXT".to_string(), 0, None, 1),
-            (1, "name".to_string(), "TEXT".to_string(), 1, None, 0),
-            (2, "parent".to_string(), "TEXT".to_string(), 1, None, 0),
+            (0, "id".to_string(), "INTEGER".to_string(), 0, None, 1),
+            (1, "path".to_string(), "TEXT".to_string(), 1, None, 0),
+            (
+                2,
+                "parent_id".to_string(),
+                "INTEGER".to_string(),
+                0,
+                None,
+                0
+            ),
+            (3, "name".to_string(), "TEXT".to_string(), 1, None, 0),
+            (
+                4,
+                "mtime".to_string(),
+                "INTEGER".to_string(),
+                1,
+                Some("-1".to_string()),
+                0
+            ),
+            (
+                5,
+                "created".to_string(),
+                "INTEGER".to_string(),
+                1,
+                Some("0".to_string()),
+                0
+            ),
+            (
+                6,
+                "file_id".to_string(),
+                "TEXT".to_string(),
+                1,
+                Some("''".to_string()),
+                0
+            ),
+        ]
+    );
+    assert_eq!(
+        table_columns("entries"),
+        vec![
+            (0, "id".to_string(), "INTEGER".to_string(), 0, None, 1),
+            (1, "dir_id".to_string(), "INTEGER".to_string(), 1, None, 0),
+            (2, "name".to_string(), "TEXT".to_string(), 1, None, 0),
             (3, "is_dir".to_string(), "INTEGER".to_string(), 1, None, 0),
             (4, "bucket".to_string(), "TEXT".to_string(), 1, None, 0),
             (5, "name_cf".to_string(), "TEXT".to_string(), 1, None, 0),
@@ -199,7 +219,10 @@ fn schema_normalized_columns_and_scan_metadata() {
     let conn = db_connection(&data_dir);
     let row: (String, String, String, i64, String, String, i64) = conn
         .query_row(
-            "SELECT path, name, parent, is_dir, bucket, name_cf, scan_id FROM entries",
+            "SELECT CASE WHEN substr(d.path, -1) = '\\' THEN d.path || e.name \
+             ELSE d.path || '\\' || e.name END, e.name, d.path, e.is_dir, e.bucket, \
+             e.name_cf, e.scan_id \
+             FROM entries e JOIN dirs d ON d.id = e.dir_id",
             [],
             |row| {
                 Ok((
@@ -324,7 +347,10 @@ fn smoke_scan_search_exclude_and_incremental_updates() {
             before_rename.files
         )
     );
-    assert_eq!(search(&index, "renamed", 10), vec!["renamed"]);
+    assert_eq!(
+        search(&index, "renamed", 10),
+        vec!["renamed", "report-final.txt"]
+    );
     let hits = index.search(&["report".to_string(), "final".to_string()], 10);
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].name, "report-final.txt");

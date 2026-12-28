@@ -58,7 +58,7 @@ fn open_index(data_dir: &Path, root: &Path) -> FileIndex {
 }
 
 fn scan(index: &FileIndex) {
-    index.start_scan(false, None).expect("启动扫描");
+    index.start_scan(true, None).expect("启动扫描");
     assert!(
         index.wait_idle(Some(Duration::from_secs(10))),
         "扫描未在 10 秒内完成"
@@ -83,7 +83,12 @@ fn db_connection(data_dir: &Path) -> Connection {
 /// `(rowid, path, is_dir, scan_id)`，按 path 排序。
 fn snapshot(conn: &Connection) -> Vec<(i64, String, i64, i64)> {
     let mut statement = conn
-        .prepare("SELECT rowid, path, is_dir, scan_id FROM entries ORDER BY path")
+        .prepare(
+            "SELECT e.rowid, \
+             CASE WHEN substr(d.path, -1) = '\\' THEN d.path || e.name ELSE d.path || '\\' || e.name END AS path, \
+             e.is_dir, e.scan_id \
+             FROM entries e JOIN dirs d ON d.id = e.dir_id ORDER BY path",
+        )
         .expect("准备查询");
     statement
         .query_map([], |row| {

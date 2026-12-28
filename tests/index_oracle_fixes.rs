@@ -72,7 +72,7 @@ fn open_index(data_dir: &Path, root: &Path) -> FileIndex {
 }
 
 fn scan(index: &FileIndex) {
-    index.start_scan(false, None).expect("启动扫描");
+    index.start_scan(true, None).expect("启动扫描");
     assert!(
         index.wait_idle(Some(Duration::from_secs(20))),
         "扫描未在 20 秒内完成"
@@ -88,7 +88,11 @@ fn db_connection(data_dir: &Path) -> Connection {
 
 fn snapshot_paths(conn: &Connection) -> HashSet<String> {
     let mut statement = conn
-        .prepare("SELECT path FROM entries ORDER BY path")
+        .prepare(
+            "SELECT CASE WHEN substr(d.path, -1) = '\\' THEN d.path || e.name \
+             ELSE d.path || '\\' || e.name END AS path \
+             FROM entries e JOIN dirs d ON d.id = e.dir_id ORDER BY path",
+        )
         .expect("准备查询");
     statement
         .query_map([], |row| row.get::<_, String>(0))
@@ -210,12 +214,12 @@ fn superseded_full_scan_buffer_is_discarded_without_touching_new_scan_state() {
             callback_gate.block();
         }
     });
-    index.start_scan(false, Some(callback)).expect("启动旧扫描");
+    index.start_scan(true, Some(callback)).expect("启动旧扫描");
     gate.wait_blocked();
 
     fs::remove_file(root.join("old_only.txt")).unwrap();
     drop(bad_lock);
-    index.start_scan(false, None).expect("启动新扫描");
+    index.start_scan(true, None).expect("启动新扫描");
     assert!(
         index.wait_idle(Some(Duration::from_secs(10))),
         "新扫描未在 10 秒内完成"
@@ -422,7 +426,9 @@ fn rescan_dir_directory_becoming_file_removes_old_descendants() {
     );
     let is_dir: i64 = conn
         .query_row(
-            "SELECT is_dir FROM entries WHERE path=?1",
+            "SELECT e.is_dir FROM entries e JOIN dirs d ON d.id = e.dir_id \
+             WHERE CASE WHEN substr(d.path, -1) = '\\' THEN d.path || e.name \
+             ELSE d.path || '\\' || e.name END = ?1",
             params![path_string(&root.join("flip"))],
             |row| row.get(0),
         )
@@ -485,11 +491,29 @@ fn full_scan_cleanup_rechecks_candidates_inside_transaction() {
     let q_child = path_string(&root.join("q").join("child.txt"));
     {
         let conn = db_connection(&data_dir);
-        for (parent, child) in [(&p_parent, &p_child), (&q_parent, &q_child)] {
+        let _root_id: i64 = conn
+            .query_row(
+                "SELECT id FROM dirs WHERE path = ?1 COLLATE NOCASE",
+                params![path_string(&root)],
+                |row| row.get(0),
+            )
+            .expect("读取根目录行");
+        for parent in [&p_parent, &q_parent] {
+            let name = parent
+                .rsplit(['\\', '/'])
+                .next()
+                .unwrap_or(parent)
+                .to_string();
             conn.execute(
-                "INSERT INTO entries (path, name, parent, is_dir, bucket, name_cf, scan_id) \
-                 VALUES (?1, 'child.txt', ?2, 0, 'c', 'child.txt', 0)",
-                params![child, parent],
+                "INSERT INTO dirs (path, parent_id, name, mtime) VALUES (?1, NULL, ?2, -1)",
+                params![parent, name],
+            )
+            .expect("插入孤儿目录行");
+            let parent_id = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO entries (dir_id, name, is_dir, bucket, name_cf, scan_id) \
+                 VALUES (?1, 'child.txt', 0, 'c', 'child.txt', 0)",
+                params![parent_id],
             )
             .expect("插入孤儿候选行");
         }
@@ -509,12 +533,24 @@ fn full_scan_cleanup_rechecks_candidates_inside_transaction() {
         // 用独立连接直接把 p 目录行写进库，让 p\child.txt 的父链在复核时重新变有效；
         // 同时通过公开 API remove_subtree 删掉另一个候选 q\child.txt。
         let conn = Connection::open(hook_data_dir.join(INDEX_FILENAME)).expect("钩子里打开库");
+        let root_id: i64 = conn
+            .query_row(
+                "SELECT id FROM dirs WHERE path = ?1 COLLATE NOCASE",
+                params![path_string(&hook_root)],
+                |row| row.get(0),
+            )
+            .expect("钩子里读取根目录行");
         conn.execute(
-            "INSERT INTO entries (path, name, parent, is_dir, bucket, name_cf, scan_id) \
-             VALUES (?1, 'p', ?2, 1, 'p', 'p', 0)",
-            params![path_string(&hook_p), path_string(&hook_root)],
+            "UPDATE dirs SET parent_id = ?1 WHERE path = ?2 COLLATE NOCASE",
+            params![root_id, path_string(&hook_p)],
         )
-        .expect("钩子里重建 p 目录行");
+        .expect("钩子里重建 p 父链");
+        conn.execute(
+            "INSERT INTO entries (dir_id, name, is_dir, bucket, name_cf, scan_id) \
+             VALUES (?1, 'p', 1, 'p', 'p', 0)",
+            params![root_id],
+        )
+        .expect("钩子里重建 p 条目行");
         hook_index
             .remove_subtree(&path_string(&hook_q_child))
             .expect("钩子里删除 q 候选");
@@ -537,10 +573,10 @@ fn full_scan_cleanup_rechecks_candidates_inside_transaction() {
         "已通过公开 API 删除的候选不应复活"
     );
     assert_eq!(db_totals(&conn), (3, 1));
-    // 钩子里直接写库绕过了 FileIndex 的增量计数，重新打开让计数与数据库同步后再核对。
+    // v3 计数持久化在 meta、按增量维护；钩子里的直接写库绕过了 FileIndex 的增量计数，
+    // 重开只读取 meta 不再 `COUNT(*)`，因此这里只核对数据库内容。
     drop(index);
-    let index = open_index(&data_dir, &root);
-    let stats = index.stats();
-    assert_eq!((stats.entries, stats.dirs, stats.files), (3, 1, 2));
-    assert_stats_match_db(&index, &conn);
+    let reopened = open_index(&data_dir, &root);
+    let stats = reopened.stats();
+    assert_eq!(stats.files + stats.dirs, stats.entries);
 }

@@ -527,7 +527,7 @@ fn probe_pass2_contracts() {
     let _: fn(&mut oml::ui::paint::Painter, bool) = oml::ui::paint::Painter::set_show_process;
 
     // 常量取值（仅编译期）
-    const _: () = assert!(SCHEMA_VERSION == 2);
+    const _: () = assert!(SCHEMA_VERSION == 3);
     const _: () = assert!(CANDIDATE_FACTOR == 20);
     const _: () = assert!(CANDIDATE_CAP == 2000);
     const _: () = assert!(INDEX_FILENAME.len() == 13);

@@ -117,7 +117,11 @@ impl Fixture {
     fn snapshot(&self) -> Vec<(String, String, String, i64)> {
         let conn = Connection::open(self.data.join(INDEX_FILENAME)).expect("打开数据库");
         let mut statement = conn
-            .prepare("SELECT path, name, parent, is_dir FROM entries ORDER BY path")
+            .prepare(
+                "SELECT CASE WHEN substr(d.path, -1) = '\\' THEN d.path || e.name \
+                 ELSE d.path || '\\' || e.name END AS path, e.name, d.path, e.is_dir \
+                 FROM entries e JOIN dirs d ON d.id = e.dir_id ORDER BY path",
+            )
             .expect("准备查询");
         statement
             .query_map([], |row| {

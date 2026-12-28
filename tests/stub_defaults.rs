@@ -153,7 +153,7 @@ fn pass2_contract_constants_match_python() {
         FILE_SEARCH_MODE_LABEL, LABELS, RANGES,
     };
 
-    assert_eq!(SCHEMA_VERSION, 2);
+    assert_eq!(SCHEMA_VERSION, 3);
     assert_eq!(INDEX_FILENAME, "index.sqlite3");
     assert_eq!(CANDIDATE_FACTOR, 20);
     assert_eq!(CANDIDATE_CAP, 2000);
