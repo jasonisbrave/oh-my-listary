@@ -20,7 +20,7 @@ pub const LABELS: [(&str, &str); 4] = [
     ("font_size", "字体大小"),
     ("max_results", "最多结果数"),
 ];
-pub const BOOL_FIELDS: [&str; 3] = ["double_ctrl", "show_process", "topmost"];
+pub const BOOL_FIELDS: [&str; 4] = ["double_ctrl", "show_process", "topmost", "remember_recent"];
 pub const FILE_SEARCH_MODE_LABEL: &str = "文件搜索模式";
 pub const FILE_SEARCH_MAX_LABEL: &str = "文件搜索最多显示条数";
 pub const BUILTIN_LIST_LABELS: [(&str, &str); 3] = [

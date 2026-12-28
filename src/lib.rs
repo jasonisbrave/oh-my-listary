@@ -21,6 +21,7 @@ pub mod launcher;
 pub mod logging;
 pub mod messages;
 pub mod pinyin;
+pub mod recency;
 pub mod search;
 pub mod settings_form;
 pub mod single_instance;

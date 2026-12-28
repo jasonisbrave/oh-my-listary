@@ -9,6 +9,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value, json};
 
@@ -66,6 +67,7 @@ pub struct Config {
     pub font_size: i32,
     pub show_process: bool,
     pub topmost: bool,
+    pub remember_recent: bool,
     pub theme: String,
     pub file_search: FileSearchConfig,
 }
@@ -82,6 +84,7 @@ impl Default for Config {
             font_size: 14,
             show_process: true,
             topmost: true,
+            remember_recent: true,
             theme: "dark".to_string(),
             file_search: FileSearchConfig::default(),
         }
@@ -322,6 +325,9 @@ impl Config {
         if let Some(value) = object.get("topmost") {
             config.topmost = normalize_bool(value, defaults.topmost);
         }
+        if let Some(value) = object.get("remember_recent") {
+            config.remember_recent = normalize_bool(value, defaults.remember_recent);
+        }
         if let Some(Value::String(theme)) = object.get("theme") {
             config.theme = theme.clone();
         }
@@ -343,6 +349,7 @@ impl Config {
             "font_size": self.font_size,
             "show_process": self.show_process,
             "topmost": self.topmost,
+            "remember_recent": self.remember_recent,
             "theme": self.theme,
             "file_search": {
                 "mode": self.file_search.mode,
@@ -574,11 +581,29 @@ pub fn instance_identity() -> InstanceIdentity {
     }
 }
 
+/// `state.json` 中 `recency` 对象的条目上限。
+pub const MAX_RECENCY_ENTRIES: usize = 256;
+
+/// 单个应用的使用记录：累计次数与最近一次作为前台应用的时间（Unix 毫秒）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RecencyEntry {
+    pub count: u32,
+    pub last: u64,
+}
+
 /// 使用频次状态，对应 `state.json`。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AppState {
-    /// 窗口/路径复用次数/时间到频次的映射。
-    pub recency: HashMap<String, u32>,
+    /// 小写 exe 文件名到使用记录的映射。
+    pub recency: HashMap<String, RecencyEntry>,
+}
+
+/// 当前 Unix 时间（毫秒）；系统时钟异常时返回 0。
+pub fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
 }
 
 fn parse_recency_count(value: &Value) -> Option<u32> {
@@ -607,7 +632,116 @@ fn parse_recency_count(value: &Value) -> Option<u32> {
     }
 }
 
+fn parse_recency_last(value: &Value) -> Option<u64> {
+    match value {
+        Value::Bool(_) => None,
+        Value::Number(number) => {
+            if let Some(n) = number.as_i64() {
+                u64::try_from(n).ok()
+            } else if let Some(n) = number.as_u64() {
+                Some(n)
+            } else {
+                let n = number.as_f64()?;
+                if n.is_finite() && n.trunc() >= 0.0 && n.trunc() <= u64::MAX as f64 {
+                    Some(n.trunc() as u64)
+                } else {
+                    None
+                }
+            }
+        }
+        Value::String(text) => text.trim().parse::<u64>().ok(),
+        _ => None,
+    }
+}
+
+fn parse_recency_entry(value: &Value) -> Option<RecencyEntry> {
+    if let Some(object) = value.as_object() {
+        if !object.contains_key("count") && !object.contains_key("last") {
+            return None;
+        }
+        let count = match object.get("count") {
+            Some(raw) => parse_recency_count(raw)?,
+            None => 0,
+        };
+        let last = object.get("last").and_then(parse_recency_last).unwrap_or(0);
+        Some(RecencyEntry { count, last })
+    } else {
+        parse_recency_count(value).map(|count| RecencyEntry { count, last: 0 })
+    }
+}
+
+/// 把记录键归一化为小写 exe 文件名：丢弃 `|` 之后的旧标题部分与任何路径前缀。
+pub fn normalize_recency_key(key: &str) -> Option<String> {
+    let before_title = key.split('|').next().unwrap_or(key).trim();
+    let file_name = before_title
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(before_title)
+        .trim();
+    if file_name.is_empty() {
+        None
+    } else {
+        Some(file_name.to_lowercase())
+    }
+}
+
+/// 超过上限时淘汰 `(last, count)` 最小的条目（并列时淘汰字典序更小的键）。
+pub(crate) fn cap_recency_entries(entries: &mut HashMap<String, RecencyEntry>) {
+    if entries.len() <= MAX_RECENCY_ENTRIES {
+        return;
+    }
+    let mut keys: Vec<String> = entries.keys().cloned().collect();
+    keys.sort_by(|a, b| {
+        let ea = entries[a];
+        let eb = entries[b];
+        (ea.last, ea.count, a.as_str()).cmp(&(eb.last, eb.count, b.as_str()))
+    });
+    let excess = entries.len() - MAX_RECENCY_ENTRIES;
+    for key in keys.into_iter().take(excess) {
+        entries.remove(&key);
+    }
+}
+
+fn parse_recency_map(value: Option<&Value>) -> HashMap<String, RecencyEntry> {
+    let mut entries: HashMap<String, RecencyEntry> = HashMap::new();
+    let Some(object) = value.and_then(Value::as_object) else {
+        return entries;
+    };
+    for (key, value) in object {
+        let Some(entry) = parse_recency_entry(value) else {
+            continue;
+        };
+        let Some(normalized) = normalize_recency_key(key) else {
+            continue;
+        };
+        let merged = entries.entry(normalized).or_default();
+        merged.count = merged.count.saturating_add(entry.count);
+        merged.last = merged.last.max(entry.last);
+    }
+    cap_recency_entries(&mut entries);
+    entries
+}
+
+fn recency_to_json(entries: &HashMap<String, RecencyEntry>) -> Value {
+    let mut keys: Vec<&String> = entries.keys().collect();
+    keys.sort();
+    let mut object = Map::new();
+    for key in keys {
+        let entry = entries[key];
+        object.insert(
+            key.clone(),
+            json!({
+                "count": entry.count,
+                "last": entry.last,
+            }),
+        );
+    }
+    Value::Object(object)
+}
+
 /// 读取状态文件；文件不存在、非法 JSON 或结构不对时返回空状态。
+///
+/// 兼容旧的 `"key": count` 写法与 `exe|title` 键：按 exe 聚合次数，标题在下次写回时消失。
 pub fn load_state() -> AppState {
     let path = state_path();
     let Ok(text) = fs::read_to_string(&path) else {
@@ -619,29 +753,51 @@ pub fn load_state() -> AppState {
     let Some(root) = value.as_object() else {
         return AppState::default();
     };
-    let Some(recency) = root.get("recency").and_then(Value::as_object) else {
-        return AppState::default();
-    };
-    let mut state = AppState::default();
-    for (key, value) in recency {
-        if let Some(count) = parse_recency_count(value) {
-            state.recency.insert(key.clone(), count);
-        }
+    AppState {
+        recency: parse_recency_map(root.get("recency")),
     }
-    state
 }
 
-/// 记录一次使用并原子写回 `state.json`，保留根对象中的未知键。
-pub fn record_use(key: &str) -> io::Result<()> {
+/// 记录一次应用使用（按小写 exe 文件名）并原子写回 `state.json`，保留根对象中的未知键。
+///
+/// `remember_recent` 为 `false` 时不写回，也不删除已有数据。
+pub fn record_app_use(exe: &str) -> io::Result<()> {
+    if !Config::load().remember_recent {
+        return Ok(());
+    }
+    let Some(exe) = normalize_recency_key(exe) else {
+        return Ok(());
+    };
     let target = state_path();
     let mut root = read_json_object(&target);
-    if !matches!(root.get("recency"), Some(Value::Object(_))) {
-        root.insert("recency".to_string(), Value::Object(Map::new()));
+    let mut entries = parse_recency_map(root.get("recency"));
+    let entry = entries.entry(exe).or_default();
+    entry.count = entry.count.saturating_add(1);
+    entry.last = now_unix_ms();
+    cap_recency_entries(&mut entries);
+    root.insert("recency".to_string(), recency_to_json(&entries));
+    atomic_write_json(&target, &Value::Object(root))
+}
+
+/// 把给定记录表原子写回 `state.json`，保留根对象中的未知键。
+///
+/// `remember_recent` 为 `false` 时不写回，也不删除已有数据。
+pub fn save_recency(entries: &HashMap<String, RecencyEntry>) -> io::Result<()> {
+    if !Config::load().remember_recent {
+        return Ok(());
     }
-    let Some(recency) = root.get_mut("recency").and_then(Value::as_object_mut) else {
-        return Err(io::Error::other("state.json 的 recency 结构无效"));
-    };
-    let current = recency.get(key).and_then(parse_recency_count).unwrap_or(0);
-    recency.insert(key.to_string(), Value::from(current.saturating_add(1)));
+    let mut normalized: HashMap<String, RecencyEntry> = HashMap::new();
+    for (key, entry) in entries {
+        let Some(key) = normalize_recency_key(key) else {
+            continue;
+        };
+        let merged = normalized.entry(key).or_default();
+        merged.count = merged.count.saturating_add(entry.count);
+        merged.last = merged.last.max(entry.last);
+    }
+    cap_recency_entries(&mut normalized);
+    let target = state_path();
+    let mut root = read_json_object(&target);
+    root.insert("recency".to_string(), recency_to_json(&normalized));
     atomic_write_json(&target, &Value::Object(root))
 }

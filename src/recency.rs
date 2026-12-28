@@ -1,0 +1,456 @@
+//! 最近使用应用跟踪：通过 `SetWinEventHook` 监听前台窗口变化并维护内存记录表。
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, WPARAM};
+use windows::Win32::System::Threading::{
+    GetCurrentThreadId, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    QueryFullProcessImageNameW,
+};
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DispatchMessageW, EVENT_SYSTEM_FOREGROUND, GetMessageW, GetWindowThreadProcessId, MSG,
+    PM_NOREMOVE, PeekMessageW, PostThreadMessageW, TranslateMessage, WINEVENT_OUTOFCONTEXT,
+    WM_QUIT,
+};
+use windows::core::PWSTR;
+
+use crate::config::{self, RecencyEntry};
+use crate::win::error::WinError;
+
+/// 写回 `state.json` 的最小间隔。
+pub const WRITE_INTERVAL: Duration = Duration::from_secs(5);
+/// pid → exe 名缓存上限。
+pub const PID_CACHE_LIMIT: usize = 512;
+
+/// 最近使用记录的内存表，带脏标记与写回节流时间。
+#[derive(Debug, Clone)]
+pub struct RecencyTable {
+    entries: HashMap<String, RecencyEntry>,
+    dirty: bool,
+    last_write: Option<Instant>,
+}
+
+impl RecencyTable {
+    pub fn new(entries: HashMap<String, RecencyEntry>) -> Self {
+        Self {
+            entries,
+            dirty: false,
+            last_write: None,
+        }
+    }
+
+    /// 记录一次前台激活；键按小写 exe 文件名归一化，空键忽略。
+    pub fn record(&mut self, exe: &str, now_ms: u64) -> bool {
+        let Some(key) = config::normalize_recency_key(exe) else {
+            return false;
+        };
+        let entry = self.entries.entry(key).or_default();
+        entry.count = entry.count.saturating_add(1);
+        entry.last = now_ms;
+        config::cap_recency_entries(&mut self.entries);
+        self.dirty = true;
+        true
+    }
+
+    pub fn snapshot(&self) -> HashMap<String, RecencyEntry> {
+        self.entries.clone()
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    /// 是否已到下一次允许写回的时间：有脏数据且从未写回或距上次写回不小于 `interval`。
+    pub fn is_due(&self, now: Instant, interval: Duration) -> bool {
+        self.dirty
+            && self
+                .last_write
+                .is_none_or(|last| now.saturating_duration_since(last) >= interval)
+    }
+
+    /// 标记已尝试写回并记录时间；即使写回失败也按节流间隔等待下次重试。
+    pub fn mark_written(&mut self, now: Instant) {
+        self.dirty = false;
+        self.last_write = Some(now);
+    }
+
+    /// 取出待写回的快照并清除脏标记（停止跟踪器时使用）。
+    pub fn take_dirty_snapshot(&mut self) -> Option<HashMap<String, RecencyEntry>> {
+        if self.dirty {
+            self.dirty = false;
+            Some(self.snapshot())
+        } else {
+            None
+        }
+    }
+}
+
+static ACTIVE_TABLE: OnceLock<Mutex<Option<Arc<Mutex<RecencyTable>>>>> = OnceLock::new();
+
+fn active_slot() -> &'static Mutex<Option<Arc<Mutex<RecencyTable>>>> {
+    ACTIVE_TABLE.get_or_init(|| Mutex::new(None))
+}
+
+fn set_active_table(table: Arc<Mutex<RecencyTable>>) {
+    let mut slot = active_slot()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *slot = Some(table);
+}
+
+fn clear_active_table(table: &Arc<Mutex<RecencyTable>>) {
+    let mut slot = active_slot()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if slot
+        .as_ref()
+        .is_some_and(|active| Arc::ptr_eq(active, table))
+    {
+        *slot = None;
+    }
+}
+
+/// 当前活跃跟踪器的内存表；未启动跟踪器时为 `None`。
+pub fn tracker() -> Option<Arc<Mutex<RecencyTable>>> {
+    active_slot().lock().ok().and_then(|slot| slot.clone())
+}
+
+/// 当前内存记录表快照；未启动跟踪器时为空。
+pub fn current() -> HashMap<String, RecencyEntry> {
+    tracker()
+        .map(|table| {
+            table
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .snapshot()
+        })
+        .unwrap_or_default()
+}
+
+/// 前台窗口跟踪器句柄；`Drop` 时会停止线程并最终写回。
+pub struct RecencyTracker {
+    table: Arc<Mutex<RecencyTable>>,
+    thread_id: u32,
+    join: Option<JoinHandle<()>>,
+}
+
+impl RecencyTracker {
+    /// 启动专用跟踪线程并安装 `EVENT_SYSTEM_FOREGROUND` 钩子。
+    ///
+    /// 钩子安装失败只记录警告并返回不活跃的句柄，不会 panic。
+    pub fn start() -> Self {
+        let initial = config::load_state().recency;
+        let table = Arc::new(Mutex::new(RecencyTable::new(initial)));
+        let thread_table = Arc::clone(&table);
+        let (ready_tx, ready_rx) = mpsc::channel::<Result<u32, String>>();
+        let join = match thread::Builder::new()
+            .name("oml-recency".to_string())
+            .spawn(move || tracker_thread(thread_table, ready_tx))
+        {
+            Ok(handle) => handle,
+            Err(err) => {
+                crate::logging::warn(&format!("创建最近使用跟踪线程失败：{err}"));
+                return Self {
+                    table,
+                    thread_id: 0,
+                    join: None,
+                };
+            }
+        };
+        match ready_rx.recv() {
+            Ok(Ok(thread_id)) => Self {
+                table,
+                thread_id,
+                join: Some(join),
+            },
+            Ok(Err(err)) => {
+                crate::logging::warn(&format!("最近使用跟踪器启动失败：{err}"));
+                let _ = join.join();
+                Self {
+                    table,
+                    thread_id: 0,
+                    join: None,
+                }
+            }
+            Err(_) => {
+                crate::logging::warn("最近使用跟踪线程在就绪前退出");
+                let _ = join.join();
+                Self {
+                    table,
+                    thread_id: 0,
+                    join: None,
+                }
+            }
+        }
+    }
+
+    /// 停止跟踪线程并最终写回未持久化的记录；可重复调用。
+    pub fn stop(&mut self) {
+        if self.thread_id != 0 {
+            // SAFETY: thread_id 由工作线程在建立消息队列后发布；线程仍存活时投递 WM_QUIT 有效。
+            if let Err(err) =
+                unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0)) }
+            {
+                crate::logging::warn(&format!("停止最近使用跟踪线程失败：{err}"));
+            }
+            self.thread_id = 0;
+        }
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+        let snapshot = {
+            let mut table = self
+                .table
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            table.take_dirty_snapshot()
+        };
+        if let Some(snapshot) = snapshot
+            && let Err(err) = config::save_recency(&snapshot)
+        {
+            crate::logging::warn(&format!("写回最近使用记录失败：{err}"));
+        }
+        clear_active_table(&self.table);
+    }
+}
+
+impl Drop for RecencyTracker {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+thread_local! {
+    static PID_CACHE: RefCell<HashMap<u32, String>> = RefCell::new(HashMap::new());
+}
+
+fn tracker_thread(table: Arc<Mutex<RecencyTable>>, ready: mpsc::Sender<Result<u32, String>>) {
+    // SAFETY: GetCurrentThreadId 无参数且对任意线程安全。
+    let thread_id = unsafe { GetCurrentThreadId() };
+    // 先强制创建本线程的消息队列，保证主线程随后 PostThreadMessageW(WM_QUIT) 不会失败。
+    let mut peek = MSG::default();
+    // SAFETY: peek 是有效可写 MSG，PM_NOREMOVE 不取走消息。
+    let _ = unsafe { PeekMessageW(&mut peek, None, 0, 0, PM_NOREMOVE) };
+
+    // SAFETY: 回调是符合 WINEVENTPROC 签名的 extern "system" 函数；hmod 为 None 配合
+    // WINEVENT_OUTOFCONTEXT 使用，回调在本线程的消息循环中分派。
+    let hook = unsafe {
+        SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            None,
+            Some(foreground_event_proc),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT,
+        )
+    };
+    if hook.0.is_null() {
+        let err = WinError::last();
+        let _ = ready.send(Err(format!("{err}")));
+        return;
+    }
+    set_active_table(Arc::clone(&table));
+    let _ = ready.send(Ok(thread_id));
+
+    let mut msg = MSG::default();
+    loop {
+        // SAFETY: msg 是有效可写 MSG；GetMessageW 返回 0 为 WM_QUIT，-1 为错误。
+        let result = unsafe { GetMessageW(&mut msg, None, 0, 0) };
+        if result.0 <= 0 {
+            if result.0 < 0 {
+                let err = WinError::last();
+                crate::logging::warn(&format!("最近使用跟踪线程消息循环失败：{err}"));
+            }
+            break;
+        }
+        // SAFETY: msg 由 GetMessageW 填充，在本轮内有效。
+        unsafe {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+
+    // SAFETY: hook 由本线程安装且仍然有效。
+    let _ = unsafe { UnhookWinEvent(hook) };
+    drop(table);
+}
+
+fn process_exe_name(pid: u32) -> Option<String> {
+    if pid == 0 || pid == std::process::id() {
+        return None;
+    }
+    let cached = PID_CACHE.with(|cache| cache.borrow().get(&pid).cloned());
+    if let Some(name) = cached {
+        return Some(name);
+    }
+    // SAFETY: OpenProcess 只接收标量参数；成功返回拥有的进程句柄，失败返回 Err。
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let mut buffer = vec![0u16; 32768];
+    let mut size = buffer.len() as u32;
+    // SAFETY: handle 是本函数拥有的有效句柄；buffer 可写且长度等于初始 size。
+    let queried = unsafe {
+        QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buffer.as_mut_ptr()),
+            &mut size,
+        )
+    };
+    // SAFETY: handle 由 OpenProcess 返回且尚未关闭。
+    let _ = unsafe { CloseHandle(handle) };
+    queried.ok()?;
+    let path = String::from_utf16_lossy(&buffer[..(size as usize).min(buffer.len())]);
+    let file_name = path.rsplit(['\\', '/']).next().unwrap_or("").trim();
+    if file_name.is_empty() {
+        return None;
+    }
+    let normalized = file_name.to_lowercase();
+    PID_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= PID_CACHE_LIMIT && !cache.contains_key(&pid) {
+            cache.clear();
+        }
+        cache.insert(pid, normalized.clone());
+    });
+    Some(normalized)
+}
+
+unsafe extern "system" fn foreground_event_proc(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    hwnd: HWND,
+    _id_object: i32,
+    _id_child: i32,
+    _id_thread: u32,
+    _time: u32,
+) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    let mut pid = 0u32;
+    // SAFETY: pid 是本函数栈上的有效输出变量；hwnd 由系统传入。
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    if pid == 0 || pid == std::process::id() {
+        return;
+    }
+    let Some(exe) = process_exe_name(pid) else {
+        return;
+    };
+    let Some(table) = tracker() else {
+        return;
+    };
+    let now_ms = config::now_unix_ms();
+    let now = Instant::now();
+    let write_snapshot = {
+        let mut table = table
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !table.record(&exe, now_ms) {
+            return;
+        }
+        if table.is_due(now, WRITE_INTERVAL) {
+            table.mark_written(now);
+            Some(table.snapshot())
+        } else {
+            None
+        }
+    };
+    if let Some(snapshot) = write_snapshot
+        && let Err(err) = config::save_recency(&snapshot)
+    {
+        crate::logging::warn(&format!("写回最近使用记录失败：{err}"));
+    }
+}
+
+/// 用于测试：把 `exe` 归一化后的键写入给定表（仅暴露必要常量与类型时避免死代码）。
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::MAX_RECENCY_ENTRIES;
+
+    fn entry(count: u32, last: u64) -> RecencyEntry {
+        RecencyEntry { count, last }
+    }
+
+    #[test]
+    fn record_normalizes_key_and_updates_entry() {
+        let mut table = RecencyTable::new(HashMap::new());
+        assert!(table.record("C:\\Program Files\\Chrome.EXE|标题", 100));
+        assert!(table.record("chrome.exe", 250));
+        assert!(!table.record("   ", 300));
+        let snapshot = table.snapshot();
+        assert_eq!(snapshot.len(), 1);
+        assert_eq!(snapshot.get("chrome.exe"), Some(&entry(2, 250)));
+        assert!(table.is_dirty());
+    }
+
+    #[test]
+    fn record_saturates_count() {
+        let mut initial = HashMap::new();
+        initial.insert("app.exe".to_string(), entry(u32::MAX, 1));
+        let mut table = RecencyTable::new(initial);
+        assert!(table.record("app.exe", 42));
+        assert_eq!(table.snapshot().get("app.exe"), Some(&entry(u32::MAX, 42)));
+    }
+
+    #[test]
+    fn record_evicts_smallest_last_then_count() {
+        let mut initial = HashMap::new();
+        for i in 0..MAX_RECENCY_ENTRIES - 2 {
+            initial.insert(format!("old{i:03}.exe"), entry(1, (i as u64) + 10));
+        }
+        initial.insert("tie_low_count.exe".to_string(), entry(1, 5));
+        initial.insert("tie_high_count.exe".to_string(), entry(2, 5));
+        // 初始恰为上限；record 新应用后按 (last, count) 淘汰 tie_low_count。
+        let mut table = RecencyTable::new(initial);
+        assert!(table.record("new.exe", 999));
+        let snapshot = table.snapshot();
+        assert_eq!(snapshot.len(), MAX_RECENCY_ENTRIES);
+        assert!(snapshot.contains_key("new.exe"));
+        assert!(snapshot.contains_key("tie_high_count.exe"));
+        assert!(!snapshot.contains_key("tie_low_count.exe"));
+    }
+
+    #[test]
+    fn write_throttle_uses_injected_time() {
+        let base = Instant::now();
+        let mut table = RecencyTable::new(HashMap::new());
+        assert!(!table.is_due(base, WRITE_INTERVAL));
+
+        assert!(table.record("a.exe", 1));
+        assert!(table.is_due(base, WRITE_INTERVAL));
+        table.mark_written(base);
+        assert!(!table.is_dirty());
+        assert!(!table.is_due(base, WRITE_INTERVAL));
+
+        assert!(table.record("a.exe", 2));
+        assert!(!table.is_due(base + Duration::from_millis(4999), WRITE_INTERVAL));
+        assert!(table.is_due(base + WRITE_INTERVAL, WRITE_INTERVAL));
+        table.mark_written(base + WRITE_INTERVAL);
+        assert!(!table.is_dirty());
+
+        assert!(table.record("b.exe", 3));
+        assert!(!table.is_due(base + Duration::from_secs(6), WRITE_INTERVAL));
+        assert!(table.is_due(base + Duration::from_secs(10), WRITE_INTERVAL));
+        let pending = table.take_dirty_snapshot();
+        assert!(pending.is_some());
+        assert!(!table.is_dirty());
+        assert!(table.take_dirty_snapshot().is_none());
+    }
+
+    #[test]
+    fn hook_callback_signature_is_valid() {
+        // 编译期确认回调可转换为 WINEVENTPROC。
+        let _proc: unsafe extern "system" fn(HWINEVENTHOOK, u32, HWND, i32, i32, u32, u32) =
+            foreground_event_proc;
+    }
+}

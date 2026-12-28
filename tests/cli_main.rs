@@ -125,8 +125,8 @@ impl CliOps for FakeOps {
         true
     }
 
-    fn record_use(&mut self, key: &str) {
-        self.recorded.push(key.to_string());
+    fn record_app_use(&mut self, exe: &str) {
+        self.recorded.push(exe.to_string());
     }
 
     fn autostart_command(&mut self) -> String {
@@ -283,7 +283,7 @@ fn py_cli_jump_success_and_no_match() {
     assert_eq!(result.code, 0);
     assert_eq!(result.out, "jumped to: 编辑器 (foreground=ok)\n");
     assert_eq!(ops.forced, vec![100]);
-    assert_eq!(ops.recorded, vec!["Notepad.exe|编辑器".to_string()]);
+    assert_eq!(ops.recorded, vec!["Notepad.exe".to_string()]);
 
     let mut ops = FakeOps::default();
     ops.windows = vec![editor()];
@@ -313,7 +313,7 @@ fn py_cli_locate_flashes_reveals_and_records() {
     );
     assert_eq!(ops.flashed, vec![100]);
     assert_eq!(ops.revealed, vec![r"C:\Windows\notepad.exe".to_string()]);
-    assert_eq!(ops.recorded, vec!["Notepad.exe|编辑器".to_string()]);
+    assert_eq!(ops.recorded, vec!["Notepad.exe".to_string()]);
     assert!(result.err.is_empty());
 
     let mut ops = FakeOps::default();

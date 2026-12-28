@@ -3,7 +3,6 @@
 //! 环境变量是进程级状态：本文件所有涉及 `OML_DATA_DIR` 的用例都持有同一把全局锁，
 //! 并在结束时恢复原来的环境变量、删除临时目录。
 
-use std::collections::HashMap;
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -14,7 +13,8 @@ use std::sync::{Mutex, MutexGuard};
 use serde_json::{Value, json};
 
 use oml::config::{
-    AppState, Config, config_path, data_dir, instance_identity, load_state, record_use, state_path,
+    AppState, Config, RecencyEntry, config_path, data_dir, instance_identity, load_state,
+    record_app_use, state_path,
 };
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
@@ -159,14 +159,21 @@ fn py_template_and_recency_in_temp_dir() {
     assert_eq!(Config::load(), Config::default());
     assert_eq!(load_state(), AppState::default());
 
-    record_use("msedge.exe|OpenCode").expect("记录使用失败");
-    record_use("msedge.exe|OpenCode").expect("记录使用失败");
-    record_use("notepad.exe|notes").expect("记录使用失败");
+    record_app_use("msedge.exe").expect("记录使用失败");
+    record_app_use("msedge.exe").expect("记录使用失败");
+    record_app_use("notepad.exe").expect("记录使用失败");
     let state = load_state();
-    let mut expected = HashMap::new();
-    expected.insert("msedge.exe|OpenCode".to_string(), 2);
-    expected.insert("notepad.exe|notes".to_string(), 1);
-    assert_eq!(state.recency, expected);
+    assert_eq!(state.recency.len(), 2);
+    let edge = state.recency.get("msedge.exe").copied().unwrap_or_default();
+    assert_eq!(edge.count, 2);
+    assert!(edge.last > 0);
+    let notepad = state
+        .recency
+        .get("notepad.exe")
+        .copied()
+        .unwrap_or_default();
+    assert_eq!(notepad.count, 1);
+    assert!(notepad.last > 0);
     assert!(state_path().exists());
 }
 
@@ -278,7 +285,10 @@ fn py_load_recency_rejects_bad_structures_and_values() {
     .expect("写入状态失败");
     let state = load_state();
     assert_eq!(state.recency.len(), 1);
-    assert_eq!(state.recency.get("good"), Some(&3));
+    assert_eq!(
+        state.recency.get("good"),
+        Some(&RecencyEntry { count: 3, last: 0 })
+    );
 }
 
 // ---------- 本 lane 契约补充用例 ----------
@@ -437,19 +447,21 @@ fn rust_record_use_increments_and_preserves_unknown_keys() {
     )
     .expect("写入状态失败");
 
-    record_use("k").expect("记录使用失败");
-    record_use("k").expect("记录使用失败");
+    record_app_use("K").expect("记录使用失败");
+    record_app_use("k").expect("记录使用失败");
 
     let state = load_state();
-    assert_eq!(state.recency.get("k"), Some(&2));
-    assert_eq!(state.recency.get("other"), Some(&5));
+    assert_eq!(state.recency.get("k").map(|entry| entry.count), Some(2));
+    assert_eq!(state.recency.get("other").map(|entry| entry.count), Some(5));
     assert_eq!(state.recency.len(), 2);
 
     let saved: Value =
         serde_json::from_str(&fs::read_to_string(state_path()).expect("读取状态失败"))
             .expect("解析状态失败");
-    assert_eq!(saved["recency"]["k"], 2);
-    assert_eq!(saved["recency"]["other"], 5);
+    assert_eq!(saved["recency"]["k"]["count"], 2);
+    assert!(saved["recency"]["k"]["last"].as_u64().unwrap_or(0) > 0);
+    assert_eq!(saved["recency"]["other"]["count"], 5);
+    assert_eq!(saved["recency"]["other"]["last"], 0);
     assert_eq!(saved["unknown_top"]["a"], 1);
     assert_eq!(saved["note"], "keep");
 }

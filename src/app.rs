@@ -677,7 +677,13 @@ pub fn run() -> i32 {
         },
     };
 
+    let mut recency_tracker = config
+        .remember_recent
+        .then(crate::recency::RecencyTracker::start);
     let code = run_instance(&identity, &config);
+    if let Some(tracker) = recency_tracker.as_mut() {
+        tracker.stop();
+    }
     drop(lock);
     code
 }

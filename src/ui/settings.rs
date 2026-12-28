@@ -79,6 +79,8 @@ pub const IDC_SHOW_PROCESS: i32 = 1108;
 #[doc(hidden)]
 pub const IDC_TOPMOST: i32 = 1109;
 #[doc(hidden)]
+pub const IDC_REMEMBER_RECENT: i32 = 1121;
+#[doc(hidden)]
 pub const IDC_FILE_MODE: i32 = 1110;
 #[doc(hidden)]
 pub const IDC_FILE_MAX_RESULTS: i32 = 1111;
@@ -180,6 +182,7 @@ pub const TAB_ORDER: &[i32] = &[
     IDC_MAX_RESULTS,
     IDC_SHOW_PROCESS,
     IDC_TOPMOST,
+    IDC_REMEMBER_RECENT,
     IDC_FILE_MODE,
     IDC_FILE_MAX_RESULTS,
     IDC_BUILTIN_ROOTS,
@@ -805,6 +808,7 @@ fn collect_raw(hwnd: HWND) -> serde_json::Value {
             "double_ctrl" => IDC_DOUBLE_CTRL,
             "show_process" => IDC_SHOW_PROCESS,
             "topmost" => IDC_TOPMOST,
+            "remember_recent" => IDC_REMEMBER_RECENT,
             _ => continue,
         };
         raw.insert(key.into(), serde_json::Value::Bool(is_checked(hwnd, id)));
@@ -1008,6 +1012,13 @@ fn create_controls(hwnd: HWND, instance: HINSTANCE, config: &Config) -> Result<(
         config.show_process,
     )?;
     check(hwnd, instance, IDC_TOPMOST, "窗口置顶", config.topmost)?;
+    check(
+        hwnd,
+        instance,
+        IDC_REMEMBER_RECENT,
+        "记住最近使用的应用（用于空结果排序）",
+        config.remember_recent,
+    )?;
 
     static_text(hwnd, instance, SEC_FILE, "文件搜索")?;
     static_text(hwnd, instance, LBL_FILE_MODE, "搜索模式")?;
@@ -1512,6 +1523,14 @@ fn placements(
         s,
     );
     check_row(&mut result, &mut y, IDC_TOPMOST, input_x, input_width, s);
+    check_row(
+        &mut result,
+        &mut y,
+        IDC_REMEMBER_RECENT,
+        input_x,
+        input_width,
+        s,
+    );
 
     section(&mut result, &mut y, SEC_FILE, margin, full_width, s, true);
     row(

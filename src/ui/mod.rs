@@ -596,9 +596,8 @@ fn enter_cell(cell: &StateCell<PaletteState>, ctrl: bool) {
         Entry::Window { item, .. } => {
             if window::force_foreground(item.hwnd) {
                 hide_cell(cell);
-                let key = format!("{}|{}", item.exe_name, item.title);
-                if let Err(err) = config::record_use(&key) {
-                    logging::warn(&format!("记录窗口使用失败：{err}"));
+                if let Err(err) = config::record_app_use(&item.exe_name) {
+                    logging::warn(&format!("记录应用使用失败：{err}"));
                 }
             } else {
                 logging::warn(&format!(
