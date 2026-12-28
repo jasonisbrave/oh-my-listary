@@ -14,8 +14,15 @@ use crate::win::msg::wide;
 const FONT_FACE: &str = "Microsoft YaHei UI";
 const INPUT_FONT_SIZE: i32 = 14;
 const LIST_FONT_SIZE: i32 = 11;
+const SECONDARY_FONT_SIZE: i32 = 9;
 const GROUP_FONT_SIZE: i32 = 9;
 const STATUS_FONT_SIZE: i32 = 9;
+/// 行高 = 字号像素 + 行距余量（96 DPI 逻辑像素）。
+const LINE_HEIGHT_EXTRA: i32 = 5;
+const ENTRY_PADDING_Y: i32 = 10;
+const ENTRY_LINE_GAP: i32 = 2;
+const ICON_SIZE: i32 = 16;
+const ICON_GAP: i32 = 8;
 
 /// 将 sRGB 的 `0xRRGGBB` 转为 GDI 的 `0x00BBGGRR`。
 const fn rgb(hex: u32) -> COLORREF {
@@ -32,6 +39,7 @@ pub struct Theme {
     dpi: u32,
     input_font: Option<OwnedGdiObject>,
     list_font: Option<OwnedGdiObject>,
+    secondary_font: Option<OwnedGdiObject>,
     group_font: Option<OwnedGdiObject>,
     status_font: Option<OwnedGdiObject>,
     background_brush: Option<OwnedGdiObject>,
@@ -62,6 +70,13 @@ pub struct Theme {
     section_gap: i32,
     status_height: i32,
     entry_row_height: i32,
+    entry_single_row_height: i32,
+    entry_primary_line_height: i32,
+    entry_secondary_line_height: i32,
+    entry_padding_y: i32,
+    entry_line_gap: i32,
+    icon_size: i32,
+    icon_gap: i32,
     group_header_height: i32,
     empty_row_height: i32,
     text_padding: i32,
@@ -104,11 +119,30 @@ impl Theme {
             (rgb(text), rgb(secondary), rgb(group), rgb(selected_text));
         let (hit, selected_hit, notice) = (rgb(hit), rgb(selected_hit), rgb(notice));
         let scaled = |value| dpi::scale(scaled_size(value, font_size), dpi).max(1);
+        let primary_line_height = dpi::scale(
+            scaled_size(LIST_FONT_SIZE, font_size) + LINE_HEIGHT_EXTRA,
+            dpi,
+        )
+        .max(1);
+        let secondary_line_height = dpi::scale(
+            scaled_size(SECONDARY_FONT_SIZE, font_size) + LINE_HEIGHT_EXTRA,
+            dpi,
+        )
+        .max(1);
+        let entry_padding_y = scaled(ENTRY_PADDING_Y);
+        let entry_line_gap = scaled(ENTRY_LINE_GAP);
+        let entry_single_row_height = entry_padding_y
+            .saturating_mul(2)
+            .saturating_add(primary_line_height);
+        let entry_row_height = entry_single_row_height
+            .saturating_add(entry_line_gap)
+            .saturating_add(secondary_line_height);
         Self {
             name: if dark { "dark" } else { "light" }.to_string(),
             dpi,
             input_font: None,
             list_font: None,
+            secondary_font: None,
             group_font: None,
             status_font: None,
             background_brush: None,
@@ -138,7 +172,14 @@ impl Theme {
             input_height: scaled(40),
             section_gap: scaled(8),
             status_height: scaled(20),
-            entry_row_height: scaled(40),
+            entry_row_height,
+            entry_single_row_height,
+            entry_primary_line_height: primary_line_height,
+            entry_secondary_line_height: secondary_line_height,
+            entry_padding_y,
+            entry_line_gap,
+            icon_size: scaled(ICON_SIZE),
+            icon_gap: scaled(ICON_GAP),
             group_header_height: scaled(24),
             empty_row_height: scaled(40),
             text_padding: scaled(10),
@@ -149,6 +190,7 @@ impl Theme {
     fn create_resources(&mut self, font_size: i32) {
         self.input_font = create_font(self.dpi, font_size);
         self.list_font = create_font(self.dpi, scaled_size(LIST_FONT_SIZE, font_size));
+        self.secondary_font = create_font(self.dpi, scaled_size(SECONDARY_FONT_SIZE, font_size));
         self.group_font = create_font(self.dpi, scaled_size(GROUP_FONT_SIZE, font_size));
         self.status_font = create_font(self.dpi, scaled_size(STATUS_FONT_SIZE, font_size));
         self.background_brush = create_brush(self.background_color);
@@ -177,6 +219,10 @@ impl Theme {
 
     pub fn list_font(&self) -> isize {
         raw(self.list_font.as_ref())
+    }
+
+    pub fn secondary_font(&self) -> isize {
+        raw(self.secondary_font.as_ref())
     }
 
     pub fn group_font(&self) -> isize {
@@ -263,8 +309,38 @@ impl Theme {
         self.status_height
     }
 
+    /// 两行条目行高（两行文本 + 上下留白，按字号与 DPI 缩放）。
     pub fn entry_row_height(&self) -> i32 {
         self.entry_row_height
+    }
+
+    /// 单行条目行高（仅第一行文本 + 上下留白）。
+    pub fn entry_single_row_height(&self) -> i32 {
+        self.entry_single_row_height
+    }
+
+    pub fn entry_primary_line_height(&self) -> i32 {
+        self.entry_primary_line_height
+    }
+
+    pub fn entry_secondary_line_height(&self) -> i32 {
+        self.entry_secondary_line_height
+    }
+
+    pub fn entry_padding_y(&self) -> i32 {
+        self.entry_padding_y
+    }
+
+    pub fn entry_line_gap(&self) -> i32 {
+        self.entry_line_gap
+    }
+
+    pub fn icon_size(&self) -> i32 {
+        self.icon_size
+    }
+
+    pub fn icon_gap(&self) -> i32 {
+        self.icon_gap
     }
 
     pub fn group_header_height(&self) -> i32 {

@@ -1,6 +1,8 @@
 //! 纯 Win32 GDI 双缓冲绘制（VISUAL lane）。
 
+use std::borrow::Cow;
 use std::ffi::c_void;
+use std::sync::Arc;
 
 use windows::Win32::Foundation::{COLORREF, HWND, RECT, SIZE};
 use windows::Win32::Graphics::Gdi::{
@@ -10,14 +12,18 @@ use windows::Win32::Graphics::Gdi::{
     GetTextMetricsW, HDC, HGDIOBJ, IntersectClipRect, PAINTSTRUCT, RestoreDC, SRCCOPY, SaveDC,
     SelectObject, SetBkMode, SetTextColor, TEXTMETRICW, TRANSPARENT,
 };
-use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+use windows::Win32::UI::WindowsAndMessaging::{DI_NORMAL, DrawIconEx, GetClientRect, HICON};
 use windows::core::PCWSTR;
 
 use crate::search::{normalize_text, normalized_char_indices};
-use crate::ui::layout::{Layout, RowKind, layout};
+use crate::ui::layout::{
+    Layout, RowKind, entry_has_second_line, entry_icon_rect, entry_primary_text_rect,
+    entry_secondary_text_rect, entry_text_rect, layout_with_process,
+};
 use crate::ui::model::{Entry, PaletteModel};
 use crate::ui::theme::Theme;
 use crate::win::geom::Rect;
+use crate::win::icon::{self, IconCache};
 
 #[derive(Debug)]
 struct OffscreenBuffer {
@@ -45,24 +51,36 @@ impl Drop for OffscreenBuffer {
 }
 
 /// 面板绘制器。缓存兼容 DC 与随客户区尺寸调整的离屏位图。
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Painter {
     dpi: u32,
     buffer: Option<OffscreenBuffer>,
     show_process: bool,
+    icons: Arc<IconCache>,
 }
 
 impl Painter {
     pub fn new(dpi: u32) -> Self {
+        let dpi = dpi.max(1);
         Self {
-            dpi: dpi.max(1),
+            dpi,
             buffer: None,
             show_process: false,
+            icons: Arc::new(IconCache::new(dpi)),
         }
     }
 
     pub fn set_show_process(&mut self, show: bool) {
         self.show_process = show;
+    }
+
+    /// 与面板共享同一份图标缓存（由状态层负责后台预热与 DPI 失效）。
+    pub fn set_icons(&mut self, icons: Arc<IconCache>) {
+        self.icons = icons;
+    }
+
+    pub fn icons(&self) -> Arc<IconCache> {
+        Arc::clone(&self.icons)
     }
 
     /// WM_PAINT 入口：BeginPaint/EndPaint 成对发生，实际场景先画进离屏位图。
@@ -114,7 +132,15 @@ impl Painter {
         let Some(buffer) = self.buffer.as_ref() else {
             return;
         };
-        draw_scene(buffer.hdc, width, height, model, theme, self.show_process);
+        draw_scene(
+            buffer.hdc,
+            width,
+            height,
+            model,
+            theme,
+            self.show_process,
+            &self.icons,
+        );
         // SAFETY: 两个 DC 在调用期间均有效，源位图尺寸与复制区域一致。
         let _ = unsafe { BitBlt(target, 0, 0, width, height, Some(buffer.hdc), 0, 0, SRCCOPY) };
     }
@@ -201,8 +227,9 @@ fn draw_scene(
     model: &PaletteModel,
     theme: &Theme,
     show_process: bool,
+    icons: &IconCache,
 ) {
-    let panel = layout(width, height, model, theme);
+    let panel = layout_with_process(width, height, model, theme, show_process);
     let full = Rect {
         left: 0,
         top: 0,
@@ -264,6 +291,7 @@ fn draw_scene(
                             model.selected == *index,
                             theme,
                             show_process,
+                            icons,
                         );
                     }
                 }
@@ -324,10 +352,12 @@ fn draw_entry(
     selected: bool,
     theme: &Theme,
     show_process: bool,
+    icons: &IconCache,
 ) {
     if selected {
         fill_rect(hdc, rect, theme.selected_bg_brush());
     }
+    draw_entry_icon(hdc, entry_icon_rect(rect, theme), &entry.icon_key(), icons);
     let base_color = if selected {
         theme.selected_text_color()
     } else {
@@ -343,90 +373,108 @@ fn draw_entry(
     } else {
         theme.hit_text_color()
     };
-    let (primary, secondary, primary_hits, secondary_hits): (&str, &str, Vec<usize>, Vec<usize>) =
-        match entry {
-            // 窗口命中是原始标题/进程名 UTF-16 码元下标，换算为规范化文本的字符下标再绘制。
-            Entry::Window { item, scored } => (
-                item.title.as_str(),
-                if show_process {
-                    item.exe_name.as_str()
-                } else {
-                    ""
-                },
-                normalized_char_indices(&item.title, &scored.title_hits),
-                if show_process {
-                    normalized_char_indices(&item.exe_name, &scored.exe_hits)
-                } else {
-                    Vec::new()
-                },
-            ),
-            // 文件 `name_hits` 已是规范化名字文本中的字符下标。
-            Entry::File { scored } => (
-                scored.hit.name.as_str(),
-                scored.hit.parent.as_str(),
-                scored.name_hits.clone(),
-                Vec::new(),
-            ),
-        };
-    let content = Rect {
-        left: rect.left + theme.text_padding(),
-        top: rect.top,
-        right: rect.right - theme.text_padding(),
-        bottom: rect.bottom,
+    let (primary, secondary, primary_hits, secondary_hits): (
+        Cow<'_, str>,
+        Cow<'_, str>,
+        Vec<usize>,
+        Vec<usize>,
+    ) = match entry {
+        // 窗口命中是原始标题/进程名 UTF-16 码元下标，换算为规范化文本的字符下标再绘制。
+        Entry::Window { item, scored } => (
+            Cow::Borrowed(item.title.as_str()),
+            if show_process {
+                Cow::Borrowed(item.exe_name.as_str())
+            } else {
+                Cow::Borrowed("")
+            },
+            normalized_char_indices(&item.title, &scored.title_hits),
+            if show_process {
+                normalized_char_indices(&item.exe_name, &scored.exe_hits)
+            } else {
+                Vec::new()
+            },
+        ),
+        // 文件 `name_hits` 已是规范化名字文本中的字符下标；第二行始终显示完整路径。
+        Entry::File { scored } => (
+            Cow::Borrowed(scored.hit.name.as_str()),
+            Cow::Owned(crate::launcher::full_path(&scored.hit)),
+            scored.name_hits.clone(),
+            Vec::new(),
+        ),
     };
-    if content.width() <= 0 {
+    let two_line = entry_has_second_line(entry, show_process);
+    let primary_rect = if two_line {
+        entry_primary_text_rect(rect, theme)
+    } else {
+        entry_text_rect(rect, theme)
+    };
+    if primary_rect.width() <= 0 || primary_rect.height() <= 0 {
         return;
     }
-    let normalized_secondary = normalize_text(secondary);
-    let measured_secondary = if normalized_secondary.is_empty() {
-        0
-    } else {
-        measure_with_font(hdc, theme.list_font(), &normalized_secondary)
-    };
-    let secondary_width = measured_secondary.min(content.width() * 2 / 5).max(0);
-    let primary_rect = Rect {
-        right: if secondary_width > 0 {
-            content.right - secondary_width - theme.text_gap()
-        } else {
-            content.right
-        },
-        ..content
-    };
     draw_highlighted_text(
         hdc,
         primary_rect,
-        primary,
+        &primary,
         &primary_hits,
         theme.list_font(),
         base_color,
         hit_color,
     );
-    if secondary_width > 0 {
-        let secondary_rect = Rect {
-            left: content.right - secondary_width,
-            ..content
-        };
-        if secondary_hits.is_empty() {
-            draw_plain_text(
-                hdc,
-                secondary_rect,
-                &normalized_secondary,
-                theme.list_font(),
-                secondary_color,
-                DT_RIGHT,
-            );
-        } else {
-            draw_highlighted_text(
-                hdc,
-                secondary_rect,
-                secondary,
-                &secondary_hits,
-                theme.list_font(),
-                secondary_color,
-                hit_color,
-            );
-        }
+    if !two_line {
+        return;
     }
+    let secondary_rect = entry_secondary_text_rect(rect, theme);
+    if secondary_rect.width() <= 0 || secondary_rect.height() <= 0 {
+        return;
+    }
+    if secondary_hits.is_empty() {
+        let normalized_secondary = normalize_text(&secondary);
+        draw_plain_text(
+            hdc,
+            secondary_rect,
+            &normalized_secondary,
+            theme.secondary_font(),
+            secondary_color,
+            DT_LEFT,
+        );
+    } else {
+        draw_highlighted_text(
+            hdc,
+            secondary_rect,
+            &secondary,
+            &secondary_hits,
+            theme.secondary_font(),
+            secondary_color,
+            hit_color,
+        );
+    }
+}
+
+/// 绘制条目图标；缓存未命中或负缓存时画 `IDI_APPLICATION` 占位，绝不在此同步提取。
+fn draw_entry_icon(hdc: HDC, rect: Rect, key: &str, icons: &IconCache) {
+    if rect.width() <= 0 || rect.height() <= 0 {
+        return;
+    }
+    icons.with_cached(key, |cached| {
+        let raw = cached.unwrap_or_else(icon::generic_application_icon);
+        if raw == 0 {
+            return;
+        }
+        // SAFETY: raw 为有效图标句柄（缓存持有的自有图标或系统共享图标），hdc 有效；只读绘制。
+        let _ = unsafe {
+            DrawIconEx(
+                hdc,
+                rect.left,
+                rect.top,
+                HICON(raw as *mut c_void),
+                rect.width(),
+                rect.height(),
+                0,
+                None,
+                DI_NORMAL,
+            )
+        };
+    });
 }
 
 fn draw_status(hdc: HDC, rect: Rect, model: &PaletteModel, theme: &Theme) {

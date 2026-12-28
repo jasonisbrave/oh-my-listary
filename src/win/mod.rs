@@ -4,5 +4,6 @@ pub mod dpi;
 pub mod error;
 pub mod geom;
 pub mod handle;
+pub mod icon;
 pub mod msg;
 pub mod window;

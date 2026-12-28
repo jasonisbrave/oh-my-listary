@@ -48,6 +48,7 @@ use crate::launcher;
 use crate::logging;
 use crate::win::geom::Rect;
 use crate::win::handle::OwnedMenu;
+use crate::win::icon::IconCache;
 use crate::win::msg::{self, StateCell};
 use crate::win::{dpi, window};
 
@@ -216,6 +217,8 @@ struct PaletteState {
     model: PaletteModel,
     theme: Theme,
     painter: Painter,
+    /// 与绘制器共享的图标缓存；列表变化与 DPI 变化时后台预热。
+    icons: Arc<IconCache>,
     layout: Layout,
     dpi: u32,
     visible: bool,
@@ -357,6 +360,10 @@ fn install_theme(
     let mut new_painter = Painter::new(dpi);
     new_painter.set_show_process(show_process);
     let (edit_hwnd, font, old_theme, old_painter) = cell.with(|state| {
+        if state.dpi != dpi {
+            state.icons.set_dpi(dpi);
+        }
+        new_painter.set_icons(Arc::clone(&state.icons));
         let old_theme = std::mem::replace(&mut state.theme, new_theme);
         let old_painter = std::mem::replace(&mut state.painter, new_painter);
         state.dpi = dpi;
@@ -398,10 +405,18 @@ fn relayout(cell: &StateCell<PaletteState>) {
     let hwnd = cell.with(|state| state.hwnd);
     let (width, height) = client_size(hwnd);
     let (edit_hwnd, input) = cell.with(|state| {
-        let mut layout = layout::layout(width, height, &state.model, &state.theme);
+        let show_process = state.config.show_process;
+        let mut layout =
+            layout::layout_with_process(width, height, &state.model, &state.theme, show_process);
         if state.model.first_visible_row > layout.max_first_row {
             state.model.first_visible_row = layout.max_first_row;
-            layout = layout::layout(width, height, &state.model, &state.theme);
+            layout = layout::layout_with_process(
+                width,
+                height,
+                &state.model,
+                &state.theme,
+                show_process,
+            );
         }
         state.layout = layout;
         (state.edit_hwnd, state.layout.input)
@@ -426,7 +441,12 @@ fn reveal_and_layout(cell: &StateCell<PaletteState>) {
     relayout(cell);
     let changed = cell.with(|state| {
         let list_height = state.layout.list.height();
-        let desired = layout::first_row_to_show(&state.model, &state.theme, list_height);
+        let desired = layout::first_row_to_show_with_process(
+            &state.model,
+            &state.theme,
+            list_height,
+            state.config.show_process,
+        );
         if desired != state.model.first_visible_row {
             state.model.first_visible_row = desired;
             true
@@ -437,7 +457,26 @@ fn reveal_and_layout(cell: &StateCell<PaletteState>) {
     if changed {
         relayout(cell);
     }
+    prewarm_icons(cell);
     invalidate_cell(cell);
+}
+
+/// 把当前列表条目的图标键交给后台线程预热；未命中由绘制画占位，不阻塞。
+fn prewarm_icons(cell: &StateCell<PaletteState>) {
+    let Some((hwnd, icons, keys)) = cell.try_with(|state| {
+        let mut keys = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for entry in &state.model.entries {
+            let key = entry.icon_key();
+            if seen.insert(key.clone()) {
+                keys.push(key);
+            }
+        }
+        (state.hwnd, Arc::clone(&state.icons), keys)
+    }) else {
+        return;
+    };
+    icons.prewarm_async(hwnd, keys);
 }
 
 fn ensure_foreground(cell: &StateCell<PaletteState>) {
@@ -1327,13 +1366,22 @@ impl Palette {
         let theme = theme::theme_for(&config.theme, dpi, config.font_size);
         let mut painter = Painter::new(dpi);
         painter.set_show_process(config.show_process);
+        let icons = Arc::new(IconCache::new(dpi));
+        painter.set_icons(Arc::clone(&icons));
         let model = PaletteModel {
             status: STATUS_HINT.to_string(),
             ..PaletteModel::default()
         };
         let width = dpi::scale(config.width, dpi).max(1);
         let work_height = monitor.work.height().max(1);
-        let height = layout::preferred_height(width, &model, &theme, work_height).max(1);
+        let height = layout::preferred_height_with_process(
+            width,
+            &model,
+            &theme,
+            work_height,
+            config.show_process,
+        )
+        .max(1);
         let rect = panel_rect(monitor.work, dpi, width, height);
         let ex_style = WS_EX_TOOLWINDOW
             | if config.topmost {
@@ -1376,6 +1424,7 @@ impl Palette {
             model,
             theme,
             painter,
+            icons,
             layout: Layout::default(),
             dpi,
             visible: false,
@@ -1463,6 +1512,8 @@ impl Palette {
                 config.font_size,
                 config.show_process,
             );
+        } else {
+            cell.with(|state| state.painter.set_show_process(config.show_process));
         }
 
         let edit_hwnd = cell.with(|state| state.edit_hwnd);
@@ -1488,8 +1539,14 @@ impl Palette {
 
             let width = dpi::scale(config.width, dpi).max(1);
             let work_height = monitor.work.height().max(1);
-            let height =
-                layout::preferred_height(width, &state.model, &state.theme, work_height).max(1);
+            let height = layout::preferred_height_with_process(
+                width,
+                &state.model,
+                &state.theme,
+                work_height,
+                state.config.show_process,
+            )
+            .max(1);
             panel_rect(monitor.work, dpi, width, height)
         });
         // SAFETY: 只移动并缩放本面板窗口，不改变 Z 序、不激活。
@@ -1514,6 +1571,7 @@ impl Palette {
         });
         // SAFETY: 显示本面板窗口；不销毁窗口。
         let _ = unsafe { ShowWindow(msg::hwnd(hwnd), SW_SHOW) };
+        prewarm_icons(&cell);
         set_focus_edit(&cell);
         ensure_foreground(&cell);
     }
@@ -1614,6 +1672,7 @@ impl Palette {
             }
             reveal_and_layout(&cell);
         } else {
+            prewarm_icons(&cell);
             invalidate_cell(&cell);
         }
     }
@@ -1745,9 +1804,14 @@ impl Palette {
             // 让全部条目行进入可见布局，同时保持窗口隐藏。
             let (hwnd, width, height) = cell.with(|state| {
                 let (width, _) = client_size(state.hwnd);
-                let height =
-                    layout::preferred_height(width, &state.model, &state.theme, i32::MAX / 4)
-                        .max(1);
+                let height = layout::preferred_height_with_process(
+                    width,
+                    &state.model,
+                    &state.theme,
+                    i32::MAX / 4,
+                    state.config.show_process,
+                )
+                .max(1);
                 (state.hwnd, width, height)
             });
             // SAFETY: `hwnd` 是本线程隐藏的面板窗口；仅调整尺寸，不移动、不激活、不显示。
@@ -1763,6 +1827,7 @@ impl Palette {
                 )
             };
             relayout(&cell);
+            prewarm_icons(&cell);
         }
     }
 
@@ -1805,6 +1870,14 @@ impl Palette {
                     })
                 })
             })
+            .flatten()
+    }
+
+    /// 测试辅助：条目行的客户区矩形。
+    #[doc(hidden)]
+    pub fn debug_row_rect(&self, index: usize) -> Option<Rect> {
+        msg::state_cell::<PaletteState>(self.hwnd)
+            .and_then(|cell| cell.try_with(|state| layout::row_rect(&state.layout, index)))
             .flatten()
     }
 

@@ -234,6 +234,8 @@ fn snapshot_with_options(
     );
     let mut painter = Painter::new(dpi);
     painter.set_show_process(show_process);
+    let keys: Vec<String> = model.entries.iter().map(|entry| entry.icon_key()).collect();
+    painter.icons().prewarm_blocking(&keys);
     let mut surface = Surface::new(width, height);
     painter.paint_to_memory(surface.memory.0 as isize, width, height, &model, &theme);
     let pixels = surface.pixels_24();
@@ -340,4 +342,74 @@ fn dark_96_show_process_off_windows_files() {
         14,
         false,
     );
+}
+
+/// 真机快照：在真实面板窗口上按 96 / 144 / 192 DPI 渲染并抓取屏幕像素。
+/// 截图路径：`target/visual/real_window_<dpi>.bmp`。
+#[test]
+#[ignore = "真机桌面快照：需要交互式桌面；cargo test --test visual_snap -- --ignored --nocapture"]
+fn real_window_snapshots_96_144_192() {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use oml::config::Config;
+    use oml::filesearch::FileSearchWorker;
+    use oml::ui::Palette;
+    use oml::win::msg;
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Gdi::{BitBlt, SRCCOPY};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, GetWindowRect, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
+    };
+
+    let config = Config::default();
+    let mut palette =
+        Palette::new(0, &config, Arc::new(FileSearchWorker::new(0))).expect("创建真实面板窗口");
+    palette.show(&config);
+    let entries = windows_files_model().entries;
+    for dpi in [96_u32, 144, 192] {
+        palette.apply_settings_at_dpi(&config, Arc::new(FileSearchWorker::new(0)), dpi);
+        palette.debug_set_entries(entries.clone());
+        // 等待后台预热图标并泵送消息，让 WM_PAINT 真正绘制到窗口。
+        let deadline = Instant::now() + Duration::from_millis(600);
+        while Instant::now() < deadline {
+            let mut message = MSG::default();
+            // SAFETY: 只泵送本线程面板窗口的消息。
+            while unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE) }.as_bool() {
+                // SAFETY: message 来自本线程消息队列。
+                unsafe {
+                    let _ = TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let mut rect = RECT::default();
+        // SAFETY: 读取本测试创建的可见面板窗口屏幕矩形。
+        unsafe { GetWindowRect(msg::hwnd(palette.debug_hwnd()), &mut rect) }.expect("窗口矩形");
+        let width = rect.right - rect.left;
+        let height = rect.bottom - rect.top;
+        let mut surface = Surface::new(width, height);
+        // SAFETY: 从屏幕 DC 复制面板窗口区域像素到内存位图。
+        unsafe {
+            let _ = BitBlt(
+                surface.memory,
+                0,
+                0,
+                width,
+                height,
+                Some(surface.screen),
+                rect.left,
+                rect.top,
+                SRCCOPY,
+            );
+        }
+        let pixels = surface.pixels_24();
+        let directory = output_dir();
+        fs::create_dir_all(&directory).unwrap();
+        let path = directory.join(format!("real_window_{dpi}.bmp"));
+        write_bmp(&path, width, height, &pixels);
+        println!("{}", path.display());
+    }
+    palette.destroy();
 }

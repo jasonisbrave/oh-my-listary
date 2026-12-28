@@ -14,6 +14,18 @@ pub enum Entry {
     File { scored: ScoredFile },
 }
 
+impl Entry {
+    /// 条目图标缓存键：窗口按 exe 路径归一化，文件按目录/小写扩展名。
+    pub fn icon_key(&self) -> String {
+        match self {
+            Entry::Window { item, .. } => crate::win::icon::window_icon_key(&item.exe_path),
+            Entry::File { scored } => {
+                crate::win::icon::file_icon_key(scored.hit.is_dir, &scored.hit.name)
+            }
+        }
+    }
+}
+
 /// 面板视图模型。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PaletteModel {

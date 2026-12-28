@@ -507,6 +507,36 @@ fn mouse_hover_selects_row_without_scrolling_or_changing_on_leave() {
 }
 
 #[test]
+fn second_line_click_and_hover_hit_the_same_entry() {
+    let _guard = test_guard();
+    let palette = new_palette();
+    palette.debug_set_entries(vec![
+        entry_window(0, "一"),
+        entry_window(0, "二"),
+        entry_file(r"C:\tmp", "a.txt"),
+    ]);
+    let rect = palette.debug_row_rect(1).expect("第 2 行应有行矩形");
+    assert!(
+        rect.height() > 40,
+        "默认 show_process 下窗口条目应为两行高度"
+    );
+    let (x, y) = (rect.left + 8, rect.bottom - 3);
+    send_palette(&palette, WM_MOUSEMOVE, 0, lparam_xy(x, y));
+    assert_eq!(palette.debug_selected(), 1, "悬停第二行应选中该项");
+    assert_eq!(palette.debug_hovered(), Some(1));
+
+    let file_rect = palette.debug_row_rect(2).expect("第 3 行应有行矩形");
+    let (fx, fy) = (file_rect.left + 8, file_rect.bottom - 3);
+    assert!(
+        palette.debug_prepare_row_menu(fx, fy).is_some(),
+        "右键第二行应命中同一项"
+    );
+    send_palette(&palette, WM_MOUSEMOVE, 0, lparam_xy(fx, fy));
+    assert_eq!(palette.debug_selected(), 2, "文件条目第二行悬停应选中该项");
+    palette.destroy();
+}
+
+#[test]
 fn right_click_menu_selects_clicked_row_and_offers_expected_items() {
     let _guard = test_guard();
     let palette = new_palette();

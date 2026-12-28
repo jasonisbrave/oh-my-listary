@@ -90,21 +90,41 @@ fn all_rows(model: &PaletteModel) -> Vec<RowKind> {
     rows
 }
 
-fn row_height(kind: &RowKind, theme: &Theme) -> i32 {
+/// 条目是否占两行：文件项始终显示路径；窗口项仅在 `show_process` 且 exe 名非空时显示第二行。
+pub fn entry_has_second_line(entry: &Entry, show_process: bool) -> bool {
+    match entry {
+        Entry::Window { item, .. } => show_process && !item.exe_name.is_empty(),
+        Entry::File { .. } => true,
+    }
+}
+
+/// 单个条目的行高；所有行几何、命中测试与滚动都从这一入口派生。
+pub fn entry_row_height(entry: &Entry, show_process: bool, theme: &Theme) -> i32 {
+    if entry_has_second_line(entry, show_process) {
+        theme.entry_row_height()
+    } else {
+        theme.entry_single_row_height()
+    }
+}
+
+fn row_height(kind: &RowKind, entries: &[Entry], show_process: bool, theme: &Theme) -> i32 {
     match kind {
         RowKind::GroupHeader { .. } => theme.group_header_height(),
-        RowKind::Entry { .. } => theme.entry_row_height(),
+        RowKind::Entry { index } => entries
+            .get(*index)
+            .map(|entry| entry_row_height(entry, show_process, theme))
+            .unwrap_or_else(|| theme.entry_row_height()),
         RowKind::Empty { .. } => theme.empty_row_height(),
     }
 }
 
 /// 每个元素是对应行相对列表顶部的 y 坐标，末尾附加总内容高度。
-fn row_offsets(rows: &[RowKind], theme: &Theme) -> Vec<i32> {
+fn row_offsets(rows: &[RowKind], entries: &[Entry], show_process: bool, theme: &Theme) -> Vec<i32> {
     let mut offsets = Vec::with_capacity(rows.len() + 1);
     let mut y: i32 = 0;
     offsets.push(y);
     for row in rows {
-        y = y.saturating_add(row_height(row, theme));
+        y = y.saturating_add(row_height(row, entries, show_process, theme));
         offsets.push(y);
     }
     offsets
@@ -131,6 +151,16 @@ pub fn layout(
     client_height: i32,
     model: &PaletteModel,
     theme: &Theme,
+) -> Layout {
+    layout_with_process(client_width, client_height, model, theme, true)
+}
+
+pub fn layout_with_process(
+    client_width: i32,
+    client_height: i32,
+    model: &PaletteModel,
+    theme: &Theme,
+    show_process: bool,
 ) -> Layout {
     let width = client_width.max(0);
     let height = client_height.max(0);
@@ -164,7 +194,7 @@ pub fn layout(
     };
 
     let rows = all_rows(model);
-    let offsets = row_offsets(&rows, theme);
+    let offsets = row_offsets(&rows, &model.entries, show_process, theme);
     let max_first_row = max_first_row(&rows, &offsets, list.height());
     let first = model.first_visible_row.min(max_first_row);
     let mut visible_rows = Vec::new();
@@ -173,7 +203,7 @@ pub fn layout(
         if y >= list.bottom {
             break;
         }
-        let row_height = row_height(kind, theme);
+        let row_height = row_height(kind, &model.entries, show_process, theme);
         let rect = Rect {
             left: list.left,
             top: y,
@@ -200,14 +230,25 @@ pub fn layout(
 }
 
 pub fn preferred_height(_width: i32, model: &PaletteModel, theme: &Theme, max_height: i32) -> i32 {
+    preferred_height_with_process(_width, model, theme, max_height, true)
+}
+
+pub fn preferred_height_with_process(
+    _width: i32,
+    model: &PaletteModel,
+    theme: &Theme,
+    max_height: i32,
+    show_process: bool,
+) -> i32 {
     let rows = all_rows(model);
-    let rows_height = rows
-        .iter()
-        .fold(0_i32, |sum, row| sum.saturating_add(row_height(row, theme)));
+    let rows_height = rows.iter().fold(0_i32, |sum, row| {
+        sum.saturating_add(row_height(row, &model.entries, show_process, theme))
+    });
     let desired = theme.chrome_height().saturating_add(rows_height);
+    // 空列表仍保证至少一行单行条目的高度，避免极窄工作区下窗口过矮。
     let minimum = theme
         .chrome_height()
-        .saturating_add(theme.entry_row_height());
+        .saturating_add(theme.entry_single_row_height());
     // 工作区异常狭小时优先遵守 max_height；正常情况下同时满足下限与上限。
     desired.max(minimum).min(max_height.max(0))
 }
@@ -222,12 +263,91 @@ pub fn row_at(layout: &Layout, x: i32, y: i32) -> Option<usize> {
     })
 }
 
+/// 返回指定条目在布局里的行矩形（含首尾可能被列表边界裁切的行）。
+pub fn row_rect(layout: &Layout, entry_index: usize) -> Option<Rect> {
+    layout.rows.iter().find_map(|row| match row.kind {
+        RowKind::Entry { index } if index == entry_index => Some(row.rect),
+        _ => None,
+    })
+}
+
+/// 条目图标矩形：逻辑 16px 按 DPI 缩放，在行内垂直居中。
+pub fn entry_icon_rect(row: Rect, theme: &Theme) -> Rect {
+    let size = theme.icon_size().max(0);
+    let left = row.left.saturating_add(theme.text_padding());
+    let right = left.saturating_add(size).min(row.right);
+    let top = row
+        .top
+        .saturating_add(row.height().saturating_sub(size).max(0) / 2);
+    let bottom = top.saturating_add(size).min(row.bottom);
+    Rect {
+        left,
+        top,
+        right,
+        bottom,
+    }
+}
+
+/// 条目文本区域（图标之后，右侧留 `text_padding`）。
+pub fn entry_text_rect(row: Rect, theme: &Theme) -> Rect {
+    let icon = entry_icon_rect(row, theme);
+    let left = icon.right.saturating_add(theme.icon_gap()).min(row.right);
+    let right = row.right.saturating_sub(theme.text_padding()).max(left);
+    Rect {
+        left,
+        top: row.top,
+        right,
+        bottom: row.bottom,
+    }
+}
+
+/// 两行条目的第一行文本矩形。
+pub fn entry_primary_text_rect(row: Rect, theme: &Theme) -> Rect {
+    let content = entry_text_rect(row, theme);
+    let top = row.top.saturating_add(theme.entry_padding_y());
+    let bottom = top
+        .saturating_add(theme.entry_primary_line_height())
+        .min(row.bottom);
+    Rect {
+        left: content.left,
+        top,
+        right: content.right,
+        bottom,
+    }
+}
+
+/// 两行条目的第二行文本矩形。
+pub fn entry_secondary_text_rect(row: Rect, theme: &Theme) -> Rect {
+    let content = entry_text_rect(row, theme);
+    let top = entry_primary_text_rect(row, theme)
+        .bottom
+        .saturating_add(theme.entry_line_gap());
+    let bottom = top
+        .saturating_add(theme.entry_secondary_line_height())
+        .min(row.bottom);
+    Rect {
+        left: content.left,
+        top,
+        right: content.right,
+        bottom,
+    }
+}
+
 pub fn first_row_to_show(model: &PaletteModel, theme: &Theme, list_height: i32) -> usize {
+    first_row_to_show_with_process(model, theme, list_height, true)
+}
+
+pub fn first_row_to_show_with_process(
+    model: &PaletteModel,
+    theme: &Theme,
+    list_height: i32,
+    show_process: bool,
+) -> usize {
     if model.entries.is_empty() {
         return 0;
     }
     let rows = all_rows(model);
-    let offsets = row_offsets(&rows, theme);
+    let offsets = row_offsets(&rows, &model.entries, show_process, theme);
     let maximum = max_first_row(&rows, &offsets, list_height);
     let current = model.first_visible_row.min(maximum);
     let selected = model.selected.min(model.entries.len() - 1);
