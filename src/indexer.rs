@@ -3897,9 +3897,9 @@ fn finish_full_scan(
         let actual = {
             let conn = state.conn.as_ref().expect("连接已检查");
             conn.query_row(
-                "SELECT (SELECT COUNT(*) FROM entries), \
-                 (SELECT COUNT(*) FROM entries WHERE is_dir != 0), \
-                 (SELECT COUNT(*) FROM entries WHERE is_dir = 0)",
+                "SELECT COUNT(*), \
+                 COALESCE(SUM(is_dir != 0), 0), \
+                 COALESCE(SUM(is_dir = 0), 0) FROM entries",
                 [],
                 |row| {
                     Ok(Counts {

@@ -368,3 +368,26 @@ fn full_scan_reconciles_corrupted_counts() {
     assert_eq!(meta_value(&conn, "count_dirs").as_deref(), Some("1"));
     assert_eq!(meta_value(&conn, "count_files").as_deref(), Some("3"));
 }
+
+#[test]
+fn count_reconciliation_query_scans_entries_once() {
+    let conn = Connection::open_in_memory().expect("打开内存库");
+    conn.execute_batch("CREATE TABLE entries (is_dir INTEGER NOT NULL)")
+        .expect("建 entries 表");
+    let plans: Vec<String> = conn
+        .prepare(
+            "EXPLAIN QUERY PLAN SELECT COUNT(*), \
+             COALESCE(SUM(is_dir != 0), 0), \
+             COALESCE(SUM(is_dir = 0), 0) FROM entries",
+        )
+        .expect("准备执行计划查询")
+        .query_map([], |row| row.get::<_, String>(3))
+        .expect("执行计划查询")
+        .map(|row| row.expect("读取执行计划"))
+        .collect();
+    assert_eq!(plans.len(), 1, "对账 SQL 应只有单个执行计划节点：{plans:?}");
+    assert!(
+        plans[0].contains("SCAN entries"),
+        "对账 SQL 应只扫描一次 entries：{plans:?}"
+    );
+}
