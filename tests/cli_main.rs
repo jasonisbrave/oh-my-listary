@@ -28,6 +28,7 @@ struct FakeOps {
     flashed: Vec<isize>,
     revealed: Vec<String>,
     recorded: Vec<String>,
+    record_result: Result<(), String>,
     autostart_command: String,
     autostart_result: Result<bool, String>,
     autostart_calls: Vec<bool>,
@@ -60,6 +61,7 @@ impl Default for FakeOps {
             flashed: Vec::new(),
             revealed: Vec::new(),
             recorded: Vec::new(),
+            record_result: Ok(()),
             autostart_command: r#""C:\Apps\oh-my-listary\omlw.exe""#.to_string(),
             autostart_result: Ok(false),
             autostart_calls: Vec::new(),
@@ -125,8 +127,9 @@ impl CliOps for FakeOps {
         true
     }
 
-    fn record_app_use(&mut self, exe: &str) {
+    fn record_app_use(&mut self, exe: &str) -> Result<(), String> {
         self.recorded.push(exe.to_string());
+        self.record_result.clone()
     }
 
     fn autostart_command(&mut self) -> String {
@@ -330,6 +333,35 @@ fn py_cli_locate_flashes_reveals_and_records() {
     assert_eq!(result.err, "no matching window\n");
     assert!(ops.flashed.is_empty());
     assert!(ops.recorded.is_empty());
+}
+
+#[test]
+fn cli_record_failure_reports_stderr_and_nonzero_exit() {
+    let mut ops = FakeOps::default();
+    ops.windows = vec![editor()];
+    ops.record_result = Err("模拟写盘失败".to_string());
+    let result = run_cli(&["jump", "note"], &mut ops);
+    assert_eq!(result.code, 1);
+    assert!(result.out.contains("jumped to:"), "{}", result.out);
+    assert!(
+        result.err.contains("记录最近使用失败：模拟写盘失败"),
+        "{}",
+        result.err
+    );
+    assert_eq!(ops.recorded, vec!["Notepad.exe".to_string()]);
+
+    let mut ops = FakeOps::default();
+    ops.windows = vec![editor()];
+    ops.record_result = Err("模拟写盘失败".to_string());
+    let result = run_cli(&["locate", "note"], &mut ops);
+    assert_eq!(result.code, 1);
+    assert!(result.out.contains("located:"), "{}", result.out);
+    assert!(
+        result.err.contains("记录最近使用失败：模拟写盘失败"),
+        "{}",
+        result.err
+    );
+    assert_eq!(ops.recorded, vec!["Notepad.exe".to_string()]);
 }
 
 #[test]

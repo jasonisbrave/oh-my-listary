@@ -698,7 +698,9 @@ fn activate_entry(cell: &StateCell<PaletteState>, entry: &Entry, ctrl: bool) {
         Entry::Window { item, .. } => {
             if window::force_foreground(item.hwnd) {
                 hide_cell(cell);
-                crate::recency::record_use(&item.exe_name);
+                if let Err(err) = crate::recency::record_use(&item.exe_name) {
+                    logging::warn(&format!("记录应用使用失败：{err}"));
+                }
             } else {
                 logging::warn(&format!(
                     "无法切换到窗口：{} (hwnd={})",

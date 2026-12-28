@@ -30,7 +30,7 @@ fn foreground_hook_records_event() {
         }
         thread::sleep(Duration::from_millis(100));
     }
-    tracker.stop();
+    tracker.stop().expect("停止并写回失败");
 
     // SAFETY: 同上方设置。
     unsafe {
