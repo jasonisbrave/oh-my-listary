@@ -89,7 +89,8 @@ fn py_test_score_window_baselines_other_items() {
     assert_eq!(score("notes", &plain), Some(1110));
     assert_eq!(score("notes.txt", &plain), Some(1110));
     assert_eq!(score("微信", &wechat), Some(1200));
-    assert_eq!(score("wx", &wechat), Some(16));
+    // P1-15：`wx` 命中内置拼音表「微信」（标题开头，与标题词首匹配同级 1200），旧值为 16。
+    assert_eq!(score("wx", &wechat), Some(1200));
     assert_eq!(score("edge", &plain), None);
     assert_eq!(score("notepad", &edge_item()), None);
 }
