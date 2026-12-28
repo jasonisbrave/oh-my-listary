@@ -510,3 +510,265 @@ fn py_no_final_wait_after_overlapped_result_cleared_pending() {
         "完成读后停止不应再等 2 秒：{elapsed:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// 双缓冲改造新增：改名事件、无丢失无重复、批量溢出降级入口、双挂起停止
+// ---------------------------------------------------------------------------
+
+#[test]
+fn live_rename_file_reports_old_and_new_names() {
+    let temp = TempDir::new();
+    let root = temp.path.join("watch-root");
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("src").join("old-name.txt"), b"x").unwrap();
+
+    let (watcher, rec) = recorder_watcher(&root, None);
+    watcher.start().expect("启动监听");
+    std::thread::sleep(Duration::from_millis(100));
+
+    std::fs::rename(
+        root.join("src").join("old-name.txt"),
+        root.join("src").join("new-name.txt"),
+    )
+    .expect("重命名测试文件");
+    let got = wait_until(WAIT, || {
+        let changes = rec.changes();
+        let lower: Vec<String> = changes.iter().map(|p| p.to_lowercase()).collect();
+        lower.iter().any(|p| p == r"src\old-name.txt")
+            && lower.iter().any(|p| p == r"src\new-name.txt")
+    });
+    let changes = rec.changes();
+    assert!(got, "未收到改名旧名与新名，changes={changes:?}");
+    watcher.stop(Duration::from_secs(3));
+    assert!(!watcher.is_alive());
+}
+
+#[test]
+fn live_double_buffer_no_loss_or_duplicate_with_slow_callback() {
+    let temp = TempDir::new();
+    let root = temp.path.join("watch-root");
+    std::fs::create_dir_all(&root).unwrap();
+
+    let recorder = Recorder::new();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let watcher = DirectoryWatcher::new(
+        &path_str(&root),
+        Arc::new({
+            let rec = recorder.clone();
+            let calls = Arc::clone(&calls);
+            move |relative: &str| {
+                // 首次回调故意阻塞，制造“处理缓冲区期间”的时间窗口。
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    std::thread::sleep(Duration::from_millis(150));
+                }
+                rec.changes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(relative.to_string());
+            }
+        }),
+        None,
+        Some(Arc::new({
+            let rec = recorder.clone();
+            move |_root: &str| {
+                rec.overflows.fetch_add(1, Ordering::SeqCst);
+            }
+        })),
+        Some(Arc::new({
+            let rec = recorder.clone();
+            move |message: &str| {
+                rec.errors
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(message.to_string());
+            }
+        })),
+        4096,
+    )
+    .expect("创建临时目录监听器");
+    watcher.start().expect("启动监听");
+    std::thread::sleep(Duration::from_millis(100));
+
+    const FILES: usize = 12;
+    std::fs::write(root.join("burst-00.txt"), b"x").unwrap();
+    // 等首次回调进入阻塞，再在其阻塞窗口内制造剩余变化。
+    assert!(wait_until(WAIT, || calls.load(Ordering::SeqCst) >= 1));
+    std::thread::sleep(Duration::from_millis(30));
+    for index in 1..FILES {
+        std::fs::write(root.join(format!("burst-{index:02}.txt")), b"x").unwrap();
+    }
+    let got_all = wait_until(WAIT, || {
+        let changes = recorder.changes();
+        (0..FILES).all(|index| {
+            changes
+                .iter()
+                .any(|path| path.eq_ignore_ascii_case(&format!("burst-{index:02}.txt")))
+        })
+    });
+    let changes = recorder.changes();
+    assert!(got_all, "慢回调期间事件丢失，changes={changes:?}");
+    assert_eq!(recorder.overflows.load(Ordering::SeqCst), 0, "不应溢出");
+    assert!(
+        recorder.errors().is_empty(),
+        "不应上报错误：{:?}",
+        recorder.errors()
+    );
+    for index in 0..FILES {
+        let name = format!("burst-{index:02}.txt");
+        let count = changes
+            .iter()
+            .filter(|path| path.eq_ignore_ascii_case(&name))
+            .count();
+        assert_eq!(count, 1, "{name} 应恰好出现一次，changes={changes:?}");
+    }
+    watcher.stop(Duration::from_secs(3));
+    assert!(!watcher.is_alive());
+}
+
+#[test]
+fn live_burst_2000_files_overflows_and_reports_root_then_recovers() {
+    let temp = TempDir::new();
+    let root = temp.path.join("watch-root");
+    std::fs::create_dir_all(&root).unwrap();
+
+    let recorder = Recorder::new();
+    let overflow_roots: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let watcher = DirectoryWatcher::new(
+        &path_str(&root),
+        Arc::new({
+            let rec = recorder.clone();
+            let calls = Arc::clone(&calls);
+            move |relative: &str| {
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    std::thread::sleep(Duration::from_millis(300));
+                }
+                rec.changes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(relative.to_string());
+            }
+        }),
+        None,
+        Some(Arc::new({
+            let rec = recorder.clone();
+            let roots = Arc::clone(&overflow_roots);
+            move |watched_root: &str| {
+                rec.overflows.fetch_add(1, Ordering::SeqCst);
+                roots
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(watched_root.to_string());
+            }
+        })),
+        Some(Arc::new({
+            let rec = recorder.clone();
+            move |message: &str| {
+                rec.errors
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(message.to_string());
+            }
+        })),
+        1024,
+    )
+    .expect("创建小缓冲区监听器");
+    watcher.start().expect("启动监听");
+    std::thread::sleep(Duration::from_millis(100));
+
+    const THREADS: usize = 8;
+    const PER_THREAD: usize = 250;
+    let padding = "p".repeat(100);
+    let handles: Vec<_> = (0..THREADS)
+        .map(|thread_index| {
+            let root = root.clone();
+            let padding = padding.clone();
+            std::thread::spawn(move || {
+                for index in 0..PER_THREAD {
+                    let name = format!("overflowneedle-{thread_index:02}-{index:05}-{padding}.txt");
+                    std::fs::write(root.join(name), b"x").expect("创建批量文件");
+                }
+            })
+        })
+        .collect();
+    for handle in handles {
+        handle.join().expect("批量创建线程");
+    }
+    assert_eq!(
+        std::fs::read_dir(&root).unwrap().count(),
+        THREADS * PER_THREAD
+    );
+
+    let overflowed = wait_until(Duration::from_secs(10), || {
+        recorder.overflows.load(Ordering::SeqCst) >= 1
+    });
+    assert!(
+        overflowed,
+        "2000 个长文件名文件未触发溢出通知，changes 数={}",
+        recorder.changes().len()
+    );
+    let roots = overflow_roots
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    assert!(
+        roots
+            .iter()
+            .all(|watched| watched.eq_ignore_ascii_case(&path_str(&root))),
+        "溢出通知应指向被监听的根：{roots:?}"
+    );
+    assert!(
+        recorder.errors().is_empty(),
+        "溢出不应上报错误：{:?}",
+        recorder.errors()
+    );
+    assert!(watcher.is_alive(), "溢出后监听线程应继续存活");
+
+    // 降级路径入口之后监听仍能继续投递后续变化。
+    let marker = "after-overflow-marker.txt";
+    std::fs::write(root.join(marker), b"x").unwrap();
+    let recovered = wait_until(WAIT, || {
+        recorder
+            .changes()
+            .iter()
+            .any(|path| path.eq_ignore_ascii_case(marker))
+    });
+    assert!(
+        recovered,
+        "溢出后未继续收到新变化，changes 尾部={:?}",
+        recorder.changes().iter().rev().take(10).collect::<Vec<_>>()
+    );
+    watcher.stop(Duration::from_secs(3));
+    assert!(!watcher.is_alive());
+}
+
+#[test]
+fn live_stop_with_two_pending_reads_exits_promptly_and_releases_directory() {
+    let temp = TempDir::new();
+    let root = temp.path.join("watch-root");
+    std::fs::create_dir_all(&root).unwrap();
+
+    let (watcher, rec) = recorder_watcher(&root, None);
+    watcher.start().expect("启动监听");
+    assert!(watcher.is_alive());
+    // 无任何变化：两个槽位的读都处于挂起状态。
+    std::thread::sleep(Duration::from_millis(200));
+
+    let started = Instant::now();
+    watcher.stop(Duration::from_secs(2));
+    let elapsed = started.elapsed();
+    assert!(!watcher.is_alive(), "停止后监听线程应退出");
+    assert!(
+        elapsed < Duration::from_millis(1500),
+        "双挂起读停止耗时过长：{elapsed:?}"
+    );
+    assert!(
+        rec.errors().is_empty(),
+        "正常停止不应上报错误：{:?}",
+        rec.errors()
+    );
+    drop(watcher);
+
+    std::fs::remove_dir_all(&temp.path).expect("停止后应能删除临时目录（句柄已释放）");
+    assert!(!temp.path.exists());
+}

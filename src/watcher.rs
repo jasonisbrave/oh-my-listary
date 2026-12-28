@@ -1,6 +1,12 @@
 //! 目录变化监听与批量合并。
 //!
 //! 契约见 `docs/rust-design.md` §5.1；语义对照 `oml/watcher.py`。
+//!
+//! 每个目录句柄同时挂起两个 overlapped `ReadDirectoryChangesW` 读取（双缓冲）：
+//! 一个槽位完成时先复制出已完成的字节，立刻在该槽位补发下一次读取，再解析复制出的
+//! 缓冲并回调，避免单缓冲在“完成通知到重新挂读”之间的空档丢事件。两个槽位各有一份
+//! `buffer_size` 大小的缓冲区（沿用调用方传入的 `watch_buffer_size` 配置，默认 1 MiB，
+//! 见 `src/index_service.rs`），因此每个根目录的监听缓冲区内存约为配置值的两倍。
 
 use std::any::Any;
 use std::cell::UnsafeCell;
@@ -21,7 +27,9 @@ use windows::Win32::Storage::FileSystem::{
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, ReadDirectoryChangesW,
 };
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
-use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject};
+use windows::Win32::System::Threading::{
+    CreateEventW, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
+};
 use windows::core::PCWSTR;
 
 use crate::logging;
@@ -32,8 +40,76 @@ use crate::win::handle::OwnedHandle;
 const WATCH_FLAGS: FILE_NOTIFY_CHANGE =
     FILE_NOTIFY_CHANGE(FILE_NOTIFY_CHANGE_FILE_NAME.0 | FILE_NOTIFY_CHANGE_DIR_NAME.0);
 
+/// `ReadDirectoryChangesW` 的 `FILE_NOTIFY_INFORMATION::Action` 取值。
+pub const FILE_ACTION_ADDED: u32 = 1;
+pub const FILE_ACTION_REMOVED: u32 = 2;
+pub const FILE_ACTION_MODIFIED: u32 = 3;
+pub const FILE_ACTION_RENAMED_OLD_NAME: u32 = 4;
+pub const FILE_ACTION_RENAMED_NEW_NAME: u32 = 5;
+
+/// 解析后的目录变化事件。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChangeEvent {
+    Added(String),
+    Removed(String),
+    Modified(String),
+    /// `FILE_ACTION_RENAMED_OLD_NAME` 紧接 `FILE_ACTION_RENAMED_NEW_NAME` 配对成功。
+    Renamed {
+        from: String,
+        to: String,
+    },
+    /// 未配对（如跨缓冲区拆开）或未知动作，按原路径交给调用方回退处理。
+    Other {
+        action: u32,
+        path: String,
+    },
+}
+
 /// 解析 ReadDirectoryChangesW 的缓冲区：返回 (动作, 相对路径)；非法条目跳过。
 pub fn parse_changes(data: &[u8]) -> Vec<(u32, String)> {
+    parse_records(data)
+}
+
+/// 解析缓冲区并把相邻的改名旧名/新名记录配对为 [`ChangeEvent::Renamed`]。
+pub fn parse_events(data: &[u8]) -> Vec<ChangeEvent> {
+    let records = parse_records(data);
+    let mut events = Vec::with_capacity(records.len());
+    let mut index = 0;
+    while index < records.len() {
+        let (action, path) = &records[index];
+        match *action {
+            FILE_ACTION_ADDED => events.push(ChangeEvent::Added(path.clone())),
+            FILE_ACTION_REMOVED => events.push(ChangeEvent::Removed(path.clone())),
+            FILE_ACTION_MODIFIED => events.push(ChangeEvent::Modified(path.clone())),
+            FILE_ACTION_RENAMED_OLD_NAME => {
+                if let Some((next_action, next_path)) = records.get(index + 1)
+                    && *next_action == FILE_ACTION_RENAMED_NEW_NAME
+                {
+                    events.push(ChangeEvent::Renamed {
+                        from: path.clone(),
+                        to: next_path.clone(),
+                    });
+                    index += 2;
+                    continue;
+                }
+                events.push(ChangeEvent::Other {
+                    action: *action,
+                    path: path.clone(),
+                });
+            }
+            _ => events.push(ChangeEvent::Other {
+                action: *action,
+                path: path.clone(),
+            }),
+        }
+        index += 1;
+    }
+    events
+}
+
+/// 逐条解析 `FILE_NOTIFY_INFORMATION` 链：越界、长度不足或 `NextEntryOffset`
+/// 非法的条目停止解析，保留此前已解析的完整记录。
+fn parse_records(data: &[u8]) -> Vec<(u32, String)> {
     let mut changes = Vec::new();
     if data.is_empty() {
         return changes;
@@ -343,8 +419,10 @@ pub const MAX_ABANDONED_RESOURCES: usize = 32;
 /// 每次 watcher 停止或维护线程轮询时用零超时复查事件，完成后即取回并释放。
 struct AbandonedResources {
     dir_handle: isize,
-    event: isize,
-    io: Arc<IoBlock>,
+    events: [isize; 2],
+    /// 哪些槽位当时仍有在途读；只有这些槽位的事件置位后才算内核不再写内存。
+    pending: [bool; 2],
+    io: Arc<IoBuffers>,
 }
 
 static ABANDONED_RESOURCES: Mutex<Vec<AbandonedResources>> = Mutex::new(Vec::new());
@@ -354,25 +432,35 @@ pub fn abandoned_count() -> usize {
     lock(&ABANDONED_RESOURCES).len()
 }
 
-/// 回收已完成的被弃资源：只释放事件已置位（内核不再写内存）的条目。
+/// 回收已完成的被弃资源：只释放仍在途的槽位事件全部已置位（内核不再写内存）的条目。
 /// 返回本次释放的数量。
 pub fn reclaim_abandoned() -> usize {
     let mut list = lock(&ABANDONED_RESOURCES);
     let mut kept = Vec::with_capacity(list.len());
     let mut released = 0;
     for resource in list.drain(..) {
-        let event = HANDLE(resource.event as *mut c_void);
-        // SAFETY: event 是列表持有的有效事件句柄；0 超时只查询是否已完成。
-        let completed = (unsafe { WaitForSingleObject(event, 0) }) == WAIT_OBJECT_0;
+        let completed = resource
+            .events
+            .iter()
+            .zip(resource.pending.iter())
+            .filter(|(_, pending)| **pending)
+            .all(|(&raw, _)| {
+                let event = HANDLE(raw as *mut c_void);
+                // SAFETY: event 是列表持有的有效事件句柄；0 超时只查询是否已完成。
+                (unsafe { WaitForSingleObject(event, 0) }) == WAIT_OBJECT_0
+            });
         if completed {
             let AbandonedResources {
                 dir_handle,
-                event: event_raw,
+                events,
+                pending: _,
                 io,
             } = resource;
             // SAFETY: 内核已确认不再写入该 I/O，关闭句柄并释放缓冲区是安全的。
             let _ = OwnedHandle::new(dir_handle);
-            let _ = OwnedHandle::new(event_raw);
+            for raw in events {
+                let _ = OwnedHandle::new(raw);
+            }
             drop(io);
             released += 1;
         } else {
@@ -386,24 +474,34 @@ pub fn reclaim_abandoned() -> usize {
 /// 测试辅助：向被弃列表注入一个可触发/保持挂起的合成资源。
 #[doc(hidden)]
 pub fn test_abandon_resource(signaled: bool) {
-    // SAFETY: 无名字、无安全属性；有效句柄立即交由 OwnedHandle 管理。
-    let event = unsafe { CreateEventW::<PCWSTR>(None, false, false, PCWSTR::null()) }
-        .expect("创建测试事件句柄");
-    let event = OwnedHandle::new(event.0 as isize).expect("接管测试事件句柄");
-    // SAFETY: 同上，第二个事件句柄充当目录句柄。
-    let dir = unsafe { CreateEventW::<PCWSTR>(None, false, false, PCWSTR::null()) }
-        .expect("创建测试目录句柄");
-    let dir = OwnedHandle::new(dir.0 as isize).expect("接管测试目录句柄");
+    let make_event = || {
+        // SAFETY: 无名字、无安全属性；有效句柄立即交由 OwnedHandle 管理。
+        let event = unsafe { CreateEventW::<PCWSTR>(None, false, false, PCWSTR::null()) }
+            .expect("创建测试事件句柄");
+        OwnedHandle::new(event.0 as isize).expect("接管测试事件句柄")
+    };
+    let event0 = make_event();
+    let event1 = make_event();
+    let dir = make_event();
     let dir_raw = dir.into_raw();
-    let event_raw = event.into_raw();
+    let events = [event0.into_raw(), event1.into_raw()];
     if signaled {
-        // SAFETY: event_raw 是有效事件句柄。
-        let _ = unsafe { SetEvent(HANDLE(event_raw as *mut c_void)) };
+        for raw in events {
+            // SAFETY: raw 是有效事件句柄。
+            let _ = unsafe { SetEvent(HANDLE(raw as *mut c_void)) };
+        }
     }
-    let io = Arc::new(IoBlock::new(HANDLE(event_raw as *mut c_void), 16));
+    let io = Arc::new(IoBuffers::new(
+        [
+            HANDLE(events[0] as *mut c_void),
+            HANDLE(events[1] as *mut c_void),
+        ],
+        16,
+    ));
     lock(&ABANDONED_RESOURCES).push(AbandonedResources {
         dir_handle: dir_raw,
-        event: event_raw,
+        events,
+        pending: [true, true],
         io,
     });
 }
@@ -413,36 +511,38 @@ pub fn test_abandon_resource(signaled: bool) {
 pub fn test_signal_all_abandoned() {
     let list = lock(&ABANDONED_RESOURCES);
     for resource in list.iter() {
-        // SAFETY: event 是列表持有的有效事件句柄。
-        let _ = unsafe { SetEvent(HANDLE(resource.event as *mut c_void)) };
+        for raw in resource.events {
+            // SAFETY: raw 是列表持有的有效事件句柄。
+            let _ = unsafe { SetEvent(HANDLE(raw as *mut c_void)) };
+        }
     }
 }
 
-/// overlapped 读使用的 OVERLAPPED 与缓冲区。
+/// 一个 overlapped 读槽位使用的 OVERLAPPED 与缓冲区。
 ///
-/// 地址在整个监听期间保持稳定（固定在 `Arc` 中）；内容由监听线程或 `start()` 调用线程
-/// 串行读写（两者通过 `state` 锁和参数初始化交接，不会并发访问）。
+/// 地址在整个监听期间保持稳定（固定在 `Arc<IoBuffers>` 中）；每个槽位同一时刻至多
+/// 有一个在途读取，由监听线程（或 `start()` 调用线程在交接前）串行发起/读取。
 /// `stop` 仅取 OVERLAPPED 地址交给 `CancelIoEx`，不解引用内容。
-struct IoBlock {
+struct IoSlot {
     overlapped: UnsafeCell<OVERLAPPED>,
     buffer: UnsafeCell<Vec<u8>>,
 }
 
-// SAFETY: 只有发出/读取 I/O 的线程会访问 OVERLAPPED 与缓冲区的值；`Arc<IoBlock>` 被移到静态列表时
-// 也只保留内存不访问内容。
-unsafe impl Send for IoBlock {}
-// SAFETY: 发起/读取 I/O 串行进行（启动时由 start 发起第一次，之后由监听线程发起）；
+// SAFETY: 只有发出/读取 I/O 的线程会访问 OVERLAPPED 与缓冲区的值；`Arc<IoBuffers>` 被移到
+// 静态列表时也只保留内存不访问内容。
+unsafe impl Send for IoSlot {}
+// SAFETY: 同一槽位发起/读取 I/O 串行进行（启动时由 start 发起第一次，之后由监听线程发起）；
 // 停止线程只通过 `overlapped_ptr` 取地址用于 `CancelIoEx`，不创建对内部数据的引用。
 // 未决 I/O 期间由内核独占写入，Rust 侧不访问。
-unsafe impl Sync for IoBlock {}
+unsafe impl Sync for IoSlot {}
 
-impl IoBlock {
-    fn new(event: HANDLE, buffer_size: usize) -> IoBlock {
+impl IoSlot {
+    fn new(event: HANDLE, buffer_size: usize) -> IoSlot {
         let overlapped = OVERLAPPED {
             hEvent: event,
             ..Default::default()
         };
-        IoBlock {
+        IoSlot {
             overlapped: UnsafeCell::new(overlapped),
             buffer: UnsafeCell::new(vec![0u8; buffer_size]),
         }
@@ -470,31 +570,57 @@ impl IoBlock {
         unsafe { (*self.buffer.get()).as_mut_ptr().cast::<c_void>() }
     }
 
-    fn with_bytes<R>(&self, count: usize, f: impl FnOnce(&[u8]) -> R) -> R {
+    /// 复制出已完成的字节，之后可以立即在同一个槽位重新挂读而不覆盖解析中的数据。
+    fn copy_bytes(&self, count: usize) -> Vec<u8> {
         // SAFETY: 调用方只在 overlapped 读完成后调用，此时内核不再写入缓冲区。
         let buffer = unsafe { &*self.buffer.get() };
         let end = count.min(buffer.len());
-        f(&buffer[..end])
+        buffer[..end].to_vec()
+    }
+}
+
+/// 双缓冲槽位集合：每个槽位各自持有 OVERLAPPED 与缓冲区，共享同一个目录句柄。
+struct IoBuffers {
+    slots: [IoSlot; 2],
+}
+
+// SAFETY: 两个槽位各自只被持有它的线程串行访问；静态列表只保留内存不访问内容。
+unsafe impl Send for IoBuffers {}
+// SAFETY: 同 `IoSlot`。
+unsafe impl Sync for IoBuffers {}
+
+impl IoBuffers {
+    fn new(events: [HANDLE; 2], buffer_size: usize) -> IoBuffers {
+        IoBuffers {
+            slots: [
+                IoSlot::new(events[0], buffer_size),
+                IoSlot::new(events[1], buffer_size),
+            ],
+        }
+    }
+
+    fn slot(&self, index: usize) -> &IoSlot {
+        &self.slots[index]
     }
 }
 
 struct Resources {
     dir_handle: OwnedHandle,
-    event: OwnedHandle,
-    io: Arc<IoBlock>,
+    events: [OwnedHandle; 2],
+    io: Arc<IoBuffers>,
 }
 
 struct RunState {
     resources: Option<Resources>,
     thread: Option<JoinHandle<()>>,
     finished: bool,
-    /// 是否已经发出第一次尚未完成的目录读取（已武装，不会丢失之后的变化）。
+    /// 是否已经发出尚未完成的目录读取（已武装，不会丢失之后的变化）。
     armed: bool,
 }
 
-/// `start()` 同步发出的第一次读取的结果。
+/// 单个槽位在 `start()` 同步发起第一次读取后的状态（失败已在 `start()` 处理）。
 #[derive(Clone, Copy)]
-enum InitialRead {
+enum SlotInit {
     Pending,
     Overflow,
 }
@@ -633,21 +759,31 @@ impl DirectoryWatcher {
             )
         };
         let buffer_len = u32::try_from(inner.buffer_size).unwrap_or(u32::MAX);
-        // 在启动线程上同步发出第一次读取，使 `start()` 返回时监听已经武装。
-        let initial = match issue_read(dir_handle, &io, buffer_len) {
-            ReadStart::Pending => {
-                state.armed = true;
-                InitialRead::Pending
+        // 在启动线程上同步为两个槽位各发出一次读取，使 `start()` 返回时监听已经武装。
+        let mut initial = [SlotInit::Overflow; 2];
+        let mut pending_mask = [false; 2];
+        let mut failed: Option<String> = None;
+        for (index, slot_init) in initial.iter_mut().enumerate() {
+            match issue_read(dir_handle, io.slot(index), buffer_len) {
+                ReadStart::Pending => {
+                    *slot_init = SlotInit::Pending;
+                    pending_mask[index] = true;
+                }
+                ReadStart::Overflow => *slot_init = SlotInit::Overflow,
+                ReadStart::Failed(detail) => {
+                    failed = Some(detail);
+                    break;
+                }
             }
-            ReadStart::Overflow => InitialRead::Overflow,
-            ReadStart::Failed(detail) => {
-                state.finished = true;
-                drop(state);
-                inner.report_error(&format!("监听目录失败：{}（{detail}）", inner.root));
-                finalize_resources(inner, false);
-                return Err(detail);
-            }
-        };
+        }
+        if let Some(detail) = failed {
+            state.finished = true;
+            drop(state);
+            inner.report_error(&format!("监听目录失败：{}（{detail}）", inner.root));
+            finalize_resources(inner, pending_mask);
+            return Err(detail);
+        }
+        state.armed = pending_mask[0] || pending_mask[1];
         state.finished = false;
         let thread_inner = Arc::clone(inner);
         let spawned = thread::Builder::new()
@@ -662,7 +798,7 @@ impl DirectoryWatcher {
                 state.finished = true;
                 state.armed = false;
                 drop(state);
-                finalize_resources(inner, matches!(initial, InitialRead::Pending));
+                finalize_resources(inner, pending_mask);
                 Err(format!("启动监听线程失败：{err}"))
             }
         }
@@ -701,10 +837,12 @@ impl DirectoryWatcher {
             let state = lock(&inner.state);
             if let Some(resources) = state.resources.as_ref() {
                 let handle = HANDLE(resources.dir_handle.raw() as *mut c_void);
-                let overlapped = resources.io.overlapped_ptr();
-                // SAFETY: 持有 state 锁期间资源不会被监听线程取走释放，句柄与 OVERLAPPED 有效；
-                // CancelIoEx 仅取消挂起 I/O，不解引用缓冲区。
-                let _ = unsafe { CancelIoEx(handle, Some(overlapped)) };
+                for index in 0..2 {
+                    let overlapped = resources.io.slot(index).overlapped_ptr();
+                    // SAFETY: 持有 state 锁期间资源不会被监听线程取走释放，句柄与 OVERLAPPED 有效；
+                    // CancelIoEx 仅取消挂起 I/O，不解引用缓冲区。
+                    let _ = unsafe { CancelIoEx(handle, Some(overlapped)) };
+                }
             }
         }
         let started = Instant::now();
@@ -770,6 +908,15 @@ fn join_root(root: &str, path: &str) -> String {
         .into_owned()
 }
 
+/// 把监听回调给出的相对路径拼到监听根目录下；已经是绝对路径时原样返回。
+pub fn resolve_change_path(root: &str, relative: &str) -> String {
+    if is_abs(relative) {
+        relative.to_string()
+    } else {
+        join_root(root, relative)
+    }
+}
+
 fn absolute_path(path: &str) -> String {
     match std::path::absolute(Path::new(path)) {
         Ok(absolute) => absolute.to_string_lossy().into_owned(),
@@ -800,12 +947,16 @@ fn parent_dir(absolute: &str) -> Option<String> {
     }
 }
 
-fn open_resources(root: &str, buffer_size: usize) -> Result<Resources, String> {
+fn create_watch_event() -> Result<OwnedHandle, String> {
     // SAFETY: 事件无名字、无安全属性；返回的有效句柄立即交给 OwnedHandle 管理。
     let event = unsafe { CreateEventW::<PCWSTR>(None, false, false, PCWSTR::null()) }
         .map_err(|err| format!("创建监听事件失败：{}", WinError::from_core(&err)))?;
-    let event =
-        OwnedHandle::new(event.0 as isize).map_err(|err| format!("创建监听事件失败：{err}"))?;
+    OwnedHandle::new(event.0 as isize).map_err(|err| format!("创建监听事件失败：{err}"))
+}
+
+fn open_resources(root: &str, buffer_size: usize) -> Result<Resources, String> {
+    let event0 = create_watch_event()?;
+    let event1 = create_watch_event()?;
     let wide_root = to_wide(root);
     // SAFETY: wide_root 以 NUL 结尾且在调用期间存活；目录句柄带 BACKUP_SEMANTICS 与
     // OVERLAPPED，共享读写删除；返回句柄立即由 OwnedHandle 接管。
@@ -823,11 +974,14 @@ fn open_resources(root: &str, buffer_size: usize) -> Result<Resources, String> {
     .map_err(|err| format!("无法监听目录：{root}（{}）", WinError::from_core(&err)))?;
     let dir_handle =
         OwnedHandle::new(dir.0 as isize).map_err(|err| format!("无法监听目录：{root}（{err}）"))?;
-    let event_handle = HANDLE(event.raw() as *mut c_void);
-    let io = Arc::new(IoBlock::new(event_handle, buffer_size));
+    let event_handles = [
+        HANDLE(event0.raw() as *mut c_void),
+        HANDLE(event1.raw() as *mut c_void),
+    ];
+    let io = Arc::new(IoBuffers::new(event_handles, buffer_size));
     Ok(Resources {
         dir_handle,
-        event,
+        events: [event0, event1],
         io,
     })
 }
@@ -842,8 +996,11 @@ fn panic_message(payload: &(dyn Any + Send)) -> &str {
     }
 }
 
-fn run_watch(inner: Arc<WatcherInner>, initial: InitialRead) {
-    let read_pending = AtomicBool::new(matches!(initial, InitialRead::Pending));
+fn run_watch(inner: Arc<WatcherInner>, initial: [SlotInit; 2]) {
+    let read_pending = [
+        AtomicBool::new(matches!(initial[0], SlotInit::Pending)),
+        AtomicBool::new(matches!(initial[1], SlotInit::Pending)),
+    ];
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         run_loop(&inner, &read_pending, initial);
     }));
@@ -856,15 +1013,21 @@ fn run_watch(inner: Arc<WatcherInner>, initial: InitialRead) {
             panic_message(payload.as_ref())
         ));
     }
-    finalize_resources(&inner, read_pending.load(Ordering::SeqCst));
+    finalize_resources(
+        &inner,
+        [
+            read_pending[0].load(Ordering::SeqCst),
+            read_pending[1].load(Ordering::SeqCst),
+        ],
+    );
     let mut state = lock(&inner.state);
     state.finished = true;
     state.armed = false;
     inner.finished.notify_all();
 }
 
-/// 发起一次 overlapped 目录读取。调用方保证此时没有在途读取。
-fn issue_read(handle: HANDLE, io: &IoBlock, buffer_len: u32) -> ReadStart {
+/// 发起一次 overlapped 目录读取。调用方保证该槽位此时没有在途读取。
+fn issue_read(handle: HANDLE, io: &IoSlot, buffer_len: u32) -> ReadStart {
     io.reset_overlapped();
     let overlapped = io.overlapped_ptr();
     let mut bytes_returned: u32 = 0;
@@ -897,8 +1060,8 @@ fn issue_read(handle: HANDLE, io: &IoBlock, buffer_len: u32) -> ReadStart {
     }
 }
 
-fn run_loop(inner: &WatcherInner, read_pending: &AtomicBool, initial: InitialRead) {
-    let (handle, event, io) = {
+fn run_loop(inner: &WatcherInner, read_pending: &[AtomicBool; 2], initial: [SlotInit; 2]) {
+    let (handle, events, io) = {
         let state = lock(&inner.state);
         let Some(resources) = state.resources.as_ref() else {
             drop(state);
@@ -909,30 +1072,40 @@ fn run_loop(inner: &WatcherInner, read_pending: &AtomicBool, initial: InitialRea
         };
         (
             HANDLE(resources.dir_handle.raw() as *mut c_void),
-            HANDLE(resources.event.raw() as *mut c_void),
+            [
+                HANDLE(resources.events[0].raw() as *mut c_void),
+                HANDLE(resources.events[1].raw() as *mut c_void),
+            ],
             Arc::clone(&resources.io),
         )
     };
     let buffer_len = u32::try_from(inner.buffer_size).unwrap_or(u32::MAX);
-    let overlapped = io.overlapped_ptr();
-    let mut have_pending = matches!(initial, InitialRead::Pending);
-    let mut initial_overflow = matches!(initial, InitialRead::Overflow);
+    let mut pending = [
+        matches!(initial[0], SlotInit::Pending),
+        matches!(initial[1], SlotInit::Pending),
+    ];
+    let mut initial_overflow = [
+        matches!(initial[0], SlotInit::Overflow),
+        matches!(initial[1], SlotInit::Overflow),
+    ];
     while !inner.stop_flag.load(Ordering::SeqCst) {
-        if have_pending {
-            // 第一次读取由 `start()` 同步发出，随后由本线程沿用。
-        } else if initial_overflow {
-            initial_overflow = false;
-            inner.notify_overflow();
-            continue;
-        } else {
-            match issue_read(handle, &io, buffer_len) {
+        for flag in &mut initial_overflow {
+            if *flag {
+                *flag = false;
+                inner.notify_overflow();
+            }
+        }
+        // 给没有在途读取的槽位补发读取。
+        for index in 0..2 {
+            if pending[index] {
+                continue;
+            }
+            match issue_read(handle, io.slot(index), buffer_len) {
                 ReadStart::Pending => {
-                    read_pending.store(true, Ordering::SeqCst);
+                    pending[index] = true;
+                    read_pending[index].store(true, Ordering::SeqCst);
                 }
-                ReadStart::Overflow => {
-                    inner.notify_overflow();
-                    continue;
-                }
+                ReadStart::Overflow => inner.notify_overflow(),
                 ReadStart::Failed(detail) => {
                     if !inner.stop_flag.load(Ordering::SeqCst) {
                         inner.report_error(&format!("监听目录失败：{}（{detail}）", inner.root));
@@ -941,33 +1114,43 @@ fn run_loop(inner: &WatcherInner, read_pending: &AtomicBool, initial: InitialRea
                 }
             }
         }
-        have_pending = false;
+        let mut wait_handles = events;
+        let mut wait_slots = [0usize; 2];
+        let mut wait_count = 0;
+        for index in 0..2 {
+            if pending[index] {
+                wait_handles[wait_count] = events[index];
+                wait_slots[wait_count] = index;
+                wait_count += 1;
+            }
+        }
+        if wait_count == 0 {
+            // 两个槽位都立即返回溢出（没有在途读）：让出时间片后重试，避免忙等。
+            thread::yield_now();
+            continue;
+        }
         {
             let mut state = lock(&inner.state);
             state.armed = true;
         }
-        let mut completed = false;
-        while !completed && !inner.stop_flag.load(Ordering::SeqCst) {
-            // SAFETY: event 是有效事件句柄；200ms 超时只轮询停止标志。
-            let wait = unsafe { WaitForSingleObject(event, 200) };
-            if wait == WAIT_OBJECT_0 {
-                completed = true;
-                break;
-            }
-            if wait == WAIT_TIMEOUT {
-                // Windows 在根目录被改名后仍保持句柄有效，挂起的读取可能永远不完成；
-                // 同时根路径也已消失。轮询确认路径仍存在，否则上报错误并退出（由上层重启）。
-                if !Path::new(&inner.root).exists() {
-                    if !inner.stop_flag.load(Ordering::SeqCst) {
-                        inner.report_error(&format!(
-                            "监听目录失败：{}（目录已被删除或重命名）",
-                            inner.root
-                        ));
-                    }
-                    return;
+        // SAFETY: 事件句柄在监听线程收尾前有效；200ms 超时只轮询停止标志。
+        let wait = unsafe { WaitForMultipleObjects(&wait_handles[..wait_count], false, 200) };
+        if wait == WAIT_TIMEOUT {
+            // Windows 在根目录被改名后仍保持句柄有效，挂起的读取可能永远不完成；
+            // 同时根路径也已消失。轮询确认路径仍存在，否则上报错误并退出（由上层重启）。
+            if !Path::new(&inner.root).exists() {
+                if !inner.stop_flag.load(Ordering::SeqCst) {
+                    inner.report_error(&format!(
+                        "监听目录失败：{}（目录已被删除或重命名）",
+                        inner.root
+                    ));
                 }
-                continue;
+                return;
             }
+            continue;
+        }
+        let signaled = wait.0.wrapping_sub(WAIT_OBJECT_0.0) as usize;
+        if signaled >= wait_count {
             if !inner.stop_flag.load(Ordering::SeqCst) {
                 inner.report_error(&format!(
                     "监听目录失败：{}（等待目录变化事件失败：{}）",
@@ -977,14 +1160,14 @@ fn run_loop(inner: &WatcherInner, read_pending: &AtomicBool, initial: InitialRea
             }
             return;
         }
-        if !completed {
-            // 尚未观察到完成就收到停止请求：保留 read_pending，由收尾取消并等待。
-            break;
-        }
+        let slot_index = wait_slots[signaled];
+        let slot = io.slot(slot_index);
         let mut transferred: u32 = 0;
         // SAFETY: 事件已置位表明本次 overlapped 读完成；读取结果不阻塞。
-        let result = unsafe { GetOverlappedResult(handle, overlapped, &mut transferred, false) };
-        read_pending.store(false, Ordering::SeqCst);
+        let result =
+            unsafe { GetOverlappedResult(handle, slot.overlapped_ptr(), &mut transferred, false) };
+        pending[slot_index] = false;
+        read_pending[slot_index].store(false, Ordering::SeqCst);
         if inner.stop_flag.load(Ordering::SeqCst) {
             break;
         }
@@ -1008,24 +1191,56 @@ fn run_loop(inner: &WatcherInner, read_pending: &AtomicBool, initial: InitialRea
             inner.notify_overflow();
             continue;
         }
-        let changes = io.with_bytes(count, parse_changes);
-        for (_action, relative) in changes {
-            if relative.is_empty() {
-                continue;
+        // 先复制出完成数据，再立刻在同一个槽位补发下一次读取（另一槽位的读取仍在途，
+        // 因此处理复制数据期间不会出现没有挂起读取的空档），最后解析并回调。
+        let data = slot.copy_bytes(count);
+        let mut reissue_error: Option<String> = None;
+        match issue_read(handle, slot, buffer_len) {
+            ReadStart::Pending => {
+                pending[slot_index] = true;
+                read_pending[slot_index].store(true, Ordering::SeqCst);
             }
-            let absolute = if is_abs(&relative) {
-                relative.clone()
-            } else {
-                join_root(&inner.root, &relative)
-            };
-            if let Some(is_excluded) = &inner.is_excluded
-                && is_excluded(&absolute)
-            {
-                continue;
+            ReadStart::Overflow => inner.notify_overflow(),
+            ReadStart::Failed(detail) => reissue_error = Some(detail),
+        }
+        dispatch_changes(inner, &data);
+        if let Some(detail) = reissue_error {
+            if !inner.stop_flag.load(Ordering::SeqCst) {
+                inner.report_error(&format!("监听目录失败：{}（{detail}）", inner.root));
             }
-            inner.notify_change(&relative);
+            return;
         }
     }
+}
+
+/// 解析一批变化并逐个回调：改名事件配对后仍按旧名、新名各回调一次，
+/// 保持目录级重扫行为（两个父目录都会重扫）。
+fn dispatch_changes(inner: &WatcherInner, data: &[u8]) {
+    for event in parse_events(data) {
+        match event {
+            ChangeEvent::Renamed { from, to } => {
+                notify_relative(inner, &from);
+                notify_relative(inner, &to);
+            }
+            ChangeEvent::Added(path) | ChangeEvent::Removed(path) | ChangeEvent::Modified(path) => {
+                notify_relative(inner, &path)
+            }
+            ChangeEvent::Other { path, .. } => notify_relative(inner, &path),
+        }
+    }
+}
+
+fn notify_relative(inner: &WatcherInner, relative: &str) {
+    if relative.is_empty() {
+        return;
+    }
+    let absolute = resolve_change_path(&inner.root, relative);
+    if let Some(is_excluded) = &inner.is_excluded
+        && is_excluded(&absolute)
+    {
+        return;
+    }
+    inner.notify_change(relative);
 }
 
 fn error_code_text(code: Option<u32>, err: &windows::core::Error) -> String {
@@ -1035,7 +1250,7 @@ fn error_code_text(code: Option<u32>, err: &windows::core::Error) -> String {
     }
 }
 
-fn finalize_resources(inner: &WatcherInner, read_pending: bool) {
+fn finalize_resources(inner: &WatcherInner, read_pending: [bool; 2]) {
     let _ = reclaim_abandoned();
     let held = {
         let mut state = lock(&inner.state);
@@ -1045,30 +1260,44 @@ fn finalize_resources(inner: &WatcherInner, read_pending: bool) {
         return;
     };
     let handle = HANDLE(resources.dir_handle.raw() as *mut c_void);
-    let event = HANDLE(resources.event.raw() as *mut c_void);
-    let overlapped = resources.io.overlapped_ptr();
-    // SAFETY: 资源刚从 state 取出，监听线程独占所有权；句柄与 OVERLAPPED 有效。
-    let _ = unsafe { CancelIoEx(handle, Some(overlapped)) };
-    let completed = if read_pending {
-        // SAFETY: event 有效且尚未关闭；等待取消完成最多 2 秒，确认内核不再写内存。
-        (unsafe { WaitForSingleObject(event, 2000) }) == WAIT_OBJECT_0
-    } else {
-        true
-    };
+    let events = [
+        HANDLE(resources.events[0].raw() as *mut c_void),
+        HANDLE(resources.events[1].raw() as *mut c_void),
+    ];
+    for index in 0..2 {
+        let overlapped = resources.io.slot(index).overlapped_ptr();
+        // SAFETY: 资源刚从 state 取出，监听线程独占所有权；句柄与 OVERLAPPED 有效。
+        let _ = unsafe { CancelIoEx(handle, Some(overlapped)) };
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut completed = true;
+    for index in 0..2 {
+        if !read_pending[index] {
+            continue;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let wait_ms = u32::try_from(remaining.as_millis()).unwrap_or(u32::MAX);
+        // SAFETY: events[index] 有效且尚未关闭；等待取消完成，确认内核不再写内存。
+        let signaled = unsafe { WaitForSingleObject(events[index], wait_ms) } == WAIT_OBJECT_0;
+        if !signaled {
+            completed = false;
+        }
+    }
     if completed {
         drop(resources);
     } else {
         let Resources {
             dir_handle,
-            event: held_event,
+            events: held_events,
             io,
         } = resources;
         let dir_raw = dir_handle.into_raw();
-        let event_raw = held_event.into_raw();
+        let event_raw = held_events.map(|event| event.into_raw());
         let mut list = lock(&ABANDONED_RESOURCES);
         list.push(AbandonedResources {
             dir_handle: dir_raw,
-            event: event_raw,
+            events: event_raw,
+            pending: read_pending,
             io,
         });
         let count = list.len();

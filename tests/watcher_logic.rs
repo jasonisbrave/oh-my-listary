@@ -3,7 +3,11 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use oml::watcher::{ChangeBatch, ChangeCoalescer, PathPredicate, parse_changes};
+use oml::watcher::{
+    ChangeBatch, ChangeCoalescer, ChangeEvent, FILE_ACTION_ADDED, FILE_ACTION_MODIFIED,
+    FILE_ACTION_REMOVED, FILE_ACTION_RENAMED_NEW_NAME, FILE_ACTION_RENAMED_OLD_NAME, PathPredicate,
+    parse_changes, parse_events, resolve_change_path,
+};
 
 fn chain(records: &[(u32, &str)]) -> Vec<u8> {
     let mut raw = Vec::new();
@@ -347,4 +351,223 @@ fn py_default_pending_limit_is_50000() {
     coal.add("d-overflow\\f.txt");
     assert!(coal.overflowed());
     assert_eq!(coal.pending_count(), 0);
+}
+
+// ---------------------------------------------------------------------------
+// 双缓冲改造新增：事件语义解析（rename 配对）、截断与 UTF-16 边界、路径拼接
+// ---------------------------------------------------------------------------
+
+fn events_listed(events: &[ChangeEvent]) -> Vec<(&'static str, String, Option<String>)> {
+    events
+        .iter()
+        .map(|event| match event {
+            ChangeEvent::Added(path) => ("added", path.clone(), None),
+            ChangeEvent::Removed(path) => ("removed", path.clone(), None),
+            ChangeEvent::Modified(path) => ("modified", path.clone(), None),
+            ChangeEvent::Renamed { from, to } => ("renamed", from.clone(), Some(to.clone())),
+            ChangeEvent::Other { action, path } => {
+                ("other", path.clone(), Some(action.to_string()))
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn parse_events_pairs_rename_old_with_new() {
+    let data = chain(&[
+        (FILE_ACTION_ADDED, "added.txt"),
+        (FILE_ACTION_RENAMED_OLD_NAME, "old\\dir"),
+        (FILE_ACTION_RENAMED_NEW_NAME, "new\\dir"),
+        (FILE_ACTION_MODIFIED, "modified.log"),
+    ]);
+    assert_eq!(
+        events_listed(&parse_events(&data)),
+        [
+            ("added", "added.txt".to_string(), None),
+            (
+                "renamed",
+                "old\\dir".to_string(),
+                Some("new\\dir".to_string())
+            ),
+            ("modified", "modified.log".to_string(), None),
+        ]
+    );
+}
+
+#[test]
+fn parse_events_multiple_rename_pairs_in_one_buffer() {
+    let data = chain(&[
+        (FILE_ACTION_RENAMED_OLD_NAME, "a"),
+        (FILE_ACTION_RENAMED_NEW_NAME, "b"),
+        (FILE_ACTION_REMOVED, "gone.txt"),
+        (FILE_ACTION_RENAMED_OLD_NAME, "c"),
+        (FILE_ACTION_RENAMED_NEW_NAME, "d"),
+    ]);
+    assert_eq!(
+        events_listed(&parse_events(&data)),
+        [
+            ("renamed", "a".to_string(), Some("b".to_string())),
+            ("removed", "gone.txt".to_string(), None),
+            ("renamed", "c".to_string(), Some("d".to_string())),
+        ]
+    );
+}
+
+#[test]
+fn parse_events_unpaired_old_or_new_falls_back_to_other() {
+    let data = chain(&[
+        (FILE_ACTION_RENAMED_OLD_NAME, "orphan-old"),
+        (FILE_ACTION_ADDED, "between.txt"),
+        (FILE_ACTION_RENAMED_NEW_NAME, "orphan-new"),
+    ]);
+    assert_eq!(
+        events_listed(&parse_events(&data)),
+        [
+            (
+                "other",
+                "orphan-old".to_string(),
+                Some(FILE_ACTION_RENAMED_OLD_NAME.to_string())
+            ),
+            ("added", "between.txt".to_string(), None),
+            (
+                "other",
+                "orphan-new".to_string(),
+                Some(FILE_ACTION_RENAMED_NEW_NAME.to_string())
+            ),
+        ]
+    );
+}
+
+#[test]
+fn parse_events_old_old_new_pairs_the_adjacent_old() {
+    let data = chain(&[
+        (FILE_ACTION_RENAMED_OLD_NAME, "first-orphan"),
+        (FILE_ACTION_RENAMED_OLD_NAME, "second"),
+        (FILE_ACTION_RENAMED_NEW_NAME, "second-new"),
+    ]);
+    assert_eq!(
+        events_listed(&parse_events(&data)),
+        [
+            (
+                "other",
+                "first-orphan".to_string(),
+                Some(FILE_ACTION_RENAMED_OLD_NAME.to_string())
+            ),
+            (
+                "renamed",
+                "second".to_string(),
+                Some("second-new".to_string())
+            ),
+        ]
+    );
+}
+
+#[test]
+fn parse_events_old_with_truncated_new_keeps_old_as_other() {
+    let full = chain(&[
+        (FILE_ACTION_RENAMED_OLD_NAME, "old-name"),
+        (FILE_ACTION_RENAMED_NEW_NAME, "new-name"),
+    ]);
+    let cut = full.len() - 4;
+    assert_eq!(
+        events_listed(&parse_events(&full[..cut])),
+        [(
+            "other",
+            "old-name".to_string(),
+            Some(FILE_ACTION_RENAMED_OLD_NAME.to_string())
+        )]
+    );
+}
+
+#[test]
+fn parse_events_unknown_action_is_other() {
+    let data = chain(&[(99, "mystery.txt")]);
+    assert_eq!(
+        events_listed(&parse_events(&data)),
+        [("other", "mystery.txt".to_string(), Some("99".to_string()))]
+    );
+}
+
+#[test]
+fn parse_events_short_name_paired_with_long_name() {
+    let data = chain(&[
+        (FILE_ACTION_RENAMED_OLD_NAME, "SHORT~1.TXT"),
+        (FILE_ACTION_RENAMED_NEW_NAME, "长文件名 long file name.txt"),
+    ]);
+    assert_eq!(
+        events_listed(&parse_events(&data)),
+        [(
+            "renamed",
+            "SHORT~1.TXT".to_string(),
+            Some("长文件名 long file name.txt".to_string())
+        )]
+    );
+}
+
+#[test]
+fn parse_events_truncated_mid_header_keeps_earlier_events() {
+    let full = chain(&[
+        (FILE_ACTION_ADDED, "one.txt"),
+        (FILE_ACTION_ADDED, "two.txt"),
+    ]);
+    // 第二个条目只留下 8 字节头部，缺少完整 FileNameLength 字段。
+    let first_len = 12 + "one.txt".len() * 2;
+    let cut = first_len + 8;
+    assert_eq!(
+        events_listed(&parse_events(&full[..cut])),
+        [("added", "one.txt".to_string(), None)]
+    );
+}
+
+#[test]
+fn parse_events_odd_name_length_yields_replacement_char() {
+    let mut encoded: Vec<u8> = "ab".encode_utf16().flat_map(u16::to_le_bytes).collect();
+    encoded.push(0x41);
+    let data = record(0, FILE_ACTION_ADDED, encoded.len() as u32, &encoded);
+    assert_eq!(
+        events_listed(&parse_events(&data)),
+        [("added", "ab\u{FFFD}".to_string(), None)]
+    );
+}
+
+#[test]
+fn parse_events_surrogate_pair_cut_at_boundary_does_not_panic() {
+    let encoded: Vec<u8> = "😀x.txt"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    // 3 字节：完整高代理项（2 字节）+ 低代理项的第一个字节，截断在代理对中间。
+    let cut = record(0, FILE_ACTION_ADDED, 3, &encoded[..3]);
+    assert_eq!(
+        events_listed(&parse_events(&cut)),
+        [("added", "\u{FFFD}\u{FFFD}".to_string(), None)]
+    );
+
+    let intact = record(0, FILE_ACTION_ADDED, encoded.len() as u32, &encoded);
+    assert_eq!(
+        events_listed(&parse_events(&intact)),
+        [("added", "😀x.txt".to_string(), None)]
+    );
+}
+
+#[test]
+fn parse_events_empty_and_garbage_buffers_are_empty() {
+    assert!(parse_events(b"").is_empty());
+    assert!(parse_events(&[0u8; 11]).is_empty());
+}
+
+#[test]
+fn resolve_change_path_joins_relative_and_keeps_absolute() {
+    assert_eq!(
+        resolve_change_path(r"C:\watch-root", r"src\a.txt"),
+        r"C:\watch-root\src\a.txt"
+    );
+    assert_eq!(
+        resolve_change_path(r"C:\watch-root", r"D:\other\b.txt"),
+        r"D:\other\b.txt"
+    );
+    assert_eq!(
+        resolve_change_path(r"C:\watch-root", "根目录.txt"),
+        r"C:\watch-root\根目录.txt"
+    );
 }
