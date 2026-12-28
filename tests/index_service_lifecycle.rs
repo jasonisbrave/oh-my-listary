@@ -362,6 +362,12 @@ fn cancelled_scan_does_not_invoke_scan_finished_hook() {
     service.deactivate();
     release_tx.send(()).expect("放行被取消的扫描");
     clear_enum_hook();
+    // 等被取消的扫描线程真正结束（scanning 清零）再重新启用：
+    // 否则 activate 可能看到旧扫描仍占着 scanning，跳过启动新扫描，测试偶发超时。
+    assert!(
+        wait_until(Duration::from_secs(5), || !service.status().scanning),
+        "被取消的重建扫描应结束并清除 scanning"
+    );
     assert_eq!(
         summary_count(&summaries),
         1,
@@ -700,12 +706,14 @@ fn watch_degraded_set_on_overflow_pause_and_reset_on_reenable_and_reconfigure() 
     assert_eq!(abandoned_count(), 0);
 }
 
-fn install_blocking_batch_hook() -> (
+type BlockingBatchHook = (
     mpsc::Receiver<()>,
     mpsc::Sender<()>,
     Arc<AtomicBool>,
     Arc<dyn Fn() + Send + Sync>,
-) {
+);
+
+fn install_blocking_batch_hook() -> BlockingBatchHook {
     let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
     let (release_tx, release_rx) = mpsc::channel::<()>();
     let release_rx = Arc::new(Mutex::new(release_rx));
