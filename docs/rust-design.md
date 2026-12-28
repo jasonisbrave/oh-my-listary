@@ -1,5 +1,7 @@
 # oh-my-listary Rust 版设计（`rust` 分支）
 
+> 归档说明（2026-12-28）：Python 版已归档，标签 `python-final`（`aa60a34`），不再维护。本文及源码注释中提到的 `oml/*.py`、`tests/*.py` 以该标签为准，当前树内不再保留。
+
 > 行为基线：`main` @ `aa60a34` 的 Python 实现（P0 全部 + 热修复）与其 `tests/`。本文是 Rust 版的模块边界、线程模型和跨模块契约；与 Python 源码冲突时，**行为以 Python 源码和测试为准，结构以本文为准**，并把差异报给 Orchestrator。
 > 用户已确认的决定（2026-12-19）：界面用原生 Win32 自绘；同仓库 `rust` 分支开发，功能对等并试用确认后合并切换；重构时顺手做 P1。
 > 评审修订（2026-12-19，Oracle Pass 1 attempt 1）：控制协议与 Python 对齐（§5 messages.rs）、控制窗口先于热键与面板创建（§4）、`FileResults` 所有权与清理顺序冻结（§4、§6）、持久化规则（§5 config.rs）、隔离边界（§7）、热键线程同步（§5 hotkey.rs）。

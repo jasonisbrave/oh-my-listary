@@ -5,7 +5,7 @@
 
 前提与影响：
 - 桌面必须已解锁；脚本会短暂抢前台（面板弹出、切换一次窗口、打开一个资源管理器窗口并关闭）。
-- 不影响已部署的 Python 实例：用临时数据目录（OML_DATA_DIR）、冷门热键 Ctrl+Alt+Shift+F12、double_ctrl=false。
+- 不影响已部署的实例：用临时数据目录（OML_DATA_DIR）、冷门热键 Ctrl+Alt+Shift+F12、double_ctrl=false。
 - 每次要向前台输入之前都先确认面板就是前台窗口，否则该步骤直接判失败，不输入。
 - 查询内容用 WM_SETTEXT 直接写进输入框（不经过输入法，结果不受中英/候选状态影响）；Enter、Ctrl+Enter、
   Esc 和最后一项的真实键入走真实键盘输入。另外用 GetGUIThreadInfo 确认键盘焦点确实在输入框上。
