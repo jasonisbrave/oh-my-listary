@@ -85,7 +85,12 @@ type Row = (i64, String, i64, i64);
 
 fn snapshot(conn: &Connection) -> Vec<Row> {
     let mut statement = conn
-        .prepare("SELECT rowid, path, is_dir, scan_id FROM entries ORDER BY path")
+        .prepare(
+            "SELECT e.rowid, \
+             CASE WHEN substr(d.path, -1) = '\\' THEN d.path || e.name \
+             ELSE d.path || '\\' || e.name END AS path, e.is_dir, e.scan_id \
+             FROM entries e JOIN dirs d ON d.id = e.dir_id ORDER BY path",
+        )
         .expect("准备查询");
     statement
         .query_map([], |row| {

@@ -12,13 +12,18 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
-use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDriveStringsW};
+use windows::Win32::Foundation::CloseHandle;
+use windows::Win32::Storage::FileSystem::{
+    BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, GetDriveTypeW, GetFileInformationByHandle,
+    GetLogicalDriveStringsW, OPEN_EXISTING,
+};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::core::PCWSTR;
 
 use crate::filesearch::{FileHit, rank_file_hits};
 
-pub const SCHEMA_VERSION: i32 = 2;
+pub const SCHEMA_VERSION: i32 = 3;
 pub const INDEX_FILENAME: &str = "index.sqlite3";
 pub const CANDIDATE_FACTOR: usize = 20;
 pub const CANDIDATE_CAP: usize = 2000;
@@ -43,22 +48,51 @@ const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 /// Windows `DRIVE_FIXED`。
 const DRIVE_FIXED: u32 = 3;
 
-const CREATE_ENTRIES_SQL: &str = "CREATE TABLE IF NOT EXISTS entries (\
-path TEXT PRIMARY KEY, \
+/// schema v3：目录表（每个目录一行）与条目表（只存 `dir_id + name`，路径由 dirs 拼接）。
+///
+/// `dirs.mtime` 记录该目录**上次枚举内容时**观察到的目录 mtime（FILETIME 原值）；
+/// 值为 [`PENDING_MTIME`]（-1）表示目录行已建立但内容尚未枚举（剪枝扫描会因此重新枚举它）。
+/// `dirs.file_id` / `dirs.created` 用于在同一父目录下识别目录改名/移动（保持 dirs.id 不变）。
+const CREATE_DIRS_SQL: &str = "CREATE TABLE IF NOT EXISTS dirs (\
+id INTEGER PRIMARY KEY, \
+path TEXT NOT NULL UNIQUE COLLATE NOCASE, \
+parent_id INTEGER REFERENCES dirs(id), \
 name TEXT NOT NULL, \
-parent TEXT NOT NULL, \
+mtime INTEGER NOT NULL DEFAULT -1, \
+created INTEGER NOT NULL DEFAULT 0, \
+file_id TEXT NOT NULL DEFAULT '')";
+const CREATE_DIRS_PARENT_NAME_INDEX_SQL: &str =
+    "CREATE INDEX IF NOT EXISTS idx_dirs_parent_name ON dirs(parent_id, name COLLATE NOCASE)";
+const CREATE_DIRS_FILE_ID_INDEX_SQL: &str =
+    "CREATE INDEX IF NOT EXISTS idx_dirs_file_id ON dirs(file_id, created)";
+const CREATE_ENTRIES_SQL: &str = "CREATE TABLE IF NOT EXISTS entries (\
+id INTEGER PRIMARY KEY, \
+dir_id INTEGER NOT NULL REFERENCES dirs(id), \
+name TEXT NOT NULL, \
 is_dir INTEGER NOT NULL, \
 bucket TEXT NOT NULL, \
 name_cf TEXT NOT NULL, \
 scan_id INTEGER NOT NULL DEFAULT 0)";
+const CREATE_ENTRIES_DIR_NAME_INDEX_SQL: &str = "CREATE UNIQUE INDEX IF NOT EXISTS idx_entries_dir_name ON entries(dir_id, name COLLATE NOCASE)";
 const CREATE_NAME_CF_INDEX_SQL: &str =
     "CREATE INDEX IF NOT EXISTS idx_entries_name_cf ON entries(name_cf)";
 const CREATE_BUCKET_NAME_INDEX_SQL: &str =
     "CREATE INDEX IF NOT EXISTS idx_entries_bucket_name ON entries(bucket, name_cf)";
-const CREATE_PARENT_INDEX_SQL: &str =
-    "CREATE INDEX IF NOT EXISTS idx_entries_parent ON entries(parent)";
 const CREATE_META_SQL: &str =
     "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)";
+
+/// 目录内容尚未枚举的占位 mtime。
+const PENDING_MTIME: i64 = -1;
+/// 大子树删除时每批删除的行数（批间释放状态锁）。
+const DELETE_BATCH_ROWS: usize = 5_000;
+/// 行数不超过该阈值的子树删除仍在单个事务里完成，保持整批原子性。
+const DELETE_SINGLE_TX_ROWS: usize = 5_000;
+/// 扫描期间 `wal_autocheckpoint` 的取值；扫描结束恢复默认值 1000。
+const WAL_AUTOCHECKPOINT_DEFAULT: i64 = 1000;
+/// 条目计数的 meta 键。
+const META_COUNT_ENTRIES: &str = "count_entries";
+const META_COUNT_DIRS: &str = "count_dirs";
+const META_COUNT_FILES: &str = "count_files";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IndexError {
@@ -368,6 +402,53 @@ fn first_char(text: &str) -> String {
         .unwrap_or_default()
 }
 
+/// 把目录路径与直接子项名字拼成完整路径（盘符根/UNC 根已带尾随反斜杠时不重复加）。
+fn join_child(parent: &str, name: &str) -> String {
+    if parent.ends_with('\\') || parent.ends_with('/') {
+        format!("{parent}{name}")
+    } else {
+        format!("{parent}\\{name}")
+    }
+}
+
+/// 取目录的卷内文件 ID（`卷序列号:文件索引`）；失败时返回空串（不参与改名识别）。
+fn file_id_of(path: &str) -> String {
+    let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: 只查询句柄信息；句柄在使用后立即关闭，缓冲区长度与文档一致。
+    unsafe {
+        let Ok(handle) = CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            None,
+        ) else {
+            return String::new();
+        };
+        let mut info: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
+        let result = GetFileInformationByHandle(handle, &mut info);
+        let _ = CloseHandle(handle);
+        if result.is_err() {
+            return String::new();
+        }
+        let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+        format!("{:08x}:{:016x}", info.dwVolumeSerialNumber, index)
+    }
+}
+
+/// 读取目录自身元数据（symlink_metadata + 文件 ID）；失败返回 `None`。
+fn read_dir_meta(path: &str) -> Option<DirMeta> {
+    use std::os::windows::fs::MetadataExt;
+    let metadata = fs::symlink_metadata(path).ok()?;
+    Some(DirMeta {
+        mtime: metadata.last_write_time() as i64,
+        created: metadata.creation_time() as i64,
+        file_id: file_id_of(path),
+    })
+}
+
 fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     let year = if month <= 2 { year - 1 } else { year };
     let era = if year >= 0 { year } else { year - 399 } / 400;
@@ -405,21 +486,39 @@ fn local_iso_now() -> String {
     )
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Counts {
     entries: i64,
     dirs: i64,
     files: i64,
 }
 
+/// 目录自身元数据：mtime / creation_time（FILETIME 原值）与卷内文件 ID。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct DirMeta {
+    mtime: i64,
+    created: i64,
+    file_id: String,
+}
+
+impl DirMeta {
+    fn pending() -> Self {
+        Self {
+            mtime: PENDING_MTIME,
+            created: 0,
+            file_id: String::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct EntryRow {
-    path: String,
     name: String,
-    parent: String,
     is_dir: i64,
     bucket: String,
     name_cf: String,
+    /// 仅目录行有意义：枚举父目录时观察到的子目录元数据。
+    dir_meta: DirMeta,
 }
 
 struct ScanSignal {
@@ -682,7 +781,6 @@ impl FileIndex {
         rebuild: bool,
         progress: Option<ScanProgressCallback>,
     ) -> Result<(), IndexError> {
-        let _ = rebuild;
         let old_signal = {
             let state = self.shared.lock_state();
             if state.conn.is_none() {
@@ -713,6 +811,8 @@ impl FileIndex {
                 params![scan_id.to_string()],
             )
             .map_err(sqlite_error)?;
+            // 扫描期间关闭自动 checkpoint：WAL 在扫描结束时统一 TRUNCATE 回主库。
+            let _ = conn.execute_batch("PRAGMA wal_autocheckpoint = 0");
         }
         let stop = Arc::new(AtomicBool::new(false));
         state.stop = Arc::clone(&stop);
@@ -733,7 +833,14 @@ impl FileIndex {
         let spawned = thread::Builder::new()
             .name("oml-index-scan".to_string())
             .spawn(move || {
-                scan_worker_entry(shared, scan_id, progress, worker_stop, worker_signal);
+                scan_worker_entry(
+                    shared,
+                    scan_id,
+                    progress,
+                    worker_stop,
+                    worker_signal,
+                    rebuild,
+                );
             });
         match spawned {
             Ok(handle) => {
@@ -745,6 +852,9 @@ impl FileIndex {
             }
             Err(error) => {
                 state.scanning = false;
+                if let Some(conn) = state.conn.as_ref() {
+                    restore_wal_after_scan(conn);
+                }
                 signal.finish();
                 Err(IndexError::Sqlite(format!("启动扫描线程失败：{error}")))
             }
@@ -829,6 +939,9 @@ impl FileIndex {
     /// 设置持久化的「需要扫描」标记（`meta.scan_requested`）：停用或退出时若还有未落盘的
     /// 变化，服务层置位；下次打开后 [`FileIndex::scan_requested`] 为真，服务层据此发起一次
     /// 非强制扫描并在完成后清除。索引已关闭时返回 [`IndexError::Closed`]。
+    ///
+    /// 注意：v2 → v3（或任何版本不匹配）打开旧库会走「丢弃重建」，整个库连同 `meta` 一起
+    /// 重建，该标记随之丢失；这是可接受的——新库必然要完整扫描一次，标记本身不再必要。
     pub fn set_scan_requested(&self, requested: bool) -> Result<(), IndexError> {
         let state = self.shared.lock_state();
         let conn = state.conn.as_ref().ok_or(IndexError::Closed)?;
@@ -903,141 +1016,213 @@ impl FileIndex {
         let new_rows = collected.rows;
         let new_count = new_rows.len() as i64;
         let new_dirs = collected.dirs_inc;
-        let (old_count, old_dirs) = {
-            let conn = state.conn.as_ref().expect("连接已检查");
-            Self::apply_rescan_delta(conn, &directory, &new_rows, scan_id).map_err(sqlite_error)?
+        let self_meta = collected.self_meta.unwrap_or_else(DirMeta::pending);
+        let is_root = is_configured_root(&self.shared, &directory);
+        let item = PendingScanDir {
+            directory,
+            self_meta,
+            rows: new_rows,
+            new_dirs,
+            root_row: None,
+            is_root,
         };
-        state.counts.entries += new_count - old_count;
-        state.counts.dirs += new_dirs - old_dirs;
-        state.counts.files += (new_count - new_dirs) - (old_count - old_dirs);
+        let mut counts = state.counts.clone();
+        {
+            let conn = state.conn.as_ref().expect("连接已检查");
+            Self::apply_rescan_delta(conn, &self.shared, &item, scan_id, &mut counts)
+                .map_err(sqlite_error)?;
+        }
+        state.counts = counts;
         Ok(new_count as usize)
     }
 
-    /// 在已持有状态锁与连接的前提下，把 `directory` 的直接子项按差量写入数据库。
-    ///
-    /// 返回改造前由 `COUNT/SUM` 得到的（旧子项数, 旧目录数），供调用方复用原有计数公式。
+    /// 在已持有状态锁与连接的前提下，把 `item` 目录的直接子项按差量写入数据库，
+    /// 并在同一事务里写入更新后的条目计数（meta）。
     fn apply_rescan_delta(
         conn: &Connection,
-        directory: &str,
-        new_rows: &[EntryRow],
+        shared: &Shared,
+        item: &PendingScanDir,
         scan_id: i64,
-    ) -> rusqlite::Result<(i64, i64)> {
+        counts: &mut Counts,
+    ) -> rusqlite::Result<()> {
         let tx = conn.unchecked_transaction()?;
-        let result = Self::apply_rescan_delta_in_tx(&tx, directory, new_rows, scan_id)?;
+        let (old_count, old_dirs, _changed) = apply_rescan_delta_in_tx(&tx, shared, item, scan_id)?;
+        let new_count = item.rows.len() as i64;
+        let new_dirs = item.new_dirs;
+        counts.entries = (counts.entries + new_count - old_count).max(0);
+        counts.dirs = (counts.dirs + new_dirs - old_dirs).max(0);
+        counts.files = (counts.files + (new_count - new_dirs) - (old_count - old_dirs)).max(0);
+        write_counts_meta(&tx, counts)?;
         tx.commit()?;
-        Ok(result)
-    }
-
-    /// 在调用方已开启的事务内按差量写入一个目录的直接子项。
-    fn apply_rescan_delta_in_tx(
-        conn: &Connection,
-        directory: &str,
-        new_rows: &[EntryRow],
-        scan_id: i64,
-    ) -> rusqlite::Result<(i64, i64)> {
-        let mut existing: HashMap<String, bool> = HashMap::new();
-        {
-            let mut statement = conn.prepare("SELECT path, is_dir FROM entries WHERE parent=?1")?;
-            let rows = statement.query_map(params![directory], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? != 0))
-            })?;
-            for row in rows {
-                let (path, is_dir) = row?;
-                existing.insert(path, is_dir);
-            }
-        }
-        let mut old_count = existing.len() as i64;
-        let mut old_dirs = existing.values().filter(|is_dir| **is_dir).count() as i64;
-
-        let mut to_insert: Vec<EntryRow> = Vec::new();
-        let mut to_flip: Vec<(String, i64)> = Vec::new();
-        let mut dirs_losing_old_rows: Vec<String> = Vec::new();
-        for row in new_rows {
-            match existing.remove(&row.path) {
-                None => to_insert.push(row.clone()),
-                Some(is_dir) if is_dir == (row.is_dir != 0) => {}
-                Some(was_dir) => {
-                    if was_dir {
-                        dirs_losing_old_rows.push(row.path.clone());
-                    }
-                    to_flip.push((row.path.clone(), row.is_dir));
-                }
-            }
-        }
-        let to_delete: Vec<(String, bool)> = existing.into_iter().collect();
-        for (path, was_dir) in &to_delete {
-            if *was_dir {
-                dirs_losing_old_rows.push(path.clone());
-            }
-        }
-
-        // 旧值是目录的行被删除或从目录变成文件时，严格后代一并删除，避免提前退出
-        // （取消等）留下孤儿行；计数按实际删除的后代行调整。
-        for directory in &dirs_losing_old_rows {
-            let (prefix, upper) = strict_descendant_bounds(directory);
-            let (desc_count, desc_dirs) = conn.query_row(
-                "SELECT COUNT(*), COALESCE(SUM(CASE WHEN is_dir=1 THEN 1 ELSE 0 END), 0) \
-                 FROM entries WHERE path >= ?1 AND path < ?2",
-                params![prefix, upper],
-                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
-            )?;
-            conn.execute(
-                "DELETE FROM entries WHERE path >= ?1 AND path < ?2",
-                params![prefix, upper],
-            )?;
-            old_count += desc_count;
-            old_dirs += desc_dirs;
-        }
-
-        for (path, _) in &to_delete {
-            conn.execute("DELETE FROM entries WHERE path=?1", params![path])?;
-        }
-        for (path, is_dir) in &to_flip {
-            conn.execute(
-                "UPDATE entries SET is_dir=?1 WHERE path=?2",
-                params![is_dir, path],
-            )?;
-        }
-        if !to_insert.is_empty() {
-            insert_entries(conn, &to_insert, scan_id)?;
-        }
-        Ok((old_count, old_dirs))
+        Ok(())
     }
 }
 
 /// 待写缓冲中的一个目录及其枚举结果；`root_row` 仅保留给 `rescan_tree` 的子树根行。
 struct PendingScanDir {
     directory: String,
+    self_meta: DirMeta,
     rows: Vec<EntryRow>,
     new_dirs: i64,
     root_row: Option<EntryRow>,
+    is_root: bool,
+}
+
+/// 删除一个目录子树在 dirs 中的行及其下全部 entries 行（不含父目录里指向该目录自身的
+/// entries 行）。返回被删除的（entries 行数, 其中 is_dir=1 的行数）。
+fn remove_dir_subtree_rows_in_tx(
+    conn: &Connection,
+    directory: &str,
+) -> rusqlite::Result<(i64, i64)> {
+    let Some(root_id) = dir_id_by_path(conn, directory)? else {
+        return Ok((0, 0));
+    };
+    let (prefix, upper) = strict_descendant_bounds(directory);
+    let (count, dirs) = conn.query_row(
+        "SELECT COUNT(*), COALESCE(SUM(CASE WHEN is_dir=1 THEN 1 ELSE 0 END), 0) \
+         FROM entries WHERE dir_id IN (SELECT id FROM dirs WHERE id=?1 OR (path >= ?2 AND path < ?3))",
+        params![root_id, prefix, upper],
+        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+    )?;
+    conn.execute(
+        "DELETE FROM entries WHERE dir_id IN (SELECT id FROM dirs WHERE id=?1 OR (path >= ?2 AND path < ?3))",
+        params![root_id, prefix, upper],
+    )?;
+    conn.execute(
+        "DELETE FROM dirs WHERE id=?1 OR (path >= ?2 AND path < ?3)",
+        params![root_id, prefix, upper],
+    )?;
+    Ok((count, dirs))
+}
+
+/// 在事务内按差量写入一个目录的直接子项（v3：dirs + entries）。
+///
+/// 返回 `(旧子项数, 旧目录数, 需要继续枚举的子目录路径)`：后者是本次登记后仍为
+/// “未枚举/内容已变化”的子目录（mtime 与观察值不一致），供剪枝扫描递归。
+fn apply_rescan_delta_in_tx(
+    conn: &Connection,
+    shared: &Shared,
+    item: &PendingScanDir,
+    scan_id: i64,
+) -> rusqlite::Result<(i64, i64, Vec<String>)> {
+    let directory = item.directory.as_str();
+    let dir_id = upsert_self_dir_in_tx(conn, shared, directory, &item.self_meta, item.is_root)?;
+    let mut existing: HashMap<String, (i64, String, bool)> = HashMap::new();
+    {
+        let mut statement =
+            conn.prepare("SELECT id, name, name_cf, is_dir FROM entries WHERE dir_id=?1")?;
+        let rows = statement.query_map(params![dir_id], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)? != 0,
+            ))
+        })?;
+        for row in rows {
+            let (id, name, name_cf, is_dir) = row?;
+            existing.insert(name_cf, (id, name, is_dir));
+        }
+    }
+    let (mut old_count, mut old_dirs) = conn.query_row(
+        "SELECT COUNT(*), COALESCE(SUM(CASE WHEN is_dir=1 THEN 1 ELSE 0 END), 0) \
+         FROM entries WHERE dir_id=?1",
+        params![dir_id],
+        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+    )?;
+    let mut changed_children: Vec<String> = Vec::new();
+    let check_child =
+        |conn: &Connection, row: &EntryRow, changed: &mut Vec<String>| -> rusqlite::Result<()> {
+            let (_child_id, child_path, stored_mtime) =
+                ensure_child_dir_in_tx(conn, dir_id, directory, row)?;
+            if stored_mtime != row.dir_meta.mtime {
+                changed.push(child_path);
+            }
+            Ok(())
+        };
+    for row in &item.rows {
+        match existing.remove(&row.name_cf) {
+            None => {
+                if row.is_dir != 0 {
+                    check_child(conn, row, &mut changed_children)?;
+                }
+                conn.execute(
+                    "INSERT OR REPLACE INTO entries (dir_id, name, is_dir, bucket, name_cf, scan_id) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![dir_id, row.name, row.is_dir, row.bucket, row.name_cf, scan_id],
+                )?;
+            }
+            Some((entry_id, old_name, old_is_dir)) => {
+                let now_dir = row.is_dir != 0;
+                if old_is_dir == now_dir {
+                    if old_name != row.name {
+                        conn.execute(
+                            "UPDATE entries SET name=?1 WHERE id=?2",
+                            params![row.name, entry_id],
+                        )?;
+                    }
+                    if now_dir {
+                        check_child(conn, row, &mut changed_children)?;
+                    }
+                } else {
+                    if old_is_dir {
+                        let old_path = join_child(directory, &old_name);
+                        let (count, dirs) = remove_dir_subtree_rows_in_tx(conn, &old_path)?;
+                        old_count += count;
+                        old_dirs += dirs;
+                    } else {
+                        check_child(conn, row, &mut changed_children)?;
+                    }
+                    conn.execute(
+                        "UPDATE entries SET is_dir=?1, name=?2 WHERE id=?3",
+                        params![row.is_dir, row.name, entry_id],
+                    )?;
+                }
+            }
+        }
+    }
+    for (_key, (entry_id, old_name, was_dir)) in existing {
+        if was_dir {
+            let old_path = join_child(directory, &old_name);
+            let (count, dirs) = remove_dir_subtree_rows_in_tx(conn, &old_path)?;
+            old_count += count;
+            old_dirs += dirs;
+        }
+        conn.execute("DELETE FROM entries WHERE id=?1", params![entry_id])?;
+    }
+    Ok((old_count, old_dirs, changed_children))
 }
 
 /// 在一个事务里写完缓冲中的全部目录，提交成功后一次性更新内存计数。
 ///
-/// 返回值/计数保持与逐目录调用 `apply_rescan_delta_in_tx`（以及根行差量）一致；
-/// 提交失败时不会修改 `counts`，缓冲会被调用方放弃并由整次扫描报错。
+/// 条目计数有变化时在同一事务里写入 meta。`changed_out` 非空时收集需要继续枚举的子目录路径。
 fn flush_pending_scan_dirs(
     conn: &Connection,
+    shared: &Shared,
     scan_id: i64,
     pending: &mut Vec<PendingScanDir>,
     counts: &mut Counts,
+    changed_out: Option<&mut Vec<String>>,
 ) -> rusqlite::Result<()> {
     if pending.is_empty() {
         return Ok(());
     }
     let mut next_counts = counts.clone();
+    let mut changed: Vec<String> = Vec::new();
     let tx = conn.unchecked_transaction()?;
     for item in pending.iter() {
         let (root_entries_delta, root_dirs_delta) = if let Some(row) = item.root_row.as_ref() {
-            apply_root_row_delta_in_tx(&tx, row, scan_id)?
+            apply_root_row_delta_in_tx(&tx, shared, &item.directory, row, scan_id)?
         } else {
             (0, 0)
         };
         let new_count = item.rows.len() as i64;
         let new_dirs = item.new_dirs;
-        let (old_count, old_dirs) =
-            FileIndex::apply_rescan_delta_in_tx(&tx, &item.directory, &item.rows, scan_id)?;
+        let (old_count, old_dirs, child_changed) =
+            apply_rescan_delta_in_tx(&tx, shared, item, scan_id)?;
+        if changed_out.is_some() {
+            changed.extend(child_changed);
+        }
         next_counts.entries =
             (next_counts.entries + root_entries_delta + new_count - old_count).max(0);
         next_counts.dirs = (next_counts.dirs + root_dirs_delta + new_dirs - old_dirs).max(0);
@@ -1046,9 +1231,15 @@ fn flush_pending_scan_dirs(
                 - (old_count - old_dirs))
                 .max(0);
     }
+    if next_counts != *counts {
+        write_counts_meta(&tx, &next_counts)?;
+    }
     tx.commit()?;
     pending.clear();
     *counts = next_counts;
+    if let Some(out) = changed_out {
+        out.extend(changed);
+    }
     Ok(())
 }
 
@@ -1077,7 +1268,8 @@ fn flush_rescan_pending(
     let mut counts = state.counts.clone();
     {
         let conn = state.conn.as_ref().expect("连接已检查");
-        flush_pending_scan_dirs(conn, scan_id, pending, &mut counts).map_err(sqlite_error)?;
+        flush_pending_scan_dirs(conn, shared, scan_id, pending, &mut counts, None)
+            .map_err(sqlite_error)?;
     }
     state.counts = counts;
     *pending_rows = 0;
@@ -1087,14 +1279,8 @@ fn flush_rescan_pending(
 impl FileIndex {
     pub fn remove_subtree(&self, path: &str) -> Result<(usize, usize), IndexError> {
         let directory = expand_path(path);
-        let mut state = self.shared.lock_state();
-        let conn = state.conn.as_ref().ok_or(IndexError::Closed)?;
-        let tx = conn.unchecked_transaction().map_err(sqlite_error)?;
-        let (old_count, old_dirs) = remove_subtree_in_tx(&tx, &directory).map_err(sqlite_error)?;
-        tx.commit().map_err(sqlite_error)?;
-        state.counts.entries = (state.counts.entries - old_count).max(0);
-        state.counts.dirs = (state.counts.dirs - old_dirs).max(0);
-        state.counts.files = (state.counts.files - (old_count - old_dirs)).max(0);
+        // 大树按批删除并在批间释放状态锁（见 delete_subtree_batched）。
+        let (old_count, old_dirs) = delete_subtree_batched(&self.shared, &directory, None, None)?;
         Ok((old_count as usize, old_dirs as usize))
     }
 
@@ -1106,24 +1292,8 @@ impl FileIndex {
         scan_id: i64,
     ) -> Result<(usize, usize), IndexError> {
         let directory = expand_path(path);
-        let mut state = self.shared.lock_state();
-        if state.conn.is_none() {
-            return Err(IndexError::Closed);
-        }
-        if state.scanning || state.latest_scan_id != scan_id {
-            return Err(IndexError::Scanning);
-        }
-        let (old_count, old_dirs) = {
-            let conn = state.conn.as_ref().expect("连接已检查");
-            let tx = conn.unchecked_transaction().map_err(sqlite_error)?;
-            let (old_count, old_dirs) =
-                remove_subtree_in_tx(&tx, &directory).map_err(sqlite_error)?;
-            tx.commit().map_err(sqlite_error)?;
-            (old_count, old_dirs)
-        };
-        state.counts.entries = (state.counts.entries - old_count).max(0);
-        state.counts.dirs = (state.counts.dirs - old_dirs).max(0);
-        state.counts.files = (state.counts.files - (old_count - old_dirs)).max(0);
+        let (old_count, old_dirs) =
+            delete_subtree_batched(&self.shared, &directory, Some(scan_id), None)?;
         Ok((old_count as usize, old_dirs as usize))
     }
 
@@ -1202,8 +1372,9 @@ impl FileIndex {
             .iter()
             .map(|root| scope_key(root))
             .collect();
+        let root_is_configured = configured_roots.contains(&root_key);
         let mut root_row: Option<EntryRow> = None;
-        if !configured_roots.contains(&root_key) {
+        if !root_is_configured {
             let metadata = fs::symlink_metadata(&root_path).map_err(|_| {
                 self.superseded_or_rescan_error(
                     scan_id,
@@ -1219,14 +1390,12 @@ impl FileIndex {
             let name = basename(&root_path);
             let name_key = normalize_text_without_trim(&name).to_lowercase();
             if !name.is_empty() && !self.shared.exclude_names.contains(&name_key) {
-                let parent = dirname(&root_path);
                 root_row = Some(EntryRow {
-                    path: root_path.clone(),
                     name,
-                    parent,
                     is_dir: 1,
                     bucket: first_char(&name_key),
                     name_cf: name_key,
+                    dir_meta: DirMeta::pending(),
                 });
             }
         }
@@ -1288,11 +1457,15 @@ impl FileIndex {
             };
             pending_rows += collected.rows.len() + usize::from(root_for_dir.is_some());
             enumerated_rows += new_count;
+            let self_meta = collected.self_meta.unwrap_or_else(DirMeta::pending);
+            let is_root = root_is_configured && directory == root_path;
             pending.push(PendingScanDir {
                 directory,
+                self_meta,
                 rows: collected.rows,
                 new_dirs,
                 root_row: root_for_dir,
+                is_root,
             });
             if pending_rows >= SCAN_FLUSH_ROWS || pending.len() >= SCAN_FLUSH_DIRS {
                 flush_rescan_pending(&self.shared, scan_id, &mut pending, &mut pending_rows)?;
@@ -1302,24 +1475,20 @@ impl FileIndex {
         flush_rescan_pending(&self.shared, scan_id, &mut pending, &mut pending_rows)?;
 
         let (directory, _, upper) = subtree_bounds(&root_path);
-        let invalid = match collect_invalid_paths(
+        let Some((deleted_count, deleted_dirs)) = cleanup_in_scope(
             &self.shared,
+            Some(&root_path),
             Some((directory.as_str(), upper.as_str())),
-            Some(&directory),
             scan_id,
             &stop,
-        )? {
-            Some(paths) => paths,
-            None => {
-                return Err(self.superseded_or_rescan_error(
-                    scan_id,
-                    &root_path,
-                    "目录枚举未完成或已取消，已保留未处理部分旧索引",
-                ));
-            }
+        )?
+        else {
+            return Err(self.superseded_or_rescan_error(
+                scan_id,
+                &root_path,
+                "目录枚举未完成或已取消，已保留未处理部分旧索引",
+            ));
         };
-        let mut deleted_count = 0i64;
-        let mut deleted_dirs = 0i64;
         let mut state = self.shared.lock_state();
         if state.conn.is_none() {
             return Err(IndexError::Closed);
@@ -1333,23 +1502,6 @@ impl FileIndex {
                 message: "目录枚举未完成或已取消，已保留未处理部分旧索引".to_string(),
             });
         }
-        if !invalid.is_empty() {
-            let conn = state.conn.as_ref().expect("连接已检查");
-            let tx = conn.unchecked_transaction().map_err(sqlite_error)?;
-            let (count, dirs) = delete_invalid_candidates_in_tx(
-                &tx,
-                &self.shared,
-                Some(directory.as_str()),
-                &invalid,
-            )
-            .map_err(sqlite_error)?;
-            tx.commit().map_err(sqlite_error)?;
-            deleted_count = count;
-            deleted_dirs = dirs;
-        }
-        state.counts.entries = (state.counts.entries - deleted_count).max(0);
-        state.counts.dirs = (state.counts.dirs - deleted_dirs).max(0);
-        state.counts.files = (state.counts.files - (deleted_count - deleted_dirs)).max(0);
         if !failed_dirs.is_empty() || errors_found > 0 {
             state.errors += errors_found.max(1);
         }
@@ -1443,9 +1595,12 @@ impl FileIndex {
                 if !collected.completed {
                     return Ok(PreparedOp::RescanDirFailed { path: path.clone() });
                 }
+                let is_root = is_configured_root(&self.shared, &directory);
                 Ok(PreparedOp::RescanDirDelta {
                     path: path.clone(),
                     directory,
+                    self_meta: collected.self_meta.unwrap_or_else(DirMeta::pending),
+                    is_root,
                     new_dirs: collected.dirs_inc,
                     rows: collected.rows,
                 })
@@ -1508,12 +1663,22 @@ impl FileIndex {
                     PreparedOp::RescanDirDelta {
                         path,
                         directory,
+                        self_meta,
+                        is_root,
                         rows,
                         new_dirs,
                     } => {
                         let new_count = rows.len() as i64;
-                        let (old_count, old_dirs) =
-                            Self::apply_rescan_delta_in_tx(&tx, &directory, &rows, scan_id)
+                        let item = PendingScanDir {
+                            directory,
+                            self_meta,
+                            rows,
+                            new_dirs,
+                            root_row: None,
+                            is_root,
+                        };
+                        let (old_count, old_dirs, _changed) =
+                            apply_rescan_delta_in_tx(&tx, &self.shared, &item, scan_id)
                                 .map_err(sqlite_error)?;
                         counts.entries += new_count - old_count;
                         counts.dirs += new_dirs - old_dirs;
@@ -1546,20 +1711,22 @@ impl FileIndex {
                             for item in &dirs {
                                 let (root_entries_delta, root_dirs_delta) =
                                     if let Some(row) = item.root_row.as_ref() {
-                                        apply_root_row_delta_in_tx(&tx, row, scan_id)
-                                            .map_err(sqlite_error)?
+                                        apply_root_row_delta_in_tx(
+                                            &tx,
+                                            &self.shared,
+                                            &tree.root_path,
+                                            row,
+                                            scan_id,
+                                        )
+                                        .map_err(sqlite_error)?
                                     } else {
                                         (0, 0)
                                     };
                                 let new_count = item.rows.len() as i64;
                                 let new_dirs = item.new_dirs;
-                                let (old_count, old_dirs) = Self::apply_rescan_delta_in_tx(
-                                    &tx,
-                                    &item.directory,
-                                    &item.rows,
-                                    scan_id,
-                                )
-                                .map_err(sqlite_error)?;
+                                let (old_count, old_dirs, _changed) =
+                                    apply_rescan_delta_in_tx(&tx, &self.shared, item, scan_id)
+                                        .map_err(sqlite_error)?;
                                 counts.entries = (counts.entries + root_entries_delta + new_count
                                     - old_count)
                                     .max(0);
@@ -1571,33 +1738,38 @@ impl FileIndex {
                                     - (old_count - old_dirs))
                                     .max(0);
                             }
-                            let invalid = match collect_invalid_paths_with_fetcher(
-                                &self.shared,
-                                Some(lower.as_str()),
-                                |cursor| {
-                                    if stop.load(Ordering::SeqCst) {
-                                        return Ok(None);
-                                    }
-                                    fetch_entries_batch(
-                                        &tx,
-                                        Some((lower.as_str(), upper.as_str())),
-                                        cursor,
-                                    )
-                                    .map(Some)
-                                    .map_err(sqlite_error)
-                                },
-                            )? {
-                                Some(paths) => paths,
-                                None => return Err(batch_cancelled(&tree.path)),
-                            };
-                            let (deleted_count, deleted_dirs) = delete_invalid_candidates_in_tx(
+                            let base_roots = cleanup_base_roots(&self.shared, Some(lower.as_str()));
+                            let Some(invalid) = collect_invalid_top_dirs_conn(
                                 &tx,
-                                &self.shared,
-                                Some(lower.as_str()),
-                                &invalid,
+                                &base_roots,
+                                Some((lower.as_str(), upper.as_str())),
+                                stop,
+                            )
+                            .map_err(sqlite_error)?
+                            else {
+                                return Err(batch_cancelled(&tree.path));
+                            };
+                            let mut deleted_count = 0i64;
+                            let mut deleted_dirs = 0i64;
+                            for path in invalid {
+                                let (count, dirs) =
+                                    remove_subtree_in_tx(&tx, &path).map_err(sqlite_error)?;
+                                deleted_count += count;
+                                deleted_dirs += dirs;
+                            }
+                            subtract_counts(&mut counts, deleted_count, deleted_dirs);
+                            // v3：补扫父目录中落在范围内的同前缀兄弟失效条目（见 cleanup_sibling_entries_conn）。
+                            let (sibling_entries, sibling_dirs) = cleanup_sibling_entries_conn(
+                                &tx,
+                                &dirname(lower.as_str()),
+                                &base_roots,
+                                lower.as_str(),
+                                upper.as_str(),
                             )
                             .map_err(sqlite_error)?;
-                            subtract_counts(&mut counts, deleted_count, deleted_dirs);
+                            deleted_count += sibling_entries;
+                            deleted_dirs += sibling_dirs;
+                            subtract_counts(&mut counts, sibling_entries, sibling_dirs);
                             errors_delta += op_errors;
                             if deleted_count > 0 {
                                 logs.push(format!(
@@ -1640,54 +1812,66 @@ impl FileIndex {
             return Vec::new();
         }
 
-        let clauses = vec!["name_cf LIKE ? ESCAPE '\\'"; clean_terms.len()].join(" AND ");
+        // 候选分三层：先 (a) 名称前缀（走 name_cf 索引，按名字长度取最短，与排序偏好一致），
+        // 再 (b) 名称包含（表扫描），最后 (c) 目录路径包含（dirs 表只有目录行）。
+        // 每层受剩余额度约束，总数不超过 CANDIDATE_CAP；(a) 层优先占满，不会因分层被丢弃。
         let candidate_limit = limit.saturating_mul(CANDIDATE_FACTOR).min(CANDIDATE_CAP);
-        let sql = format!("SELECT path, name, parent, is_dir FROM entries WHERE {clauses} LIMIT ?");
-        let mut query_params: Vec<Value> = clean_terms
-            .iter()
-            .map(|term| Value::Text(format!("%{}%", like_escape(term))))
-            .collect();
-        query_params.push(Value::Integer(
-            i64::try_from(candidate_limit).unwrap_or(i64::MAX),
-        ));
-
         let state = self.shared.lock_state();
-        let mut hits = Vec::new();
+        let mut hits: Vec<FileHit> = Vec::new();
         {
             let Some(conn) = state.conn.as_ref() else {
                 return Vec::new();
             };
-            let mut statement = match conn.prepare(&sql) {
-                Ok(statement) => statement,
-                Err(error) => {
-                    crate::logging::error(&format!("文件索引检索准备失败：{error}"));
-                    return Vec::new();
-                }
-            };
-            let rows = statement.query_map(params_from_iter(query_params.iter()), |row| {
-                Ok(FileHit {
-                    name: row.get(1)?,
-                    parent: row.get(2)?,
-                    is_dir: row.get::<_, i64>(3)? != 0,
-                    is_drive: false,
-                })
-            });
-            match rows {
-                Ok(iter) => {
-                    for row in iter {
-                        match row {
-                            Ok(hit) => hits.push(hit),
-                            Err(error) => {
-                                crate::logging::error(&format!("文件索引检索读取失败：{error}"));
-                                return Vec::new();
+            let mut seen: HashSet<(String, String)> = HashSet::new();
+            let collect = |layer: rusqlite::Result<Vec<FileHit>>,
+                           hits: &mut Vec<FileHit>,
+                           seen: &mut HashSet<(String, String)>|
+             -> bool {
+                match layer {
+                    Ok(rows) => {
+                        for hit in rows {
+                            if hits.len() >= candidate_limit {
+                                break;
+                            }
+                            if seen.insert((hit.parent.clone(), hit.name.clone())) {
+                                hits.push(hit);
                             }
                         }
+                        true
+                    }
+                    Err(error) => {
+                        crate::logging::error(&format!("文件索引检索失败：{error}"));
+                        false
                     }
                 }
-                Err(error) => {
-                    crate::logging::error(&format!("文件索引检索失败：{error}"));
-                    return Vec::new();
-                }
+            };
+            let a_budget = candidate_limit;
+            if !collect(
+                search_name_prefix(conn, &clean_terms, a_budget),
+                &mut hits,
+                &mut seen,
+            ) {
+                return Vec::new();
+            }
+            let b_budget = candidate_limit.saturating_sub(hits.len());
+            if b_budget > 0
+                && !collect(
+                    search_name_contains(conn, &clean_terms, b_budget),
+                    &mut hits,
+                    &mut seen,
+                )
+            {
+                return Vec::new();
+            }
+            let c_budget = candidate_limit.saturating_sub(hits.len());
+            if c_budget > 0
+                && !collect(
+                    search_path_contains(conn, &clean_terms, c_budget),
+                    &mut hits,
+                    &mut seen,
+                )
+            {
+                return Vec::new();
             }
         }
         drop(state);
@@ -1742,13 +1926,137 @@ impl Drop for FileIndex {
     }
 }
 
+/// 名字前缀范围的上界：把最后一个可递增字符加一；全为最大码点时返回 `None`。
+fn next_prefix(term: &str) -> Option<String> {
+    let mut chars: Vec<char> = term.chars().collect();
+    while let Some(last) = chars.pop() {
+        if let Some(next) = char::from_u32(u32::from(last) + 1) {
+            chars.push(next);
+            return Some(chars.into_iter().collect());
+        }
+    }
+    None
+}
+
+/// 检索层 (a)：名称前缀（首词前缀走 `name_cf` 索引，其余词包含），按名字长度升序取最短。
+fn search_name_prefix(
+    conn: &Connection,
+    terms: &[String],
+    budget: usize,
+) -> rusqlite::Result<Vec<FileHit>> {
+    let Some((first, rest)) = terms.split_first() else {
+        return Ok(Vec::new());
+    };
+    if budget == 0 {
+        return Ok(Vec::new());
+    }
+    let mut sql = String::from(
+        "SELECT e.name, d.path, e.is_dir FROM entries e JOIN dirs d ON d.id = e.dir_id \
+         WHERE e.name_cf >= ?1",
+    );
+    let mut values: Vec<Value> = vec![Value::Text(first.clone())];
+    let mut index = 2;
+    if let Some(upper) = next_prefix(first) {
+        sql.push_str(&format!(" AND e.name_cf < ?{index}"));
+        values.push(Value::Text(upper));
+        index += 1;
+    }
+    for term in rest {
+        sql.push_str(&format!(" AND e.name_cf LIKE ?{index} ESCAPE '\\'"));
+        values.push(Value::Text(format!("%{}%", like_escape(term))));
+        index += 1;
+    }
+    sql.push_str(&format!(
+        " ORDER BY length(e.name) ASC, e.name_cf ASC, d.path COLLATE NOCASE ASC LIMIT ?{index}"
+    ));
+    values.push(Value::Integer(i64::try_from(budget).unwrap_or(i64::MAX)));
+    let mut statement = conn.prepare(&sql)?;
+    let rows = statement.query_map(params_from_iter(values.iter()), |row| {
+        Ok(FileHit {
+            name: row.get(0)?,
+            parent: row.get(1)?,
+            is_dir: row.get::<_, i64>(2)? != 0,
+            is_drive: false,
+        })
+    })?;
+    rows.collect()
+}
+
+/// 检索层 (b)：名称包含全部词（`name_cf LIKE`）。
+fn search_name_contains(
+    conn: &Connection,
+    terms: &[String],
+    budget: usize,
+) -> rusqlite::Result<Vec<FileHit>> {
+    if budget == 0 || terms.is_empty() {
+        return Ok(Vec::new());
+    }
+    let clauses = vec!["e.name_cf LIKE ? ESCAPE '\\'"; terms.len()].join(" AND ");
+    let sql = format!(
+        "SELECT e.name, d.path, e.is_dir FROM entries e JOIN dirs d ON d.id = e.dir_id \
+         WHERE {clauses} LIMIT ?"
+    );
+    let mut values: Vec<Value> = terms
+        .iter()
+        .map(|term| Value::Text(format!("%{}%", like_escape(term))))
+        .collect();
+    values.push(Value::Integer(i64::try_from(budget).unwrap_or(i64::MAX)));
+    let mut statement = conn.prepare(&sql)?;
+    let rows = statement.query_map(params_from_iter(values.iter()), |row| {
+        Ok(FileHit {
+            name: row.get(0)?,
+            parent: row.get(1)?,
+            is_dir: row.get::<_, i64>(2)? != 0,
+            is_drive: false,
+        })
+    })?;
+    rows.collect()
+}
+
+/// 检索层 (c)：目录路径包含全部词（只扫 `dirs.path`，行数为目录数量级）。
+fn search_path_contains(
+    conn: &Connection,
+    terms: &[String],
+    budget: usize,
+) -> rusqlite::Result<Vec<FileHit>> {
+    if budget == 0 || terms.is_empty() {
+        return Ok(Vec::new());
+    }
+    let clauses = vec!["d.path LIKE ? ESCAPE '\\'"; terms.len()].join(" AND ");
+    let sql = format!(
+        "SELECT e.name, d.path, e.is_dir FROM dirs d JOIN entries e ON e.dir_id = d.id \
+         WHERE {clauses} LIMIT ?"
+    );
+    let mut values: Vec<Value> = terms
+        .iter()
+        .map(|term| Value::Text(format!("%{}%", like_escape(term))))
+        .collect();
+    values.push(Value::Integer(i64::try_from(budget).unwrap_or(i64::MAX)));
+    let mut statement = conn.prepare(&sql)?;
+    let rows = statement.query_map(params_from_iter(values.iter()), |row| {
+        Ok(FileHit {
+            name: row.get(0)?,
+            parent: row.get(1)?,
+            is_dir: row.get::<_, i64>(2)? != 0,
+            is_drive: false,
+        })
+    })?;
+    rows.collect()
+}
+
 fn initialize_schema(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
     let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     if version != i64::from(SCHEMA_VERSION) {
-        conn.execute_batch("DROP TABLE IF EXISTS entries; DROP TABLE IF EXISTS meta;")?;
+        conn.execute_batch(
+            "DROP TABLE IF EXISTS entries; DROP TABLE IF EXISTS dirs; DROP TABLE IF EXISTS meta;",
+        )?;
         create_schema(conn)?;
         conn.execute_batch(&format!("PRAGMA user_version={SCHEMA_VERSION}"))?;
+        // v2 → v3 沿用丢弃重建；旧库可能有 1 GB 以上旧页，重建后 VACUUM 回收空间。
+        if version != 0 {
+            conn.execute_batch("VACUUM")?;
+        }
     } else {
         create_schema(conn)?;
     }
@@ -1756,10 +2064,13 @@ fn initialize_schema(conn: &Connection) -> rusqlite::Result<()> {
 }
 
 fn create_schema(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(CREATE_DIRS_SQL)?;
+    conn.execute_batch(CREATE_DIRS_PARENT_NAME_INDEX_SQL)?;
+    conn.execute_batch(CREATE_DIRS_FILE_ID_INDEX_SQL)?;
     conn.execute_batch(CREATE_ENTRIES_SQL)?;
+    conn.execute_batch(CREATE_ENTRIES_DIR_NAME_INDEX_SQL)?;
     conn.execute_batch(CREATE_NAME_CF_INDEX_SQL)?;
     conn.execute_batch(CREATE_BUCKET_NAME_INDEX_SQL)?;
-    conn.execute_batch(CREATE_PARENT_INDEX_SQL)?;
     conn.execute_batch(CREATE_META_SQL)?;
     Ok(())
 }
@@ -1771,26 +2082,354 @@ fn read_meta(conn: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
     .optional()
 }
 
+fn write_meta(conn: &Connection, key: &str, value: &str) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+        params![key, value],
+    )?;
+    Ok(())
+}
+
+/// 把条目计数写入 meta（与业务写入在同一事务内调用）。
+fn write_counts_meta(conn: &Connection, counts: &Counts) -> rusqlite::Result<()> {
+    for (key, value) in [
+        (META_COUNT_ENTRIES, counts.entries),
+        (META_COUNT_DIRS, counts.dirs),
+        (META_COUNT_FILES, counts.files),
+    ] {
+        write_meta(conn, key, &value.to_string())?;
+    }
+    Ok(())
+}
+
+fn read_counts_meta(conn: &Connection) -> rusqlite::Result<Counts> {
+    let read = |key: &str| -> rusqlite::Result<i64> {
+        Ok(read_meta(conn, key)?
+            .and_then(|value| value.parse::<i64>().ok())
+            .unwrap_or(0))
+    };
+    Ok(Counts {
+        entries: read(META_COUNT_ENTRIES)?,
+        dirs: read(META_COUNT_DIRS)?,
+        files: read(META_COUNT_FILES)?,
+    })
+}
+
+/// 打开索引时从 meta 读取条目计数（不再 `COUNT(*)` 全表）。
 fn refresh_counts_locked(state: &mut State) -> rusqlite::Result<()> {
     let Some(conn) = state.conn.as_ref() else {
         return Ok(());
     };
-    let counts = conn.query_row(
-        "SELECT COUNT(*), \
-COALESCE(SUM(CASE WHEN is_dir=1 THEN 1 ELSE 0 END), 0), \
-COALESCE(SUM(CASE WHEN is_dir=0 THEN 1 ELSE 0 END), 0) \
-FROM entries",
-        [],
-        |row| {
-            Ok(Counts {
-                entries: row.get(0)?,
-                dirs: row.get(1)?,
-                files: row.get(2)?,
-            })
-        },
-    )?;
-    state.counts = counts;
+    state.counts = read_counts_meta(conn)?;
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// v3 目录表（dirs）辅助
+// ---------------------------------------------------------------------------
+
+/// 按路径（NOCASE）取目录行 `(id, mtime)`。
+fn dir_row_by_path(conn: &Connection, path: &str) -> rusqlite::Result<Option<(i64, i64)>> {
+    conn.query_row(
+        "SELECT id, mtime FROM dirs WHERE path=?1",
+        params![path],
+        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+    )
+    .optional()
+}
+
+fn dir_id_by_path(conn: &Connection, path: &str) -> rusqlite::Result<Option<i64>> {
+    conn.query_row("SELECT id FROM dirs WHERE path=?1", params![path], |row| {
+        row.get::<_, i64>(0)
+    })
+    .optional()
+}
+
+fn is_configured_root(shared: &Shared, path: &str) -> bool {
+    let key = scope_key(path);
+    shared.roots.iter().any(|root| scope_key(root) == key)
+}
+
+/// 把 `old_path` 子树下（不含 `exclude_id` 行本身）的 dirs.path 前缀替换为 `new_path`。
+fn rename_dir_subtree_paths(
+    conn: &Connection,
+    old_path: &str,
+    new_path: &str,
+    exclude_id: i64,
+) -> rusqlite::Result<()> {
+    let (prefix, upper) = strict_descendant_bounds(old_path);
+    let old_len = old_path.chars().count() as i64;
+    conn.execute(
+        "UPDATE dirs SET path = ?1 || substr(path, ?2) \
+         WHERE path >= ?3 AND path < ?4 AND id <> ?5",
+        params![new_path, old_len + 1, prefix, upper, exclude_id],
+    )?;
+    Ok(())
+}
+
+/// 确保 `path`（及其缺失的祖先，直到已存在的行或配置根）在 dirs 中有行；
+/// 缺失的中间行 `mtime = PENDING_MTIME`（剪枝扫描会补枚举）。返回 `path` 的 dirs.id。
+fn ensure_dir_chain(conn: &Connection, shared: &Shared, path: &str) -> rusqlite::Result<i64> {
+    if let Some(id) = dir_id_by_path(conn, path)? {
+        return Ok(id);
+    }
+    let mut chain: Vec<String> = Vec::new();
+    let mut current = path.to_string();
+    let base_id = loop {
+        if let Some(id) = dir_id_by_path(conn, &current)? {
+            break id;
+        }
+        if is_configured_root(shared, &current) || current.is_empty() {
+            let name = basename(&current);
+            conn.execute(
+                "INSERT INTO dirs (path, parent_id, name, mtime) VALUES (?1, NULL, ?2, ?3)",
+                params![current, name, PENDING_MTIME],
+            )?;
+            break conn.last_insert_rowid();
+        }
+        let parent = dirname(&current);
+        if parent == current || parent.is_empty() {
+            let name = basename(&current);
+            conn.execute(
+                "INSERT INTO dirs (path, parent_id, name, mtime) VALUES (?1, NULL, ?2, ?3)",
+                params![current, name, PENDING_MTIME],
+            )?;
+            break conn.last_insert_rowid();
+        }
+        chain.push(current);
+        current = parent;
+    };
+    let mut parent_id = base_id;
+    for missing in chain.iter().rev() {
+        let name = basename(missing);
+        conn.execute(
+            "INSERT INTO dirs (path, parent_id, name, mtime) VALUES (?1, ?2, ?3, ?4)",
+            params![missing, parent_id, name, PENDING_MTIME],
+        )?;
+        parent_id = conn.last_insert_rowid();
+    }
+    Ok(parent_id)
+}
+
+/// 目录自身被枚举时登记它的 dirs 行：按路径命中则更新元数据（含 mtime，表示内容已枚举）；
+/// 未命中则先按 `file_id + created` 识别改名/移动（只改 dirs 行），否则新建。
+fn upsert_self_dir_in_tx(
+    conn: &Connection,
+    shared: &Shared,
+    path: &str,
+    meta: &DirMeta,
+    is_root: bool,
+) -> rusqlite::Result<i64> {
+    let existing = conn
+        .query_row(
+            "SELECT id, mtime, created, file_id FROM dirs WHERE path=?1",
+            params![path],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            },
+        )
+        .optional()?;
+    if let Some((id, mtime, created, file_id)) = existing {
+        if mtime != meta.mtime || created != meta.created || file_id != meta.file_id {
+            conn.execute(
+                "UPDATE dirs SET mtime=?1, created=?2, file_id=?3 WHERE id=?4",
+                params![meta.mtime, meta.created, meta.file_id, id],
+            )?;
+        }
+        return Ok(id);
+    }
+    if !meta.file_id.is_empty() {
+        let adopted = conn
+            .query_row(
+                "SELECT id, path, mtime FROM dirs WHERE file_id=?1 AND created=?2 LIMIT 1",
+                params![meta.file_id, meta.created],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        if let Some((id, old_path, _old_mtime)) = adopted
+            && old_path != path
+        {
+            rename_dir_subtree_paths(conn, &old_path, path, id)?;
+            let parent_id = if is_root {
+                None
+            } else {
+                Some(ensure_dir_chain(conn, shared, &dirname(path))?)
+            };
+            let name = basename(path);
+            conn.execute(
+                "UPDATE dirs SET path=?1, parent_id=?2, name=?3, mtime=?4, created=?5, file_id=?6 \
+                 WHERE id=?7",
+                params![
+                    path,
+                    parent_id,
+                    name,
+                    meta.mtime,
+                    meta.created,
+                    meta.file_id,
+                    id
+                ],
+            )?;
+            return Ok(id);
+        }
+    }
+    let parent_id = if is_root {
+        None
+    } else {
+        Some(ensure_dir_chain(conn, shared, &dirname(path))?)
+    };
+    let name = basename(path);
+    conn.execute(
+        "INSERT INTO dirs (path, parent_id, name, mtime, created, file_id) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            path,
+            parent_id,
+            name,
+            meta.mtime,
+            meta.created,
+            meta.file_id
+        ],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+/// 父目录枚举到一个子目录时登记它的 dirs 行。
+///
+/// 返回 `(dirs.id, 子目录完整路径, 登记前记录的 mtime)`：调用方比较“登记前 mtime”与
+/// 本次观察到的子目录 mtime，不一致（或为 [`PENDING_MTIME`]）就说明该子目录内容需要枚举。
+/// 已有行只更新路径/父/名/created/file_id，**不更新 mtime**（mtime 只由该目录自身枚举时写入）。
+fn ensure_child_dir_in_tx(
+    conn: &Connection,
+    parent_id: i64,
+    parent_path: &str,
+    row: &EntryRow,
+) -> rusqlite::Result<(i64, String, i64)> {
+    let path = join_child(parent_path, &row.name);
+    let meta = &row.dir_meta;
+    // 1) (parent_id, name COLLATE NOCASE)
+    let by_name = conn
+        .query_row(
+            "SELECT id, path, mtime, created, file_id, name FROM dirs \
+             WHERE parent_id=?1 AND name=?2 COLLATE NOCASE",
+            params![parent_id, row.name],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                ))
+            },
+        )
+        .optional()?;
+    if let Some((id, old_path, old_mtime, old_created, old_file_id, old_name)) = by_name {
+        let replaced = old_created != meta.created || old_file_id != meta.file_id;
+        let effective_mtime = if replaced { PENDING_MTIME } else { old_mtime };
+        if old_path != path || old_name != row.name {
+            if old_path != path {
+                rename_dir_subtree_paths(conn, &old_path, &path, id)?;
+            }
+            conn.execute(
+                "UPDATE dirs SET path=?1, name=?2 WHERE id=?3",
+                params![path, row.name, id],
+            )?;
+        }
+        if replaced {
+            conn.execute(
+                "UPDATE dirs SET mtime=?1, created=?2, file_id=?3 WHERE id=?4",
+                params![PENDING_MTIME, meta.created, meta.file_id, id],
+            )?;
+        }
+        return Ok((id, path, effective_mtime));
+    }
+    // 2) 按路径（NOCASE）：目录被移动到这里（换了父目录）或大小写变化
+    let by_path = conn
+        .query_row(
+            "SELECT id, parent_id, mtime, created, file_id, path FROM dirs WHERE path=?1",
+            params![path],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, Option<i64>>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                ))
+            },
+        )
+        .optional()?;
+    if let Some((id, old_parent, old_mtime, old_created, old_file_id, old_path)) = by_path {
+        let replaced = old_created != meta.created || old_file_id != meta.file_id;
+        let effective_mtime = if replaced { PENDING_MTIME } else { old_mtime };
+        if old_path != path {
+            rename_dir_subtree_paths(conn, &old_path, &path, id)?;
+        }
+        conn.execute(
+            "UPDATE dirs SET path=?1, parent_id=?2, name=?3 WHERE id=?4",
+            params![path, parent_id, row.name, id],
+        )?;
+        if replaced || old_parent != Some(parent_id) {
+            conn.execute(
+                "UPDATE dirs SET mtime=?1, created=?2, file_id=?3 WHERE id=?4",
+                params![effective_mtime, meta.created, meta.file_id, id],
+            )?;
+        }
+        return Ok((id, path, effective_mtime));
+    }
+    // 3) 按 file_id + created 识别同一父目录下的改名
+    if !meta.file_id.is_empty() {
+        let adopted = conn
+            .query_row(
+                "SELECT id, path, mtime FROM dirs WHERE file_id=?1 AND created=?2 LIMIT 1",
+                params![meta.file_id, meta.created],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        if let Some((id, old_path, old_mtime)) = adopted {
+            if old_path != path {
+                rename_dir_subtree_paths(conn, &old_path, &path, id)?;
+            }
+            conn.execute(
+                "UPDATE dirs SET path=?1, parent_id=?2, name=?3 WHERE id=?4",
+                params![path, parent_id, row.name, id],
+            )?;
+            return Ok((id, path, old_mtime));
+        }
+    }
+    // 4) 新目录：mtime 置 PENDING（内容尚未枚举）
+    conn.execute(
+        "INSERT INTO dirs (path, parent_id, name, mtime, created, file_id) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            path,
+            parent_id,
+            row.name,
+            PENDING_MTIME,
+            meta.created,
+            meta.file_id
+        ],
+    )?;
+    Ok((conn.last_insert_rowid(), path, PENDING_MTIME))
 }
 
 fn maint_op_path(op: &MaintOp) -> &str {
@@ -1814,6 +2453,8 @@ enum PreparedOp {
     RescanDirDelta {
         path: String,
         directory: String,
+        self_meta: DirMeta,
+        is_root: bool,
         rows: Vec<EntryRow>,
         new_dirs: i64,
     },
@@ -1928,14 +2569,12 @@ fn prepare_tree_op(
         let name = basename(root_path);
         let name_key = normalize_text_without_trim(&name).to_lowercase();
         if !name.is_empty() && !shared.exclude_names.contains(&name_key) {
-            let parent = dirname(root_path);
             root_row = Some(EntryRow {
-                path: root_path.to_string(),
                 name,
-                parent,
                 is_dir: 1,
                 bucket: first_char(&name_key),
                 name_cf: name_key,
+                dir_meta: DirMeta::pending(),
             });
         }
     }
@@ -1976,9 +2615,11 @@ fn prepare_tree_op(
         };
         dirs.push(PendingScanDir {
             directory,
+            self_meta: collected.self_meta.unwrap_or_else(DirMeta::pending),
             rows: collected.rows,
             new_dirs: collected.dirs_inc,
             root_row: root_for_dir,
+            is_root: false,
         });
         stack.extend(collected.subdirs);
     }
@@ -1998,266 +2639,545 @@ fn prepare_tree_op(
     Ok(prepared)
 }
 
-/// 按 path 顺序分批扫描 `entries`，找出父目录不存在的失效行。
-///
-/// 用法：`range` 为 `None` 时扫描全表（全量扫描收尾）；为 `Some((lower, upper))`
-/// 时只扫描 `path >= lower && path < upper`（子树重扫收尾），并把 `extra_root`
-/// 当作有效的顶层目录。`shared.roots` 中的配置根目录始终视为有效父目录。
-///
-/// 每批在短锁内查询 20000 行，锁外推进“当前仍有效的目录”栈，避免长时间持有状态锁。
-/// 栈顶保留尚未越过上界（`目录\` + U+10FFFF）的目录；由于目录路径不带结尾反斜杠，
-/// 同父目录下的 `dir.txt` 这类以目录名为前缀的兄弟文件会排在 `dir\...` 之前且仍在
-/// 目录上界内，所以出栈只看是否越过上界。判断某行父目录是否有效时必须在当前栈中
-/// 查找（而不是只看栈顶）：上述兄弟文件的父目录是栈中更上层的目录。
-/// 扫描代次变化或取消时返回 `Ok(None)`，由调用方放弃清理。
-fn collect_invalid_paths(
-    shared: &Shared,
-    range: Option<(&str, &str)>,
-    extra_root: Option<&str>,
-    scan_id: i64,
-    stop: &AtomicBool,
-) -> Result<Option<Vec<(String, bool)>>, IndexError> {
-    collect_invalid_paths_with_fetcher(shared, extra_root, |cursor| {
-        let state = shared.lock_state();
-        if state.latest_scan_id != scan_id || stop.load(Ordering::SeqCst) {
-            return Ok(None);
-        }
-        let Some(conn) = state.conn.as_ref() else {
-            return Err(IndexError::Closed);
-        };
-        fetch_entries_batch(conn, range, cursor)
-            .map(Some)
-            .map_err(sqlite_error)
-    })
+fn path_in_any_base(base_roots: &[String], path: &str) -> bool {
+    let key = scope_key(path);
+    base_roots
+        .iter()
+        .any(|root| path_within(&key, &scope_key(root)))
 }
 
-/// 按 `path` 游标取下一批 `(path, parent, is_dir)` 行。
-fn fetch_entries_batch(
-    conn: &Connection,
-    range: Option<(&str, &str)>,
-    cursor: &str,
-) -> rusqlite::Result<Vec<(String, String, bool)>> {
-    const BATCH_SIZE: i64 = 20_000;
-    match range {
-        Some((lower, upper)) => {
-            let mut statement = conn.prepare(
-                "SELECT path, parent, is_dir FROM entries \
-                 WHERE path >= ?1 AND path < ?2 AND path > ?3 \
-                 ORDER BY path LIMIT ?4",
-            )?;
-            let rows = statement.query_map(params![lower, upper, cursor, BATCH_SIZE], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, i64>(2)? != 0,
-                ))
-            })?;
-            rows.collect()
-        }
-        None => {
-            let mut statement = conn.prepare(
-                "SELECT path, parent, is_dir FROM entries \
-                 WHERE path > ?1 ORDER BY path LIMIT ?2",
-            )?;
-            let rows = statement.query_map(params![cursor, BATCH_SIZE], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, i64>(2)? != 0,
-                ))
-            })?;
-            rows.collect()
-        }
-    }
-}
-
-/// 清理时视为有效的根集合：配置根里命中排除规则的根不算有效根，`extra_root` 总是有效。
-fn cleanup_base_roots<'a>(shared: &'a Shared, extra_root: Option<&'a str>) -> HashSet<&'a str> {
-    let mut base_roots: HashSet<&str> = shared
+/// 清理时视为有效的根：配置根里命中排除规则的根不算有效根，`extra_root` 总是有效。
+fn cleanup_base_roots(shared: &Shared, extra_root: Option<&str>) -> Vec<String> {
+    let mut base_roots: Vec<String> = shared
         .roots
         .iter()
         .filter(|root| !shared.is_excluded_path(&path_key(root.as_str())))
-        .map(String::as_str)
+        .cloned()
         .collect();
     if let Some(root) = extra_root {
-        base_roots.insert(root);
+        base_roots.push(root.to_string());
     }
     base_roots
 }
 
-/// 用调用方提供的取批函数寻找失效行；取批返回 `Ok(None)` 表示取消。
-fn collect_invalid_paths_with_fetcher(
+/// 按 path 顺序分批扫描 dirs，找出父链已断开的最上层失效目录路径。
+///
+/// 有效性：路径落在某个有效根（配置根去掉命中排除规则的根，加 `extra_root`）范围内。
+/// `range` 为 `Some((lower, upper))` 时只扫描该路径范围（子树重扫收尾）。
+/// 扫描代次变化或取消时返回 `Ok(None)`。
+fn collect_invalid_top_dirs(
     shared: &Shared,
     extra_root: Option<&str>,
-    mut fetch: impl FnMut(&str) -> Result<Option<Vec<(String, String, bool)>>, IndexError>,
-) -> Result<Option<Vec<(String, bool)>>, IndexError> {
+    range: Option<(&str, &str)>,
+    scan_id: i64,
+    stop: &AtomicBool,
+) -> Result<Option<Vec<String>>, IndexError> {
     let base_roots = cleanup_base_roots(shared, extra_root);
-
-    let mut stack: Vec<(String, String)> = Vec::new();
+    let mut invalid: Vec<String> = Vec::new();
     let mut cursor = String::new();
-    let mut invalid: Vec<(String, bool)> = Vec::new();
     loop {
-        let Some(batch) = fetch(&cursor)? else {
-            return Ok(None);
+        let batch: Vec<DirCandidate> = {
+            let state = shared.lock_state();
+            if state.latest_scan_id != scan_id || stop.load(Ordering::SeqCst) {
+                return Ok(None);
+            }
+            let Some(conn) = state.conn.as_ref() else {
+                return Err(IndexError::Closed);
+            };
+            fetch_invalid_batch(conn, range, &cursor).map_err(sqlite_error)?
         };
         if batch.is_empty() {
             break;
         }
-        for (path, parent, is_dir) in batch {
-            cursor.clone_from(&path);
-            while let Some((_, upper)) = stack.last() {
-                if path.as_str() >= upper.as_str() {
-                    stack.pop();
-                } else {
-                    break;
-                }
-            }
-            let is_scope_root = extra_root.is_some_and(|root| path == root);
-            let parent_valid = is_scope_root
-                || base_roots.contains(parent.as_str())
-                || stack
-                    .iter()
-                    .rev()
-                    .any(|(directory, _)| directory.as_str() == parent.as_str());
-            if parent_valid {
-                if is_dir {
-                    let (_, _, upper) = subtree_bounds(&path);
-                    stack.push((path, upper));
-                }
-            } else {
-                invalid.push((path, is_dir));
-            }
-        }
+        classify_invalid_batch(&base_roots, batch, &mut cursor, &mut invalid);
     }
     Ok(Some(invalid))
 }
 
-/// 在事务内重新核对清理候选：行仍存在且父链确实断开才删除，返回实际删除的
-/// （总行数, 目录行数）。父链有效性同样按“配置根（排除命中排除规则的根）或子树根本身”
-/// 判定，指向目录行时沿 `parent` 递归并记忆化。
-fn delete_invalid_candidates_in_tx(
-    conn: &Connection,
-    shared: &Shared,
-    extra_root: Option<&str>,
-    candidates: &[(String, bool)],
-) -> rusqlite::Result<(i64, i64)> {
-    let base_roots = cleanup_base_roots(shared, extra_root);
-    let mut select = conn.prepare("SELECT parent, is_dir FROM entries WHERE path=?1")?;
-    let mut delete = conn.prepare("DELETE FROM entries WHERE path=?1")?;
-    let mut valid_dirs: HashMap<String, bool> = HashMap::new();
-    let mut deleted_count = 0i64;
-    let mut deleted_dirs = 0i64;
-    for (path, _) in candidates {
-        let Some((parent, is_dir)) = fetch_entry_parent_is_dir(&mut select, path)? else {
-            continue;
-        };
-        let valid = extra_root.is_some_and(|root| path == root)
-            || base_roots.contains(parent.as_str())
-            || valid_dir_parent_chain(
-                &mut select,
-                &base_roots,
-                extra_root,
-                &parent,
-                &mut valid_dirs,
-            )?;
-        if valid {
-            continue;
+/// 清理候选目录：路径、parent_id、父目录行是否存在（LEFT JOIN 得到），以及父目录中
+/// 指向它的 entries 条目是否存在（孤儿目录行的父条目被删除后应判无效）。
+struct DirCandidate {
+    path: String,
+    parent_id: Option<i64>,
+    parent_path: Option<String>,
+    parent_entry_id: Option<i64>,
+}
+
+/// 候选目录在 v3 下是否有效：路径落在有效根内，且父链完整——配置根本身
+/// （`parent_id IS NULL` 且路径等于某个有效根）或 `parent_id` 指向存在、路径为
+/// `dirname(path)` 的父目录行，且父目录中存在同名的目录条目。
+fn dir_candidate_valid(base_roots: &[String], candidate: &DirCandidate) -> bool {
+    if !path_in_any_base(base_roots, &candidate.path) {
+        return false;
+    }
+    match candidate.parent_id {
+        None => base_roots
+            .iter()
+            .any(|root| scope_key(root) == scope_key(&candidate.path)),
+        Some(_) => {
+            candidate.parent_entry_id.is_some()
+                && candidate
+                    .parent_path
+                    .as_deref()
+                    .is_some_and(|parent| scope_key(parent) == scope_key(&dirname(&candidate.path)))
         }
-        if delete.execute(params![path])? > 0 {
-            deleted_count += 1;
-            if is_dir {
-                deleted_dirs += 1;
+    }
+}
+
+/// 按 `path` 游标取下一批清理候选（含父目录行与父条目信息）。
+fn fetch_invalid_batch(
+    conn: &Connection,
+    range: Option<(&str, &str)>,
+    cursor: &str,
+) -> rusqlite::Result<Vec<DirCandidate>> {
+    const BATCH_SIZE: i64 = 20_000;
+    let map_row = |row: &rusqlite::Row<'_>| {
+        Ok(DirCandidate {
+            path: row.get(0)?,
+            parent_id: row.get(1)?,
+            parent_path: row.get(2)?,
+            parent_entry_id: row.get(3)?,
+        })
+    };
+    let mut rows: Vec<DirCandidate> = Vec::new();
+    match range {
+        Some((lower, upper)) => {
+            let mut statement = conn.prepare(
+                "SELECT d.path, d.parent_id, p.path, pe.id FROM dirs d \
+                 LEFT JOIN dirs p ON p.id = d.parent_id \
+                 LEFT JOIN entries pe ON pe.dir_id = d.parent_id AND pe.name = d.name COLLATE NOCASE AND pe.is_dir = 1 \
+                 WHERE d.path >= ?1 AND d.path < ?2 AND d.path > ?3 \
+                 ORDER BY d.path LIMIT ?4",
+            )?;
+            let mapped = statement.query_map(params![lower, upper, cursor, BATCH_SIZE], map_row)?;
+            for row in mapped {
+                rows.push(row?);
+            }
+        }
+        None => {
+            let mut statement = conn.prepare(
+                "SELECT d.path, d.parent_id, p.path, pe.id FROM dirs d \
+                 LEFT JOIN dirs p ON p.id = d.parent_id \
+                 LEFT JOIN entries pe ON pe.dir_id = d.parent_id AND pe.name = d.name COLLATE NOCASE AND pe.is_dir = 1 \
+                 WHERE d.path > ?1 ORDER BY d.path LIMIT ?2",
+            )?;
+            let mapped = statement.query_map(params![cursor, BATCH_SIZE], map_row)?;
+            for row in mapped {
+                rows.push(row?);
             }
         }
     }
-    Ok((deleted_count, deleted_dirs))
+    Ok(rows)
 }
 
-fn fetch_entry_parent_is_dir(
-    statement: &mut rusqlite::Statement<'_>,
-    path: &str,
-) -> rusqlite::Result<Option<(String, bool)>> {
-    statement
-        .query_row(params![path], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? != 0))
-        })
-        .optional()
-}
-
-/// 判断目录行 `path` 是否存在且父链最终能落到有效根（`extra_root` 或 `base_roots`）。
-fn valid_dir_parent_chain(
-    statement: &mut rusqlite::Statement<'_>,
-    base_roots: &HashSet<&str>,
-    extra_root: Option<&str>,
-    path: &str,
-    memo: &mut HashMap<String, bool>,
-) -> rusqlite::Result<bool> {
-    if let Some(cached) = memo.get(path) {
-        return Ok(*cached);
+/// 从一批按 `path` 升序的候选目录中挑出失效的最上层目录（自身无效且父路径落在有效根内）。
+fn classify_invalid_batch(
+    base_roots: &[String],
+    batch: Vec<DirCandidate>,
+    cursor: &mut String,
+    invalid: &mut Vec<String>,
+) {
+    for candidate in batch {
+        cursor.clone_from(&candidate.path);
+        if dir_candidate_valid(base_roots, &candidate) {
+            continue;
+        }
+        invalid.push(candidate.path);
     }
-    let mut chain: Vec<String> = Vec::new();
-    let mut current = path.to_string();
-    let result = loop {
-        if let Some(cached) = memo.get(&current) {
-            break *cached;
+}
+
+/// 在给定连接/事务内（不取状态锁）找失效的最上层目录，供批量维护事务内收尾使用。
+fn collect_invalid_top_dirs_conn(
+    conn: &Connection,
+    base_roots: &[String],
+    range: Option<(&str, &str)>,
+    stop: &AtomicBool,
+) -> rusqlite::Result<Option<Vec<String>>> {
+    let mut invalid: Vec<String> = Vec::new();
+    let mut cursor = String::new();
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            return Ok(None);
         }
-        if chain.iter().any(|item| item == &current) {
-            break false;
+        let batch = fetch_invalid_batch(conn, range, &cursor)?;
+        if batch.is_empty() {
+            break;
         }
-        let Some((parent, is_dir)) = fetch_entry_parent_is_dir(statement, &current)? else {
-            break false;
-        };
-        if !is_dir {
-            break false;
+        classify_invalid_batch(base_roots, batch, &mut cursor, &mut invalid);
+    }
+    Ok(Some(invalid))
+}
+
+/// 分批删除一个目录子树（路径含自身，连同父目录里指向它的 entries 行），批间释放状态锁。
+///
+/// 行数不超过 [`DELETE_SINGLE_TX_ROWS`] 时在单个事务里完成；更大的子树按
+/// [`DELETE_BATCH_ROWS`] 分批提交，每批之后释放状态锁让搜索/重扫继续。`scan_id` 为
+/// `Some` 时每批都复查扫描代次与 `stop`（代次变化返回 [`IndexError::Scanning`]，
+/// 取消返回 `Rescan`）；返回累计删除的 `(entries 行数, 其中目录数)`。
+fn delete_subtree_batched(
+    shared: &Shared,
+    directory: &str,
+    scan_id: Option<i64>,
+    stop: Option<&AtomicBool>,
+) -> Result<(i64, i64), IndexError> {
+    let check = |state: &State| -> Result<(), IndexError> {
+        if state.conn.is_none() {
+            return Err(IndexError::Closed);
         }
-        if extra_root.is_some_and(|root| current == root) {
-            break true;
+        if let Some(expected) = scan_id {
+            // 全量扫描自己的收尾清理在扫描进行中（`scanning == true`）也会走这里，
+            // 只要扫描代次未变即允许；代次变化说明已有新扫描取代当前操作。
+            if state.latest_scan_id != expected {
+                return Err(IndexError::Scanning);
+            }
+            if stop.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+                return Err(IndexError::Rescan {
+                    path: directory.to_string(),
+                    message: "目录枚举未完成或已取消，已保留未处理部分旧索引".to_string(),
+                });
+            }
         }
-        if base_roots.contains(parent.as_str()) {
-            break true;
-        }
-        if parent == current {
-            break false;
-        }
-        chain.push(current);
-        current = parent;
+        Ok(())
     };
-    for item in chain {
-        memo.insert(item, result);
+    // 先估算规模：小树单事务完成，保持调用方的整批原子性。
+    let small = {
+        let state = shared.lock_state();
+        check(&state)?;
+        let conn = state.conn.as_ref().expect("连接已检查");
+        let (prefix, upper) = strict_descendant_bounds(directory);
+        let (entries, dirs): (i64, i64) = conn
+            .query_row(
+                "SELECT \
+                 (SELECT COUNT(*) FROM entries WHERE dir_id IN (SELECT id FROM dirs WHERE path=?1 OR (path >= ?2 AND path < ?3))) + \
+                 (SELECT COUNT(*) FROM dirs WHERE path=?1 OR (path >= ?2 AND path < ?3)) + 1, 0",
+                params![directory, prefix, upper],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .map_err(sqlite_error)?;
+        entries as usize <= DELETE_SINGLE_TX_ROWS && dirs == 0
+    };
+    if small {
+        let mut state = shared.lock_state();
+        check(&state)?;
+        let mut counts = state.counts.clone();
+        let result = {
+            let conn = state.conn.as_ref().expect("连接已检查");
+            let tx = conn.unchecked_transaction().map_err(sqlite_error)?;
+            let (entries, dirs) = remove_subtree_in_tx(&tx, directory).map_err(sqlite_error)?;
+            subtract_counts(&mut counts, entries, dirs);
+            write_counts_meta(&tx, &counts).map_err(sqlite_error)?;
+            tx.commit().map_err(sqlite_error)?;
+            (entries, dirs)
+        };
+        state.counts = counts;
+        return Ok(result);
     }
-    memo.insert(path.to_string(), result);
+    let (prefix, upper) = strict_descendant_bounds(directory);
+    let mut total_entries = 0i64;
+    let mut total_dirs = 0i64;
+    let mut parent_entry_done = false;
+    loop {
+        let mut state = shared.lock_state();
+        check(&state)?;
+        let mut counts = state.counts.clone();
+        let mut batch_entries = 0i64;
+        let mut batch_dirs = 0i64;
+        let more: bool;
+        {
+            let conn = state.conn.as_ref().expect("连接已检查");
+            let tx = conn.unchecked_transaction().map_err(sqlite_error)?;
+            if !parent_entry_done {
+                parent_entry_done = true;
+                let parent_path = dirname(directory);
+                let name = basename(directory);
+                if !name.is_empty()
+                    && let Some(parent_id) =
+                        dir_id_by_path(&tx, &parent_path).map_err(sqlite_error)?
+                {
+                    let (count, dirs): (i64, i64) = tx
+                        .query_row(
+                            "SELECT COUNT(*), COALESCE(SUM(CASE WHEN is_dir=1 THEN 1 ELSE 0 END),0) \
+                             FROM entries WHERE dir_id=?1 AND name=?2 COLLATE NOCASE",
+                            params![parent_id, name],
+                            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+                        )
+                        .map_err(sqlite_error)?;
+                    tx.execute(
+                        "DELETE FROM entries WHERE dir_id=?1 AND name=?2 COLLATE NOCASE",
+                        params![parent_id, name],
+                    )
+                    .map_err(sqlite_error)?;
+                    batch_entries += count;
+                    batch_dirs += dirs;
+                }
+            }
+            let batch = DELETE_BATCH_ROWS as i64;
+            let (count, dirs): (i64, i64) = tx
+                .query_row(
+                    "SELECT COUNT(*), COALESCE(SUM(is_dir), 0) FROM entries WHERE id IN (\
+                     SELECT id FROM entries WHERE dir_id IN \
+                     (SELECT id FROM dirs WHERE path=?1 OR (path >= ?2 AND path < ?3)) LIMIT ?4)",
+                    params![directory, prefix, upper, batch],
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+                )
+                .map_err(sqlite_error)?;
+            if count > 0 {
+                tx.execute(
+                    "DELETE FROM entries WHERE id IN (\
+                     SELECT id FROM entries WHERE dir_id IN \
+                     (SELECT id FROM dirs WHERE path=?1 OR (path >= ?2 AND path < ?3)) LIMIT ?4)",
+                    params![directory, prefix, upper, batch],
+                )
+                .map_err(sqlite_error)?;
+                batch_entries += count;
+                batch_dirs += dirs;
+                more = count >= batch;
+            } else {
+                let deleted = tx
+                    .execute(
+                        "DELETE FROM dirs WHERE id IN (\
+                         SELECT id FROM dirs WHERE path=?1 OR (path >= ?2 AND path < ?3) LIMIT ?4)",
+                        params![directory, prefix, upper, batch],
+                    )
+                    .map_err(sqlite_error)?;
+                more = deleted as i64 >= batch;
+            }
+            if batch_entries > 0 {
+                subtract_counts(&mut counts, batch_entries, batch_dirs);
+                write_counts_meta(&tx, &counts).map_err(sqlite_error)?;
+            }
+            tx.commit().map_err(sqlite_error)?;
+        }
+        if batch_entries > 0 {
+            state.counts = counts;
+            total_entries += batch_entries;
+            total_dirs += batch_dirs;
+        }
+        drop(state);
+        if !more {
+            // 目录行可能还有剩余：继续下一轮直到 entries 与 dirs 都删完。
+            let (has_rows, _) = {
+                let state = shared.lock_state();
+                check(&state)?;
+                let conn = state.conn.as_ref().expect("连接已检查");
+                let dirs_left: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM dirs WHERE path=?1 OR (path >= ?2 AND path < ?3)",
+                        params![directory, prefix, upper],
+                        |row| row.get(0),
+                    )
+                    .map_err(sqlite_error)?;
+                (dirs_left > 0, ())
+            };
+            if !has_rows {
+                break;
+            }
+        }
+        thread::yield_now();
+    }
+    Ok((total_entries, total_dirs))
+}
+
+/// 清理范围内失效目录（见 [`collect_invalid_top_dirs`]）及其子树，分批删除并让出锁。
+/// 返回 `(entries 删除数, 其中目录数)`；扫描代次变化或取消时返回 `Ok(None)`。
+fn cleanup_in_scope(
+    shared: &Shared,
+    extra_root: Option<&str>,
+    range: Option<(&str, &str)>,
+    scan_id: i64,
+    stop: &AtomicBool,
+) -> Result<Option<(i64, i64)>, IndexError> {
+    let Some(invalid) = collect_invalid_top_dirs(shared, extra_root, range, scan_id, stop)? else {
+        return Ok(None);
+    };
+    run_test_hook(&CLEANUP_HOOK);
+    let base_roots = cleanup_base_roots(shared, extra_root);
+    let mut total_entries = 0i64;
+    let mut total_dirs = 0i64;
+    for path in invalid {
+        // 事务前复核：候选仍存在且父链仍断开才删除（钩子/并发维护可能已修复它）。
+        let still_invalid = {
+            let state = shared.lock_state();
+            if state.latest_scan_id != scan_id || stop.load(Ordering::SeqCst) {
+                return Ok(None);
+            }
+            let Some(conn) = state.conn.as_ref() else {
+                return Err(IndexError::Closed);
+            };
+            let candidate = conn
+                .query_row(
+                    "SELECT d.path, d.parent_id, p.path, pe.id FROM dirs d \
+                     LEFT JOIN dirs p ON p.id = d.parent_id \
+                     LEFT JOIN entries pe ON pe.dir_id = d.parent_id AND pe.name = d.name COLLATE NOCASE AND pe.is_dir = 1 \
+                     WHERE d.path = ?1",
+                    params![path],
+                    |row| {
+                        Ok(DirCandidate {
+                            path: row.get(0)?,
+                            parent_id: row.get(1)?,
+                            parent_path: row.get(2)?,
+                            parent_entry_id: row.get(3)?,
+                        })
+                    },
+                )
+                .optional()
+                .map_err(sqlite_error)?;
+            candidate.is_some_and(|candidate| !dir_candidate_valid(&base_roots, &candidate))
+        };
+        if !still_invalid {
+            continue;
+        }
+        match delete_subtree_batched(shared, &path, Some(scan_id), Some(stop)) {
+            Ok((entries, dirs)) => {
+                total_entries += entries;
+                total_dirs += dirs;
+            }
+            Err(IndexError::Scanning) => return Ok(None),
+            Err(IndexError::Rescan { .. }) => return Ok(None),
+            Err(error) => return Err(error),
+        }
+    }
+    // v3：entries 不再存完整路径，范围清理只扫到 `dirs.path` 落在范围内的目录；
+    // 子树根同前缀的兄弟条目（如 `temp\r.txt`，v2 时 path 字符串落在 [root, upper)）
+    // 挂在范围外的父目录行下，这里补扫父目录中落在范围内的失效条目。
+    if let Some((lower, upper)) = range {
+        let (entries, dirs) =
+            cleanup_sibling_entries_in_range(shared, &base_roots, lower, upper, scan_id, stop)?;
+        total_entries += entries;
+        total_dirs += dirs;
+    }
+    Ok(Some((total_entries, total_dirs)))
+}
+
+/// 删除父目录中完整路径落在 `[lower, upper)` 内且不属于任何有效根的 entries 条目。
+/// 返回删除的 `(entries 行数, 其中目录条目数)`。
+fn cleanup_sibling_entries_in_range(
+    shared: &Shared,
+    base_roots: &[String],
+    lower: &str,
+    upper: &str,
+    scan_id: i64,
+    stop: &AtomicBool,
+) -> Result<(i64, i64), IndexError> {
+    let parent = dirname(lower);
+    let mut state = shared.lock_state();
+    if state.latest_scan_id != scan_id || stop.load(Ordering::SeqCst) {
+        return Ok((0, 0));
+    }
+    if state.conn.is_none() {
+        return Err(IndexError::Closed);
+    }
+    let mut counts = state.counts.clone();
+    let result = {
+        let conn = state.conn.as_ref().expect("连接已检查");
+        let tx = conn.unchecked_transaction().map_err(sqlite_error)?;
+        let (entries, dirs) = cleanup_sibling_entries_conn(&tx, &parent, base_roots, lower, upper)
+            .map_err(sqlite_error)?;
+        if entries > 0 {
+            subtract_counts(&mut counts, entries, dirs);
+            write_counts_meta(&tx, &counts).map_err(sqlite_error)?;
+            tx.commit().map_err(sqlite_error)?;
+        }
+        (entries, dirs)
+    };
+    state.counts = counts;
     Ok(result)
 }
 
-/// 在已有事务内删除一个路径及其子树，返回被删除的（总行数, 目录行数）。
+/// 在给定连接/事务内删除父目录 `parent` 中完整路径落在 `[lower, upper)` 内且不属于
+/// 任何有效根的 entries 条目。返回 `(entries 行数, 其中目录条目数)`。
+fn cleanup_sibling_entries_conn(
+    conn: &Connection,
+    parent: &str,
+    base_roots: &[String],
+    lower: &str,
+    upper: &str,
+) -> rusqlite::Result<(i64, i64)> {
+    let doomed: Vec<(i64, i64)> = {
+        let mut statement = conn.prepare(
+            "SELECT e.id, e.is_dir, \
+             CASE WHEN substr(d.path,-1)='\\' THEN d.path || e.name ELSE d.path || '\\' || e.name END \
+             FROM entries e JOIN dirs d ON d.id = e.dir_id WHERE d.path = ?1",
+        )?;
+        let mapped = statement.query_map(params![parent], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut doomed = Vec::new();
+        for row in mapped {
+            let (id, is_dir, full) = row?;
+            if full.as_str() >= lower
+                && full.as_str() < upper
+                && !path_in_any_base(base_roots, &full)
+            {
+                doomed.push((id, is_dir));
+            }
+        }
+        doomed
+    };
+    let mut entries = 0i64;
+    let mut dirs = 0i64;
+    for (id, is_dir) in &doomed {
+        conn.execute("DELETE FROM entries WHERE id = ?1", params![id])?;
+        entries += 1;
+        dirs += *is_dir;
+    }
+    Ok((entries, dirs))
+}
+
+/// 在已有事务内删除一个路径及其子树（含父目录里指向它自身的 entries 行），
+/// 返回被删除的（总行数, 目录行数）。
 fn remove_subtree_in_tx(conn: &Connection, directory: &str) -> rusqlite::Result<(i64, i64)> {
-    let (prefix, upper) = strict_descendant_bounds(directory);
-    let (old_count, old_dirs) = conn.query_row(
-        "SELECT COUNT(*), COALESCE(SUM(CASE WHEN is_dir=1 THEN 1 ELSE 0 END), 0) FROM entries WHERE path = ?1 OR (path >= ?2 AND path < ?3)",
-        params![directory, prefix, upper],
-        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
-    )?;
-    conn.execute(
-        "DELETE FROM entries WHERE path = ?1 OR (path >= ?2 AND path < ?3)",
-        params![directory, prefix, upper],
-    )?;
-    Ok((old_count, old_dirs))
+    let mut total = 0i64;
+    let mut total_dirs = 0i64;
+    let parent_path = dirname(directory);
+    let name = basename(directory);
+    if !name.is_empty()
+        && let Some(parent_id) = dir_id_by_path(conn, &parent_path)?
+    {
+        let (count, dirs) = conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(CASE WHEN is_dir=1 THEN 1 ELSE 0 END),0) \
+             FROM entries WHERE dir_id=?1 AND name=?2 COLLATE NOCASE",
+            params![parent_id, name],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        )?;
+        conn.execute(
+            "DELETE FROM entries WHERE dir_id=?1 AND name=?2 COLLATE NOCASE",
+            params![parent_id, name],
+        )?;
+        total += count;
+        total_dirs += dirs;
+    }
+    let (count, dirs) = remove_dir_subtree_rows_in_tx(conn, directory)?;
+    total += count;
+    total_dirs += dirs;
+    Ok((total, total_dirs))
 }
 
 /// 在已有事务内只为子树根自己的行写差异：不存在则插入，存在且各字段相同则不写，
 /// 不同则原地更新（不补盖 `scan_id`）。返回 `(entries 增量, dirs 增量)`。
+///
+/// v3 里根行挂在父目录的 dirs 行下：父目录缺失时沿配置根补齐 dirs 行（`mtime=-1`）。
 fn apply_root_row_delta_in_tx(
     conn: &Connection,
+    shared: &Shared,
+    root_path: &str,
     row: &EntryRow,
     scan_id: i64,
 ) -> rusqlite::Result<(i64, i64)> {
+    let parent_path = dirname(root_path);
+    let parent_id = ensure_dir_chain(conn, shared, &parent_path)?;
     let existing = conn
         .query_row(
-            "SELECT name, parent, is_dir, bucket, name_cf FROM entries WHERE path=?1",
-            params![row.path],
+            "SELECT id, name, is_dir, bucket, name_cf FROM entries \
+             WHERE dir_id=?1 AND name=?2 COLLATE NOCASE",
+            params![parent_id, row.name],
             |row| {
                 Ok((
-                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(0)?,
                     row.get::<_, String>(1)?,
                     row.get::<_, i64>(2)?,
                     row.get::<_, String>(3)?,
@@ -2268,54 +3188,40 @@ fn apply_root_row_delta_in_tx(
         .optional()?;
     let delta = match existing {
         None => {
-            insert_entries(conn, std::slice::from_ref(row), scan_id)?;
+            let (_child_id, _path, _mtime) =
+                ensure_child_dir_in_tx(conn, parent_id, &parent_path, row)?;
+            conn.execute(
+                "INSERT OR REPLACE INTO entries (dir_id, name, is_dir, bucket, name_cf, scan_id) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    parent_id,
+                    row.name,
+                    row.is_dir,
+                    row.bucket,
+                    row.name_cf,
+                    scan_id
+                ],
+            )?;
             (1, i64::from(row.is_dir != 0))
         }
-        Some((name, parent, is_dir, bucket, name_cf))
+        Some((id, name, is_dir, bucket, name_cf))
             if name == row.name
-                && parent == row.parent
                 && is_dir == row.is_dir
                 && bucket == row.bucket
                 && name_cf == row.name_cf =>
         {
+            let _ = id;
             (0, 0)
         }
-        Some((_, _, is_dir, _, _)) => {
+        Some((id, _, is_dir, _, _)) => {
             conn.execute(
-                "UPDATE entries SET name=?1, parent=?2, is_dir=?3, bucket=?4, name_cf=?5 \
-                 WHERE path=?6",
-                params![
-                    row.name,
-                    row.parent,
-                    row.is_dir,
-                    row.bucket,
-                    row.name_cf,
-                    row.path
-                ],
+                "UPDATE entries SET name=?1, is_dir=?2, bucket=?3, name_cf=?4 WHERE id=?5",
+                params![row.name, row.is_dir, row.bucket, row.name_cf, id],
             )?;
             (0, i64::from(row.is_dir != 0) - i64::from(is_dir != 0))
         }
     };
     Ok(delta)
-}
-
-fn insert_entries(conn: &Connection, rows: &[EntryRow], scan_id: i64) -> rusqlite::Result<()> {
-    let mut statement = conn.prepare(
-        "INSERT OR REPLACE INTO entries (path, name, parent, is_dir, bucket, name_cf, scan_id) \
-VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-    )?;
-    for row in rows {
-        statement.execute(params![
-            row.path,
-            row.name,
-            row.parent,
-            row.is_dir,
-            row.bucket,
-            row.name_cf,
-            scan_id
-        ])?;
-    }
-    Ok(())
 }
 
 /// 全量扫描收尾：按“父目录必须存在（或是配置根目录）”清理失效行，再写 meta。
@@ -2330,12 +3236,12 @@ fn finish_full_scan(
     errors: i64,
     stop: &AtomicBool,
 ) -> Result<Option<String>, IndexError> {
-    let Some(invalid) = collect_invalid_paths(shared, None, None, scan_id, stop)? else {
+    let Some((deleted_count, deleted_dirs)) = cleanup_in_scope(shared, None, None, scan_id, stop)?
+    else {
         return Ok(None);
     };
-    run_test_hook(&CLEANUP_HOOK);
     let finished = local_iso_now();
-    let (deleted_count, deleted_dirs) = {
+    {
         let mut state = shared.lock_state();
         if state.conn.is_none() {
             return Err(IndexError::Closed);
@@ -2343,11 +3249,9 @@ fn finish_full_scan(
         if state.latest_scan_id != scan_id || stop.load(Ordering::SeqCst) {
             return Ok(None);
         }
-        let (deleted_count, deleted_dirs) = {
+        {
             let conn = state.conn.as_ref().expect("连接已检查");
             let tx = conn.unchecked_transaction().map_err(sqlite_error)?;
-            let (count, dirs) = delete_invalid_candidates_in_tx(&tx, shared, None, &invalid)
-                .map_err(sqlite_error)?;
             for (key, value) in [
                 ("last_scan_iso", finished.clone()),
                 ("last_errors", errors.to_string()),
@@ -2360,17 +3264,12 @@ fn finish_full_scan(
                 .map_err(sqlite_error)?;
             }
             tx.commit().map_err(sqlite_error)?;
-            (count, dirs)
-        };
+        }
         state.errors = errors;
         state.last_scan_errors = failed_dirs.len() as i64;
         state.last_scan_iso = Some(finished.clone());
         state.completed_scan_id = scan_id;
-        state.counts.entries = (state.counts.entries - deleted_count).max(0);
-        state.counts.dirs = (state.counts.dirs - deleted_dirs).max(0);
-        state.counts.files = (state.counts.files - (deleted_count - deleted_dirs)).max(0);
-        (deleted_count, deleted_dirs)
-    };
+    }
     if deleted_count > 0 {
         crate::logging::info(&format!(
             "索引清理：全量扫描删除 {deleted_count} 条失效行（其中目录 {deleted_dirs} 个）"
@@ -2387,6 +3286,7 @@ struct Collected {
     errors: i64,
     completed: bool,
     cancelled: bool,
+    self_meta: Option<DirMeta>,
 }
 
 impl Default for Collected {
@@ -2399,6 +3299,7 @@ impl Default for Collected {
             errors: 0,
             completed: true,
             cancelled: false,
+            self_meta: None,
         }
     }
 }
@@ -2414,6 +3315,7 @@ fn collect_directory(shared: &Shared, directory: &str, stop: Option<&AtomicBool>
             return collected;
         }
     };
+    collected.self_meta = read_dir_meta(directory);
     use std::os::windows::fs::MetadataExt;
     for item in iterator {
         if stop.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
@@ -2462,28 +3364,25 @@ fn collect_directory(shared: &Shared, directory: &str, stop: Option<&AtomicBool>
                 // junction / 卷挂载点等不进入，避免循环和重复索引。
                 continue;
             }
-            let parent = dirname(&entry_path);
             let bucket = first_char(&name_key);
+            let dir_meta = read_dir_meta(&entry_path).unwrap_or_else(DirMeta::pending);
             collected.rows.push(EntryRow {
-                path: entry_path.clone(),
                 name,
-                parent,
                 is_dir: 1,
                 bucket,
                 name_cf: name_key,
+                dir_meta,
             });
             collected.subdirs.push(entry_path);
             collected.dirs_inc += 1;
         } else if file_type.is_file() {
-            let parent = dirname(&entry_path);
             let bucket = first_char(&name_key);
             collected.rows.push(EntryRow {
-                path: entry_path,
                 name,
-                parent,
                 is_dir: 0,
                 bucket,
                 name_cf: name_key,
+                dir_meta: DirMeta::pending(),
             });
             collected.files_inc += 1;
         }
@@ -2511,9 +3410,10 @@ fn scan_worker_entry(
     progress: Option<ScanProgressCallback>,
     stop: Arc<AtomicBool>,
     signal: Arc<ScanSignal>,
+    rebuild: bool,
 ) {
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        scan_worker(&shared, scan_id, progress.as_deref(), &stop)
+        scan_worker(&shared, scan_id, progress.as_deref(), &stop, rebuild)
     }));
     match outcome {
         Ok(Ok(())) => {}
@@ -2541,8 +3441,23 @@ fn scan_worker_entry(
         if scan_id == state.latest_scan_id {
             state.scanning = false;
         }
+        if let Some(conn) = state.conn.as_ref() {
+            restore_wal_after_scan(conn);
+        }
     }
     signal.finish();
+}
+
+/// 扫描结束后恢复自动 checkpoint，并把扫描期间堆积的 WAL 截断回主库文件。
+fn restore_wal_after_scan(conn: &Connection) {
+    let _ = conn.execute_batch(&format!(
+        "PRAGMA wal_autocheckpoint = {WAL_AUTOCHECKPOINT_DEFAULT}"
+    ));
+    // 检查点在持有状态锁时执行：用零忙等避免有长读快照（或外部连接）时阻塞
+    // 其他索引操作；截断失败就留待下一次 checkpoint。
+    let _ = conn.busy_timeout(std::time::Duration::ZERO);
+    let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
+    let _ = conn.busy_timeout(std::time::Duration::from_secs(30));
 }
 
 /// 把 `scan_worker` 缓冲的目录在一个事务里提交，并在提交后更新 `state.counts`。
@@ -2553,6 +3468,7 @@ fn flush_scan_pending(
     pending: &mut Vec<PendingScanDir>,
     pending_rows: &mut usize,
     errors: i64,
+    changed_out: Option<&mut Vec<String>>,
 ) -> Result<(), i64> {
     if pending.is_empty() {
         *pending_rows = 0;
@@ -2573,7 +3489,9 @@ fn flush_scan_pending(
     let mut counts = state.counts.clone();
     {
         let conn = state.conn.as_ref().expect("连接已检查");
-        if flush_pending_scan_dirs(conn, scan_id, pending, &mut counts).is_err() {
+        if flush_pending_scan_dirs(conn, shared, scan_id, pending, &mut counts, changed_out)
+            .is_err()
+        {
             return Err(errors);
         }
     }
@@ -2587,6 +3505,7 @@ fn scan_worker(
     scan_id: i64,
     progress: Option<&(dyn Fn(ScanProgress) + Send + Sync)>,
     stop: &AtomicBool,
+    rebuild: bool,
 ) -> Result<(), i64> {
     let started = std::time::Instant::now();
     let mut dirs_count: i64 = 0;
@@ -2597,11 +3516,39 @@ fn scan_worker(
     let mut pending: Vec<PendingScanDir> = Vec::new();
     let mut pending_rows: usize = 0;
 
+    // rebuild = true：全量枚举所有根目录。rebuild = false：目录 mtime 剪枝扫描，目录行
+    // mtime 与磁盘一致时跳过整棵子树；库为空时没有目录行，自然退化为全量。
     let mut stack: Vec<String> = shared.roots.iter().rev().cloned().collect();
     while !stack.is_empty() && !stop.load(Ordering::SeqCst) {
         let directory = stack.pop().expect("栈非空");
         if shared.is_excluded_path(&path_key(&directory)) {
             continue;
+        }
+        if !rebuild {
+            let Some(disk_meta) = read_dir_meta(&directory) else {
+                errors += 1;
+                failed_dirs.push(directory);
+                let mut state = shared.lock_state();
+                if scan_id == state.latest_scan_id {
+                    state.errors = errors;
+                }
+                continue;
+            };
+            let unchanged = {
+                let state = shared.lock_state();
+                if state.conn.is_none() || scan_id != state.latest_scan_id {
+                    cancelled = true;
+                    break;
+                }
+                let conn = state.conn.as_ref().expect("连接已检查");
+                match dir_row_by_path(conn, &directory) {
+                    Ok(Some((_, mtime))) => mtime != PENDING_MTIME && mtime == disk_meta.mtime,
+                    _ => false,
+                }
+            };
+            if unchanged {
+                continue;
+            }
         }
         let collected = collect_directory(shared, &directory, Some(stop));
         dirs_count += collected.dirs_inc;
@@ -2621,15 +3568,41 @@ fn scan_worker(
                 break;
             }
             let new_dirs = collected.dirs_inc;
+            let is_root = is_configured_root(shared, &directory);
             pending_rows += collected.rows.len();
             pending.push(PendingScanDir {
                 directory,
+                self_meta: collected.self_meta.unwrap_or_else(DirMeta::pending),
                 rows: collected.rows,
                 new_dirs,
                 root_row: None,
+                is_root,
             });
+            if rebuild {
+                stack.extend(collected.subdirs);
+            }
             if pending_rows >= SCAN_FLUSH_ROWS || pending.len() >= SCAN_FLUSH_DIRS {
-                flush_scan_pending(shared, scan_id, &mut pending, &mut pending_rows, errors)?;
+                if rebuild {
+                    flush_scan_pending(
+                        shared,
+                        scan_id,
+                        &mut pending,
+                        &mut pending_rows,
+                        errors,
+                        None,
+                    )?;
+                } else {
+                    let mut changed: Vec<String> = Vec::new();
+                    flush_scan_pending(
+                        shared,
+                        scan_id,
+                        &mut pending,
+                        &mut pending_rows,
+                        errors,
+                        Some(&mut changed),
+                    )?;
+                    stack.extend(changed);
+                }
             }
         } else {
             failed_dirs.push(directory);
@@ -2638,7 +3611,6 @@ fn scan_worker(
                 state.errors = errors;
             }
         }
-        stack.extend(collected.subdirs);
         if let Some(callback) = progress {
             callback(ScanProgress {
                 entries: (dirs_count + files_count) as u64,
@@ -2651,7 +3623,136 @@ fn scan_worker(
     if stop.load(Ordering::SeqCst) {
         cancelled = true;
     }
-    flush_scan_pending(shared, scan_id, &mut pending, &mut pending_rows, errors)?;
+    if rebuild {
+        flush_scan_pending(
+            shared,
+            scan_id,
+            &mut pending,
+            &mut pending_rows,
+            errors,
+            None,
+        )?;
+    } else {
+        let mut changed: Vec<String> = Vec::new();
+        flush_scan_pending(
+            shared,
+            scan_id,
+            &mut pending,
+            &mut pending_rows,
+            errors,
+            Some(&mut changed),
+        )?;
+        // 收尾：已提交的差量里需要继续枚举的子目录全部入栈，继续剪枝遍历。
+        let mut remaining = changed;
+        while !remaining.is_empty() && !stop.load(Ordering::SeqCst) {
+            let mut next_changed: Vec<String> = Vec::new();
+            let mut batch: Vec<String> = Vec::new();
+            for directory in remaining {
+                if shared.is_excluded_path(&path_key(&directory)) {
+                    continue;
+                }
+                batch.push(directory);
+            }
+            for directory in batch {
+                if stop.load(Ordering::SeqCst) {
+                    cancelled = true;
+                    break;
+                }
+                let Some(disk_meta) = read_dir_meta(&directory) else {
+                    errors += 1;
+                    failed_dirs.push(directory);
+                    let mut state = shared.lock_state();
+                    if scan_id == state.latest_scan_id {
+                        state.errors = errors;
+                    }
+                    continue;
+                };
+                let unchanged = {
+                    let state = shared.lock_state();
+                    if state.conn.is_none() || scan_id != state.latest_scan_id {
+                        cancelled = true;
+                        break;
+                    }
+                    let conn = state.conn.as_ref().expect("连接已检查");
+                    match dir_row_by_path(conn, &directory) {
+                        Ok(Some((_, mtime))) => mtime != PENDING_MTIME && mtime == disk_meta.mtime,
+                        _ => false,
+                    }
+                };
+                if unchanged {
+                    continue;
+                }
+                let collected = collect_directory(shared, &directory, Some(stop));
+                dirs_count += collected.dirs_inc;
+                files_count += collected.files_inc;
+                errors += collected.errors;
+                if collected.cancelled || stop.load(Ordering::SeqCst) {
+                    cancelled = true;
+                    break;
+                }
+                if collected.completed {
+                    let allowed = {
+                        let state = shared.lock_state();
+                        state.conn.as_ref().is_some() && scan_id == state.latest_scan_id
+                    };
+                    if !allowed {
+                        cancelled = true;
+                        break;
+                    }
+                    let new_dirs = collected.dirs_inc;
+                    let is_root = is_configured_root(shared, &directory);
+                    pending_rows += collected.rows.len();
+                    pending.push(PendingScanDir {
+                        directory,
+                        self_meta: collected.self_meta.unwrap_or_else(DirMeta::pending),
+                        rows: collected.rows,
+                        new_dirs,
+                        root_row: None,
+                        is_root,
+                    });
+                    if pending_rows >= SCAN_FLUSH_ROWS || pending.len() >= SCAN_FLUSH_DIRS {
+                        let mut changed: Vec<String> = Vec::new();
+                        flush_scan_pending(
+                            shared,
+                            scan_id,
+                            &mut pending,
+                            &mut pending_rows,
+                            errors,
+                            Some(&mut changed),
+                        )?;
+                        next_changed.extend(changed);
+                    }
+                } else {
+                    failed_dirs.push(directory);
+                    let mut state = shared.lock_state();
+                    if scan_id == state.latest_scan_id {
+                        state.errors = errors;
+                    }
+                }
+                if let Some(callback) = progress {
+                    callback(ScanProgress {
+                        entries: (dirs_count + files_count) as u64,
+                        dirs: dirs_count as u64,
+                        files: files_count as u64,
+                        errors: errors as u64,
+                    });
+                }
+            }
+            if !pending.is_empty() {
+                let mut changed: Vec<String> = Vec::new();
+                flush_scan_pending(
+                    shared,
+                    scan_id,
+                    &mut pending,
+                    &mut pending_rows,
+                    errors,
+                    Some(&mut changed),
+                )?;
+                next_changed.extend(changed);
+            }
+            remaining = next_changed;
+        }
+    }
 
     let can_finish = {
         let mut state = shared.lock_state();

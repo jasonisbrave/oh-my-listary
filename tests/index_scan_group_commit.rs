@@ -62,7 +62,7 @@ fn open_index(data_dir: &Path, root: &Path) -> FileIndex {
 }
 
 fn scan(index: &FileIndex) {
-    index.start_scan(false, None).expect("启动扫描");
+    index.start_scan(true, None).expect("启动扫描");
     assert!(
         index.wait_idle(Some(Duration::from_secs(30))),
         "扫描未在 30 秒内完成"
@@ -247,7 +247,12 @@ fn full_scan_unchanged_second_scan_writes_no_directory_rows() {
 
 fn snapshot_rows(conn: &Connection) -> HashMap<String, (i64, i64, i64)> {
     let mut statement = conn
-        .prepare("SELECT rowid, path, is_dir, scan_id FROM entries ORDER BY path")
+        .prepare(
+            "SELECT e.rowid, \
+             CASE WHEN substr(d.path, -1) = '\\' THEN d.path || e.name ELSE d.path || '\\' || e.name END AS path, \
+             e.is_dir, e.scan_id \
+             FROM entries e JOIN dirs d ON d.id = e.dir_id ORDER BY path",
+        )
         .expect("准备查询");
     statement
         .query_map([], |row| {
@@ -284,7 +289,7 @@ fn full_scan_cancel_via_enum_hook_keeps_completed_dirs_without_half_dir() {
         }
     });
     let guard = EnumHookGuard::install(hook);
-    index.start_scan(false, None).expect("启动扫描");
+    index.start_scan(true, None).expect("启动扫描");
     assert!(index.wait_idle(Some(Duration::from_secs(10))));
     drop(guard);
 

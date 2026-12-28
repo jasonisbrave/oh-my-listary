@@ -64,7 +64,7 @@ fn open_index(data_dir: &Path, root: &Path) -> FileIndex {
 }
 
 fn scan(index: &FileIndex) {
-    index.start_scan(false, None).expect("启动扫描");
+    index.start_scan(true, None).expect("启动扫描");
     assert!(
         index.wait_idle(Some(Duration::from_secs(20))),
         "扫描未在 20 秒内完成"
@@ -96,19 +96,17 @@ fn snapshot_paths(conn: &Connection) -> HashSet<String> {
 /// 取目录行的 id；不存在时以 `PENDING_MTIME` 占位建一行（测试直接改库用）。
 fn dir_id_for_test(conn: &Connection, path: &str) -> i64 {
     if let Some(id) = conn
-        .query_row("SELECT id FROM dirs WHERE path = ?1", params![path], |row| {
-            row.get::<_, i64>(0)
-        })
+        .query_row(
+            "SELECT id FROM dirs WHERE path = ?1",
+            params![path],
+            |row| row.get::<_, i64>(0),
+        )
         .optional()
         .expect("查询目录行")
     {
         return id;
     }
-    let name = path
-        .rsplit(['\\', '/'])
-        .next()
-        .unwrap_or(path)
-        .to_string();
+    let name = path.rsplit(['\\', '/']).next().unwrap_or(path).to_string();
     conn.execute(
         "INSERT INTO dirs (path, parent_id, name, mtime) VALUES (?1, NULL, ?2, -1)",
         params![path, name],
@@ -132,6 +130,31 @@ fn assert_stats_match_db(index: &FileIndex, conn: &Connection) {
     assert_eq!(stats.entries, entries, "stats.entries 应与数据库一致");
     assert_eq!(stats.dirs, dirs, "stats.dirs 应与数据库一致");
     assert_eq!(stats.files, entries - dirs, "stats.files 应与数据库一致");
+}
+
+/// 测试直接改库后把 meta 计数同步为当前真实行数（v3 计数持久化在 meta，open 不再 COUNT(*)）。
+fn sync_counts_meta_for_test(conn: &Connection) {
+    let entries: i64 = conn
+        .query_row("SELECT COUNT(*) FROM entries", [], |row| row.get(0))
+        .expect("统计条目");
+    let dirs: i64 = conn
+        .query_row(
+            "SELECT COALESCE(SUM(CASE WHEN is_dir=1 THEN 1 ELSE 0 END),0) FROM entries",
+            [],
+            |row| row.get(0),
+        )
+        .expect("统计目录");
+    for (key, value) in [
+        ("count_entries", entries),
+        ("count_dirs", dirs),
+        ("count_files", entries - dirs),
+    ] {
+        conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+            params![key, value.to_string()],
+        )
+        .expect("同步计数 meta");
+    }
 }
 
 fn path_set(paths: &[String]) -> HashSet<String> {
@@ -261,6 +284,7 @@ fn extra_sibling_outcome(tag: &str, use_maintenance: bool) -> ExtraSiblingOutcom
             params![parent_id],
         )
         .expect("插入同前缀兄弟旧行");
+        sync_counts_meta_for_test(&conn);
     }
 
     let index = open_index(&data_dir, &root);
@@ -362,6 +386,7 @@ fn maintenance_tree_deletes_true_orphan_descendant() {
             params![foo_id],
         )
         .expect("删除孤儿目录行");
+        sync_counts_meta_for_test(&conn);
     }
 
     let index = open_index(&data_dir, &root);
@@ -381,10 +406,10 @@ fn maintenance_tree_deletes_true_orphan_descendant() {
         "父目录已不存在的孤儿行仍应被清理"
     );
     assert!(paths.contains(&path_string(&keep)));
-    // v3：配置根只存在于 dirs 表，entries 里是 foo 目录行与 keep.txt 两个条目。
-    assert_eq!(db_totals(&conn), (2, 1));
+    // v3：entries 含目录条目（r\a、r\a\foo）与文件 keep.txt；配置根 r 只在 dirs 表。
+    assert_eq!(db_totals(&conn), (3, 2));
     let stats = index.stats();
-    assert_eq!((stats.entries, stats.dirs, stats.files), (2, 1, 1));
+    assert_eq!((stats.entries, stats.dirs, stats.files), (3, 2, 1));
     assert_stats_match_db(&index, &conn);
 }
 
@@ -425,7 +450,7 @@ fn full_scan_in_progress_rejects_maintenance_and_tree_entries() {
         }
     });
     let guard = HookGuard::install(&ENUM_HOOK, hook);
-    index.start_scan(false, None).expect("启动全量扫描");
+    index.start_scan(true, None).expect("启动全量扫描");
     gate.wait_blocked();
     assert!(index.stats().scanning, "全量扫描应处于进行中状态");
     assert_eq!(snapshot_paths(&conn), before, "扫描阻塞期间库应仍是旧快照");
@@ -508,7 +533,7 @@ fn maintenance_write_after_prepare_returns_scanning_when_new_scan_started() {
     let hook: IndexTestHook = Arc::new(move || {
         if hook_calls.fetch_add(1, Ordering::SeqCst) == 0 {
             hook_index
-                .start_scan(false, None)
+                .start_scan(true, None)
                 .expect("在准备阶段启动新的全量扫描");
             assert!(
                 hook_index.wait_idle(Some(Duration::from_secs(10))),
@@ -548,7 +573,7 @@ fn rescan_dir_after_enumeration_returns_scanning_when_new_scan_started() {
     let hook: IndexTestHook = Arc::new(move || {
         if hook_calls.fetch_add(1, Ordering::SeqCst) == 0 {
             hook_index
-                .start_scan(false, None)
+                .start_scan(true, None)
                 .expect("在枚举阶段启动新的全量扫描");
             assert!(
                 hook_index.wait_idle(Some(Duration::from_secs(10))),

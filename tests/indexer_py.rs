@@ -75,7 +75,7 @@ fn index_for(root: &Path, data_dir: &Path) -> FileIndex {
 }
 
 fn scan(index: &FileIndex) {
-    index.start_scan(false, None).expect("启动扫描");
+    index.start_scan(true, None).expect("启动扫描");
     assert!(
         index.wait_idle(Some(Duration::from_secs(10))),
         "扫描未在 10 秒内完成"
@@ -347,7 +347,7 @@ fn py_test_cancel_scan_leaves_consistent_state() {
     }
     let index = index_for(&root, &data_dir);
     let (callback, started_rx, release_tx) = blocking_callback();
-    index.start_scan(false, Some(callback)).unwrap();
+    index.start_scan(true, Some(callback)).unwrap();
     started_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("扫描未开始");
@@ -414,7 +414,7 @@ fn py_test_full_scan_uses_new_scan_id_and_removes_old_rows_after_success() {
     write_file(&root.join("new.txt"));
 
     let (callback, started_rx, release_tx) = blocking_callback();
-    index.start_scan(false, Some(callback)).unwrap();
+    index.start_scan(true, Some(callback)).unwrap();
     started_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("全量扫描未开始");
@@ -469,7 +469,9 @@ fn py_test_rescan_dir_replaces_children_counts_and_scan_id() {
     assert_eq!((stats.entries, stats.dirs, stats.files), (3, 1, 2));
     let conn = db_connection(&data_dir);
     let mut statement = conn
-        .prepare("SELECT DISTINCT scan_id FROM entries WHERE parent = ?1")
+        .prepare(
+            "SELECT DISTINCT e.scan_id FROM entries e JOIN dirs d ON d.id = e.dir_id WHERE d.path = ?1",
+        )
         .unwrap();
     let scan_ids: Vec<i64> = statement
         .query_map(params![path_string(&directory)], |row| row.get(0))
@@ -493,8 +495,9 @@ fn py_test_rescan_dir_before_any_full_scan_uses_scan_id_zero() {
     let conn = db_connection(&data_dir);
     let scan_id: i64 = conn
         .query_row(
-            "SELECT scan_id FROM entries WHERE path = ?1",
-            params![path_string(&directory.join("x.txt"))],
+            "SELECT e.scan_id FROM entries e JOIN dirs d ON d.id = e.dir_id \
+             WHERE d.path = ?1 AND e.name = 'x.txt'",
+            params![path_string(&directory)],
             |row| row.get(0),
         )
         .unwrap();
@@ -520,9 +523,13 @@ fn py_test_remove_subtree_removes_only_prefix_boundary() {
     let stats = index.stats();
     assert_eq!((stats.entries, stats.dirs, stats.files), (2, 1, 1));
     assert!(search(&index, "x.txt", 10).is_empty());
-    assert_eq!(names(&search(&index, "bar", 10)), vec!["foobar"]);
+    // 搜索分层后路径包含命中：foobar\y.txt 的路径含 bar。
+    assert_eq!(names(&search(&index, "bar", 10)), vec!["foobar", "y.txt"]);
     assert_eq!(names(&search(&index, "y.txt", 10)), vec!["y.txt"]);
-    assert_eq!(names(&search(&index, "foobar", 10)), vec!["foobar"]);
+    assert_eq!(
+        names(&search(&index, "foobar", 10)),
+        vec!["foobar", "y.txt"]
+    );
 }
 
 #[test]
@@ -544,7 +551,10 @@ fn py_test_rescan_tree_updates_counts_without_full_count_query() {
     assert_eq!(inserted, 3);
     let stats = index.stats();
     assert_eq!((stats.entries, stats.dirs, stats.files), (3, 2, 1));
-    assert_eq!(names(&search(&index, "newdir", 10)), vec!["newdir"]);
+    assert_eq!(
+        names(&search(&index, "newdir", 10)),
+        vec!["newdir", "inside.txt", "sub"]
+    );
     assert_eq!(names(&search(&index, "inside", 10)), vec!["inside.txt"]);
 }
 
@@ -570,15 +580,18 @@ fn py_test_rescan_tree_restores_renamed_directory_root_and_children() {
     index.rescan_tree(&path_string(&new)).unwrap();
     let stats = index.stats();
     assert_eq!((stats.entries, stats.dirs, stats.files), (4, 2, 2));
-    assert_eq!(names(&search(&index, "newdir", 10)), vec!["newdir"]);
-    assert_eq!(names(&search(&index, "sub", 10)), vec!["sub"]);
+    assert_eq!(
+        names(&search(&index, "newdir", 10)),
+        vec!["newdir", "added.txt", "inside.txt", "sub"]
+    );
+    assert_eq!(names(&search(&index, "sub", 10)), vec!["sub", "inside.txt"]);
     let inside = search(&index, "inside", 10);
     assert_eq!(names(&inside), vec!["inside.txt"]);
     assert_eq!(inside[0].parent, path_string(&new.join("sub")));
 }
 
 #[test]
-fn py_test_v1_database_is_rebuilt_to_v2_on_open() {
+fn py_test_v1_database_is_rebuilt_to_v3_on_open() {
     let temp = TempDir::new();
     let root = temp.path.join("root");
     let data_dir = temp.path.join("indexdata");
@@ -602,7 +615,7 @@ fn py_test_v1_database_is_rebuilt_to_v2_on_open() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 2);
+        assert_eq!(version, 3);
         let mut statement = conn.prepare("PRAGMA table_info(entries)").unwrap();
         let columns: Vec<String> = statement
             .query_map([], |row| row.get::<_, String>(1))
@@ -735,7 +748,7 @@ fn py_test_rescan_tree_root_failure_keeps_whole_tree() {
         (after.entries, after.dirs, after.files),
         (before.entries, before.dirs, before.files)
     );
-    assert_eq!(names(&search(&index, "tree", 10)), vec!["tree"]);
+    assert_eq!(names(&search(&index, "tree", 10)), vec!["tree", "old.txt"]);
     assert_eq!(names(&search(&index, "old", 10)), vec!["old.txt"]);
 }
 
@@ -797,7 +810,7 @@ fn py_test_full_scan_failure_preserves_failed_dir_rows_until_next_success() {
     write_file(&good.join("new.txt"));
     {
         let _lock = DirLock::acquire(&bad);
-        index.start_scan(false, None).unwrap();
+        index.start_scan(true, None).unwrap();
         assert!(index.wait_idle(Some(Duration::from_secs(10))));
     }
 
@@ -817,7 +830,10 @@ fn py_test_full_scan_failure_preserves_failed_dir_rows_until_next_success() {
     {
         let conn = db_connection(&data_dir);
         let mut statement = conn
-            .prepare("SELECT scan_id FROM entries WHERE path LIKE ?1")
+            .prepare(
+                "SELECT e.scan_id FROM entries e JOIN dirs d ON d.id = e.dir_id \
+                 WHERE CASE WHEN substr(d.path,-1)='\\' THEN d.path || e.name ELSE d.path || '\\' || e.name END LIKE ?1",
+            )
             .unwrap();
         let pattern = format!("{}\\bad\\%", path_string(&root));
         let scan_ids: Vec<i64> = statement
@@ -837,7 +853,7 @@ fn py_test_full_scan_failure_preserves_failed_dir_rows_until_next_success() {
     }
 
     // 下一次成功的全量扫描清掉保留的旧行并重置 last_scan_errors。
-    index.start_scan(false, None).unwrap();
+    index.start_scan(true, None).unwrap();
     assert!(index.wait_idle(Some(Duration::from_secs(10))));
     let stats = index.stats();
     assert_eq!(stats.last_scan_errors, 0);
