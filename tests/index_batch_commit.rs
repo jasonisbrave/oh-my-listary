@@ -256,6 +256,7 @@ fn run_ops_individually(index: &FileIndex, ops: &[MaintOp]) {
                 assert_eq!(dirs, 0);
             }
             MaintOp::RescanTree(_) => panic!("批量基准工作负载不应包含 RescanTree"),
+            MaintOp::SyncEntry(_) => panic!("批量基准工作负载不应包含 SyncEntry"),
         }
     }
 }
@@ -335,9 +336,10 @@ fn measure_sequential_commits() -> (u64, Duration) {
 
 fn op_path(op: &MaintOp) -> String {
     match op {
-        MaintOp::RescanDir(path) | MaintOp::RemoveSubtree(path) | MaintOp::RescanTree(path) => {
-            path.clone()
-        }
+        MaintOp::RescanDir(path)
+        | MaintOp::RemoveSubtree(path)
+        | MaintOp::RescanTree(path)
+        | MaintOp::SyncEntry(path) => path.clone(),
     }
 }
 

@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use oml::indexer::{FileIndex, INDEX_FILENAME, MaintOp};
+use oml::indexer::{ENUM_HOOK, FileIndex, INDEX_FILENAME, MaintOp};
 
 static TEMP_SEQ: AtomicUsize = AtomicUsize::new(0);
 
@@ -228,6 +228,7 @@ fn bench_scan_rescan_writes_on_real_db_copy() {
                 MaintOp::RescanDir(path) => index.rescan_dir(path).map(|_| ()),
                 MaintOp::RemoveSubtree(path) => index.remove_subtree(path).map(|_| ()),
                 MaintOp::RescanTree(path) => index.rescan_tree(path).map(|_| ()),
+                MaintOp::SyncEntry(_) => panic!("批量基准工作负载不应包含 SyncEntry"),
             };
             match result {
                 Ok(()) => ok += 1,
@@ -241,5 +242,96 @@ fn bench_scan_rescan_writes_on_real_db_copy() {
     });
 
     println!("基准结束，stats：{:?}", index.stats());
+    let _ = index.close(Some(Duration::from_secs(3)));
+}
+
+/// #4 Round 2：16 万个文件的大目录里改 1 个文件，一轮维护的耗时与枚举次数。
+///
+/// 默认 #[ignore]，手动运行：
+/// cargo test --release --test index_write_bench bench_single_file_change_with_160k_files -- --ignored --nocapture
+///
+/// 期望：SyncEntry 一轮维护 0 次目录枚举，耗时 < 50 ms；对照组 RescanDir 整目录枚举 1 次。
+#[test]
+#[ignore = "手动基准：需创建 16 万个临时文件并全量扫描"]
+fn bench_single_file_change_with_160k_files() {
+    const FILE_COUNT: usize = 160_000;
+    let temp = TempDir::new("entry-sync");
+    let root = temp.path.join("root");
+    let data_dir = temp.path.join("data");
+    fs::create_dir_all(&root).expect("创建基准根目录失败");
+
+    let create_start = Instant::now();
+    for i in 0..FILE_COUNT {
+        let path = root.join(format!("f_{i:06}.txt"));
+        fs::write(&path, b"x").expect("创建基准文件失败");
+    }
+    println!(
+        "创建 {FILE_COUNT} 个文件耗时 {:.1} ms",
+        create_start.elapsed().as_secs_f64() * 1000.0
+    );
+
+    let root_string = root.to_string_lossy().into_owned();
+    let roots = [root_string.clone()];
+    let index = FileIndex::open(&data_dir, Some(&roots), &[], &[]).expect("打开基准索引失败");
+    let scan_start = Instant::now();
+    index.start_scan(true, None).expect("全量扫描启动失败");
+    assert!(
+        index.wait_idle(Some(Duration::from_secs(1800))),
+        "全量扫描超时"
+    );
+    println!(
+        "全量扫描耗时 {:.1} ms，stats：{:?}",
+        scan_start.elapsed().as_secs_f64() * 1000.0,
+        index.stats()
+    );
+    assert_eq!(index.stats().files, FILE_COUNT as i64);
+
+    static ENUMERATIONS: AtomicUsize = AtomicUsize::new(0);
+    struct HookGuard;
+    impl Drop for HookGuard {
+        fn drop(&mut self) {
+            *ENUM_HOOK.lock().unwrap_or_else(|error| error.into_inner()) = None;
+        }
+    }
+    ENUMERATIONS.store(0, Ordering::SeqCst);
+    *ENUM_HOOK.lock().unwrap_or_else(|error| error.into_inner()) =
+        Some(std::sync::Arc::new(|| {
+            ENUMERATIONS.fetch_add(1, Ordering::SeqCst);
+        }));
+    let _guard = HookGuard;
+
+    let target = root.join("f_000000.txt");
+    fs::write(&target, b"changed").expect("修改基准文件失败");
+    let sync_start = Instant::now();
+    let outcome = index
+        .run_maintenance(&[MaintOp::SyncEntry(target.to_string_lossy().into_owned())])
+        .expect("SyncEntry 维护失败");
+    let sync_ms = sync_start.elapsed().as_secs_f64() * 1000.0;
+    let sync_enums = ENUMERATIONS.load(Ordering::SeqCst);
+    println!(
+        "SyncEntry：一轮维护 {sync_ms:.2} ms，枚举次数 {sync_enums}，done={:?}",
+        outcome.done
+    );
+    assert!(outcome.failed.is_empty());
+    assert_eq!(sync_enums, 0, "SyncEntry 不应枚举目录");
+    assert!(
+        sync_ms < 50.0,
+        "SyncEntry 一轮维护应 < 50 ms，实际 {sync_ms:.2} ms"
+    );
+
+    // 对照组：旧的 RescanDir 行为（整目录枚举）。
+    let rescan_start = Instant::now();
+    let outcome = index
+        .run_maintenance(&[MaintOp::RescanDir(root.to_string_lossy().into_owned())])
+        .expect("RescanDir 维护失败");
+    let rescan_ms = rescan_start.elapsed().as_secs_f64() * 1000.0;
+    println!(
+        "RescanDir 对照：一轮维护 {rescan_ms:.2} ms，枚举次数 {}，done={:?}",
+        ENUMERATIONS.load(Ordering::SeqCst),
+        outcome.done
+    );
+    assert!(outcome.failed.is_empty());
+
+    drop(_guard);
     let _ = index.close(Some(Duration::from_secs(3)));
 }
