@@ -143,6 +143,8 @@ pub struct ApplyPlan {
     pub builtin_changed: bool,
     /// 文件搜索模式变化时需要执行的索引动作。
     pub mode_change: Option<ModeChange>,
+    /// 最近使用记录开关发生变化。
+    pub remember_recent_changed: bool,
 }
 
 /// 比较新旧配置，得出保存设置时需要做的动作。
@@ -173,6 +175,7 @@ pub fn plan_apply(old: &Config, new: &Config) -> ApplyPlan {
         appearance_changed,
         builtin_changed,
         mode_change,
+        remember_recent_changed: old.remember_recent != new.remember_recent,
     }
 }
 
@@ -677,13 +680,9 @@ pub fn run() -> i32 {
         },
     };
 
-    let mut recency_tracker = config
-        .remember_recent
-        .then(crate::recency::RecencyTracker::start);
+    crate::recency::set_enabled(config.remember_recent);
     let code = run_instance(&identity, &config);
-    if let Some(tracker) = recency_tracker.as_mut() {
-        tracker.stop();
-    }
+    crate::recency::set_enabled(false);
     drop(lock);
     code
 }
@@ -1586,8 +1585,17 @@ fn save_settings(cell: &msg::StateCell<ControlState>, new_config: &Config) -> Re
         }
     }
 
+    // 关闭开关时先在旧配置（仍为 true）下停止并最终写回，再保存新配置；
+    // 保存失败时按旧配置恢复运行。
+    let disable_recency = plan.remember_recent_changed && !new_config.remember_recent;
+    if disable_recency {
+        crate::recency::set_enabled(false);
+    }
     let backend = cell.with(|state| Arc::clone(&state.runtime.backend));
     if let Err(err) = backend.save_config(new_config) {
+        if disable_recency {
+            crate::recency::set_enabled(old_config.remember_recent);
+        }
         let message = format!("保存配置失败：{err}");
         let message = rollback_settings(
             cell,
@@ -1601,6 +1609,9 @@ fn save_settings(cell: &msg::StateCell<ControlState>, new_config: &Config) -> Re
     }
 
     cell.with(|state| state.config = new_config.clone());
+    if plan.remember_recent_changed && new_config.remember_recent {
+        crate::recency::set_enabled(true);
+    }
     logging::info("设置已保存");
     refresh_tray_tip(cell);
     Ok(())

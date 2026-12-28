@@ -178,8 +178,23 @@ fn plan_apply_detects_no_changes() {
             appearance_changed: false,
             builtin_changed: false,
             mode_change: None,
+            remember_recent_changed: false,
         }
     );
+}
+
+#[test]
+fn plan_apply_detects_remember_recent_changes() {
+    let old = Config::default();
+    let mut new = old.clone();
+    new.remember_recent = !old.remember_recent;
+    let plan = plan_apply(&old, &new);
+    assert!(plan.remember_recent_changed);
+    assert!(!plan.hotkey_changed);
+    assert!(!plan.appearance_changed);
+    assert!(!plan.builtin_changed);
+    assert_eq!(plan.mode_change, None);
+    assert!(!plan_apply(&old, &old.clone()).remember_recent_changed);
 }
 
 #[test]
