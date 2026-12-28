@@ -18,10 +18,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, EnumWindows, FLASHW_ALL, FLASHW_TIMERNOFG, FLASHWINFO, FindWindowExW,
-    FlashWindowEx, GW_OWNER, GWL_EXSTYLE, GetClassNameW, GetCursorPos, GetForegroundWindow,
-    GetSystemMetrics, GetWindow, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, SM_CXSCREEN, SM_CYSCREEN, SW_RESTORE,
-    SW_SHOW, SetForegroundWindow, ShowWindow, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    FlashWindowEx, GWL_EXSTYLE, GetClassNameW, GetCursorPos, GetForegroundWindow, GetSystemMetrics,
+    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+    IsWindowVisible, SM_CXSCREEN, SM_CYSCREEN, SW_RESTORE, SW_SHOW, SetForegroundWindow,
+    ShowWindow, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, PCWSTR, PWSTR, w};
 
@@ -60,14 +60,13 @@ impl Default for MonitorArea {
 
 /// 判断一个顶层窗口是否应纳入窗口候选。
 ///
-/// 规则与 Python 版 `collect_windows` 一致：可见、未被 DWM cloaked、标题非空、
-/// 非工具窗口（带 `WS_EX_APPWINDOW` 的除外）、没有 owner，且 PID 不在排除列表。
+/// 规则：可见、未被 DWM cloaked、标题非空、非工具窗口（带 `WS_EX_APPWINDOW` 的除外）、
+/// 非 `WS_EX_NOACTIVATE`，且 PID 不在排除列表。带 owner 的对话框（如“另存为”）同样纳入。
 pub fn is_candidate(
     visible: bool,
     cloaked: bool,
     title: &str,
     ex_style: isize,
-    owner: isize,
     pid: u32,
     exclude_pids: &[u32],
 ) -> bool {
@@ -79,7 +78,7 @@ pub fn is_candidate(
     if tool_window && !app_window {
         return false;
     }
-    if owner != 0 {
+    if (ex_style & (WS_EX_NOACTIVATE.0 as isize)) != 0 {
         return false;
     }
     !exclude_pids.contains(&pid)
@@ -150,13 +149,6 @@ fn is_cloaked(raw: isize) -> bool {
 fn ex_style(raw: isize) -> isize {
     // SAFETY: `GetWindowLongPtrW` 只读取窗口样式；无效句柄时返回 0。
     unsafe { GetWindowLongPtrW(to_hwnd(raw), GWL_EXSTYLE) }
-}
-
-fn owner_hwnd(raw: isize) -> isize {
-    // SAFETY: `GetWindow` 只读取窗口关系；没有 owner 时失败或返回空句柄。
-    unsafe { GetWindow(to_hwnd(raw), GW_OWNER) }
-        .map(|owner| owner.0 as isize)
-        .unwrap_or(0)
 }
 
 fn exe_path(pid: u32) -> String {
@@ -312,9 +304,8 @@ pub fn collect_windows(exclude_pids: &[u32]) -> Vec<WindowItem> {
             continue;
         }
         let style = ex_style(raw);
-        let owner = owner_hwnd(raw);
         let pid = window_pid(raw);
-        if !is_candidate(visible, cloaked, &title, style, owner, pid, exclude_pids) {
+        if !is_candidate(visible, cloaked, &title, style, pid, exclude_pids) {
             continue;
         }
         let class_name = window_class(raw);

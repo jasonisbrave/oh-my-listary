@@ -1,7 +1,9 @@
 //! 窗口枚举、候选过滤与显示器信息的平台测试（SYS lane）。
 
 use oml::win::window::{collect_windows, foreground_hwnd, is_candidate, monitor_at_mouse};
-use windows::Win32::UI::WindowsAndMessaging::{WS_EX_APPWINDOW, WS_EX_TOOLWINDOW};
+use windows::Win32::UI::WindowsAndMessaging::{
+    WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+};
 
 #[test]
 fn collect_windows_returns_valid_entries() {
@@ -30,19 +32,28 @@ fn collect_windows_excludes_own_process() {
 }
 
 #[test]
-fn is_candidate_filters_by_python_rules() {
+fn is_candidate_filters_by_rules() {
     let tool = WS_EX_TOOLWINDOW.0 as isize;
     let app = WS_EX_APPWINDOW.0 as isize;
+    let noactivate = WS_EX_NOACTIVATE.0 as isize;
 
-    assert!(is_candidate(true, false, "标题", 0, 0, 10, &[]));
-    assert!(!is_candidate(false, false, "标题", 0, 0, 10, &[]));
-    assert!(!is_candidate(true, true, "标题", 0, 0, 10, &[]));
-    assert!(!is_candidate(true, false, "", 0, 0, 10, &[]));
-    assert!(!is_candidate(true, false, "标题", tool, 0, 10, &[]));
-    assert!(is_candidate(true, false, "标题", tool | app, 0, 10, &[]));
-    assert!(!is_candidate(true, false, "标题", 0, 123, 10, &[]));
-    assert!(!is_candidate(true, false, "标题", 0, 0, 10, &[10]));
-    assert!(is_candidate(true, false, "标题", 0, 0, 10, &[11]));
+    assert!(is_candidate(true, false, "标题", 0, 10, &[]));
+    assert!(!is_candidate(false, false, "标题", 0, 10, &[]));
+    assert!(!is_candidate(true, true, "标题", 0, 10, &[]));
+    assert!(!is_candidate(true, false, "", 0, 10, &[]));
+    assert!(!is_candidate(true, false, "标题", tool, 10, &[]));
+    assert!(is_candidate(true, false, "标题", tool | app, 10, &[]));
+    assert!(!is_candidate(true, false, "标题", noactivate, 10, &[]));
+    assert!(!is_candidate(
+        true,
+        false,
+        "标题",
+        noactivate | app,
+        10,
+        &[]
+    ));
+    assert!(!is_candidate(true, false, "标题", 0, 10, &[10]));
+    assert!(is_candidate(true, false, "标题", 0, 10, &[11]));
 }
 
 #[test]
@@ -321,6 +332,136 @@ mod uwp_tests {
         for item in &fresh {
             let real_pid = probe_core(item.hwnd).map(probe_pid).unwrap_or(0);
             close_frame(item.hwnd, real_pid);
+        }
+    }
+}
+
+mod filter_tests {
+    use oml::win::msg::{register_class, wide};
+    use oml::win::window::collect_windows;
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSEXW,
+        WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    };
+    use windows::core::PCWSTR;
+
+    unsafe extern "system" fn plain_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+
+    fn register_plain(name: &str) -> Vec<u16> {
+        let class_name = wide(name);
+        let class = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(plain_proc),
+            lpszClassName: PCWSTR(class_name.as_ptr()),
+            ..Default::default()
+        };
+        register_class(&class).expect("注册测试窗口类");
+        class_name
+    }
+
+    fn create_window(
+        class: &[u16],
+        title: &str,
+        style: WINDOW_STYLE,
+        ex_style: WINDOW_EX_STYLE,
+        owner: Option<HWND>,
+    ) -> HWND {
+        let title = wide(title);
+        unsafe {
+            CreateWindowExW(
+                ex_style,
+                PCWSTR(class.as_ptr()),
+                PCWSTR(title.as_ptr()),
+                style,
+                0,
+                0,
+                200,
+                100,
+                owner,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("创建测试窗口")
+    }
+
+    #[test]
+    fn collect_windows_filters_owned_tool_noactivate_and_empty_titled() {
+        let class = register_plain("OmlFilterFixtureWindow");
+        let style = WS_OVERLAPPEDWINDOW | WS_VISIBLE;
+        let owner = create_window(&class, "oml-owner-fixture", style, WINDOW_EX_STYLE(0), None);
+        let owned = create_window(
+            &class,
+            "oml-owned-dialog-fixture",
+            style,
+            WINDOW_EX_STYLE(0),
+            Some(owner),
+        );
+        let tool = create_window(&class, "oml-tool-fixture", style, WS_EX_TOOLWINDOW, None);
+        let tool_app = create_window(
+            &class,
+            "oml-tool-app-fixture",
+            style,
+            WS_EX_TOOLWINDOW | WS_EX_APPWINDOW,
+            None,
+        );
+        let noactivate = create_window(
+            &class,
+            "oml-noactivate-fixture",
+            style,
+            WS_EX_NOACTIVATE,
+            None,
+        );
+        let empty = create_window(&class, "", style, WINDOW_EX_STYLE(0), None);
+
+        let items = collect_windows(&[]);
+        let has = |w: HWND| items.iter().any(|item| item.hwnd == w.0 as isize);
+        assert!(has(owner), "普通可见窗口应纳入");
+        assert!(has(owned), "带 owner 的可见对话框应纳入");
+        assert!(!has(tool), "工具窗口应排除");
+        assert!(has(tool_app), "带 WS_EX_APPWINDOW 的工具窗口应纳入");
+        assert!(!has(noactivate), "WS_EX_NOACTIVATE 窗口应排除");
+        assert!(!has(empty), "空标题窗口应排除");
+
+        let owned_item = items
+            .iter()
+            .find(|item| item.hwnd == owned.0 as isize)
+            .expect("被 owner 的窗口应出现在列表中");
+        assert_eq!(owned_item.title, "oml-owned-dialog-fixture");
+        assert_eq!(owned_item.pid, std::process::id());
+        assert_eq!(owned_item.exe_name.to_lowercase(), {
+            let current = std::env::current_exe().expect("当前测试进程路径");
+            current
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_lowercase()
+        });
+
+        let own_pid = std::process::id();
+        assert!(has(owner), "不传排除列表时本进程窗口可见");
+        let excluded = collect_windows(&[own_pid]);
+        assert!(
+            excluded
+                .iter()
+                .all(|item| item.pid != own_pid && item.hwnd != owned.0 as isize),
+            "按本进程 PID 排除后不应包含本进程窗口"
+        );
+
+        // SAFETY: 所有句柄都由本测试创建。
+        unsafe {
+            for w in [owned, owner, tool, tool_app, noactivate, empty] {
+                let _ = DestroyWindow(w);
+            }
         }
     }
 }
