@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -29,6 +29,10 @@ pub const CANDIDATE_FACTOR: usize = 20;
 pub const CANDIDATE_CAP: usize = 2000;
 /// 单次 [`FileIndex::run_maintenance`] 中一个 `RescanTree` 最多枚举的目录数（不含被排除目录）。
 pub const BATCH_TREE_DIR_LIMIT: usize = 200;
+/// 检索 (b)(c) 补充层的合计时间预算；超出后丢弃当前层已收集的部分行，只返回更早层结果。
+pub const SEARCH_SUPPLEMENT_BUDGET: Duration = Duration::from_millis(150);
+/// 进度回调每隔多少条 SQLite 虚拟机指令检查一次截止时间。
+const SEARCH_PROGRESS_STEPS: i32 = 1000;
 
 /// 重启扫描时等待旧线程退出的上限（与 Python 的 `START_JOIN_TIMEOUT` 一致）。
 const START_JOIN_TIMEOUT: Duration = Duration::from_millis(200);
@@ -603,6 +607,8 @@ struct Shared {
     state: Mutex<State>,
     /// 当前扫描的取消标志镜像，供 `cancel_scan` 在状态锁被批处理持有期间无锁置位。
     stop: Mutex<Arc<AtomicBool>>,
+    /// 检索 (b)(c) 补充层的时间预算（纳秒），默认 [`SEARCH_SUPPLEMENT_BUDGET`]。
+    search_supplement_budget_nanos: AtomicU64,
 }
 
 impl Shared {
@@ -677,6 +683,11 @@ pub static ENUM_HOOK: Mutex<Option<IndexTestHook>> = Mutex::new(None);
 #[doc(hidden)]
 pub static CLEANUP_HOOK: Mutex<Option<IndexTestHook>> = Mutex::new(None);
 
+/// 测试钩子：分批删除（`delete_subtree_batched`）每批提交并释放状态锁后调用，
+/// 用于观测批间让出；默认 `None` 时零开销。
+#[doc(hidden)]
+pub static DELETE_BATCH_HOOK: Mutex<Option<IndexTestHook>> = Mutex::new(None);
+
 fn run_test_hook(hook: &Mutex<Option<IndexTestHook>>) {
     let callback = hook
         .lock()
@@ -733,6 +744,9 @@ impl FileIndex {
                 threads: Vec::new(),
             }),
             stop: Mutex::new(initial_stop),
+            search_supplement_budget_nanos: AtomicU64::new(
+                u64::try_from(SEARCH_SUPPLEMENT_BUDGET.as_nanos()).unwrap_or(u64::MAX),
+            ),
         });
 
         fs::create_dir_all(data_dir).map_err(|error| IndexError::Open(error.to_string()))?;
@@ -1788,6 +1802,7 @@ impl FileIndex {
             if stop.load(Ordering::SeqCst) {
                 return Err(batch_cancelled("批量维护"));
             }
+            write_counts_meta(&tx, &counts).map_err(sqlite_error)?;
             tx.commit().map_err(sqlite_error)?;
         }
         state.counts = counts;
@@ -1853,28 +1868,46 @@ impl FileIndex {
             ) {
                 return Vec::new();
             }
+            // (b)(c) 是表扫描层：共用一份时间预算，超时由 SQLite 进度回调中断当前查询，
+            // 丢弃该层已收集的部分行（表扫描顺序无意义，半截结果会污染排序），只保留更早层结果。
+            let budget_nanos = self
+                .shared
+                .search_supplement_budget_nanos
+                .load(Ordering::Relaxed);
+            let supplement_budget = Duration::from_nanos(budget_nanos);
+            let deadline =
+                (!supplement_budget.is_zero()).then(|| Instant::now() + supplement_budget);
+            let mut interrupted = false;
             let b_budget = candidate_limit.saturating_sub(hits.len());
             // 只有 (a) 层不足以填满结果上限时才补 (b)(c)；(a) 层已足够时无需为补充层做全表扫描。
-            if hits.len() < limit
-                && b_budget > 0
-                && !collect(
-                    search_name_contains(conn, &clean_terms, b_budget),
-                    &mut hits,
-                    &mut seen,
-                )
-            {
-                return Vec::new();
+            if hits.len() < limit && b_budget > 0 && !supplement_budget.is_zero() {
+                match run_with_deadline(conn, deadline, || {
+                    search_name_contains(conn, &clean_terms, b_budget)
+                }) {
+                    Ok(rows) => {
+                        append_layer(rows, &mut hits, &mut seen, candidate_limit);
+                    }
+                    Err(error) if is_interrupted(&error) => interrupted = true,
+                    Err(error) => {
+                        crate::logging::error(&format!("文件索引检索失败：{error}"));
+                        return Vec::new();
+                    }
+                }
             }
             let c_budget = candidate_limit.saturating_sub(hits.len());
-            if hits.len() < limit
-                && c_budget > 0
-                && !collect(
-                    search_path_contains(conn, &clean_terms, c_budget),
-                    &mut hits,
-                    &mut seen,
-                )
-            {
-                return Vec::new();
+            if !interrupted && hits.len() < limit && c_budget > 0 && !supplement_budget.is_zero() {
+                match run_with_deadline(conn, deadline, || {
+                    search_path_contains(conn, &clean_terms, c_budget)
+                }) {
+                    Ok(rows) => {
+                        append_layer(rows, &mut hits, &mut seen, candidate_limit);
+                    }
+                    Err(error) if is_interrupted(&error) => {}
+                    Err(error) => {
+                        crate::logging::error(&format!("文件索引检索失败：{error}"));
+                        return Vec::new();
+                    }
+                }
             }
         }
         drop(state);
@@ -1884,6 +1917,24 @@ impl FileIndex {
             .into_iter()
             .map(|scored| scored.hit)
             .collect()
+    }
+
+    /// 测试接缝：设置检索 (b)(c) 补充层的时间预算；`Duration::ZERO` 时完全跳过补充层。
+    #[doc(hidden)]
+    pub fn set_search_supplement_budget_for_test(&self, budget: Duration) {
+        self.shared.search_supplement_budget_nanos.store(
+            u64::try_from(budget.as_nanos()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+    }
+
+    /// 测试接缝：读取索引连接当前的 `PRAGMA wal_autocheckpoint`。
+    #[doc(hidden)]
+    pub fn wal_autocheckpoint_for_test(&self) -> Option<i64> {
+        let state = self.shared.lock_state();
+        let conn = state.conn.as_ref()?;
+        conn.query_row("PRAGMA wal_autocheckpoint", [], |row| row.get(0))
+            .ok()
     }
 
     pub fn close(&self, timeout: Option<Duration>) -> bool {
@@ -1927,6 +1978,77 @@ impl Drop for FileIndex {
     fn drop(&mut self) {
         let _ = self.close(Some(Duration::from_secs(3)));
     }
+}
+
+/// 把一层检索结果去重后追加到候选集，不超过 `candidate_limit`。
+fn append_layer(
+    rows: Vec<FileHit>,
+    hits: &mut Vec<FileHit>,
+    seen: &mut HashSet<(String, String)>,
+    candidate_limit: usize,
+) {
+    for hit in rows {
+        if hits.len() >= candidate_limit {
+            break;
+        }
+        if seen.insert((hit.parent.clone(), hit.name.clone())) {
+            hits.push(hit);
+        }
+    }
+}
+
+/// SQLite 进度回调：到达截止时间返回非 0 中断当前查询。
+extern "C" fn search_deadline_callback(data: *mut std::ffi::c_void) -> std::os::raw::c_int {
+    if data.is_null() {
+        return 0;
+    }
+    // SAFETY: data 指向 run_with_deadline 栈上的 Instant，回调只在查询期间由 SQLite 同步调用。
+    let deadline = unsafe { &*(data as *const Instant) };
+    i32::from(Instant::now() >= *deadline)
+}
+
+/// 给一次查询装上截止时间进度回调，查询返回（或提前返回错误）时清除。
+fn run_with_deadline<T>(
+    conn: &Connection,
+    deadline: Option<Instant>,
+    query: impl FnOnce() -> rusqlite::Result<T>,
+) -> rusqlite::Result<T> {
+    let Some(deadline) = deadline else {
+        return query();
+    };
+    struct ResetProgress<'a>(&'a Connection);
+    impl Drop for ResetProgress<'_> {
+        fn drop(&mut self) {
+            // SAFETY: 清除本连接上的进度回调（句柄来自存活的连接）。
+            unsafe {
+                rusqlite::ffi::sqlite3_progress_handler(
+                    self.0.handle(),
+                    0,
+                    None,
+                    std::ptr::null_mut(),
+                );
+            }
+        }
+    }
+    // SAFETY: deadline 在本函数栈上存活到查询返回，回调同步读取；句柄来自存活的连接。
+    unsafe {
+        rusqlite::ffi::sqlite3_progress_handler(
+            conn.handle(),
+            SEARCH_PROGRESS_STEPS,
+            Some(search_deadline_callback),
+            (&deadline as *const Instant).cast_mut().cast(),
+        );
+    }
+    let _reset = ResetProgress(conn);
+    query()
+}
+
+fn is_interrupted(error: &rusqlite::Error) -> bool {
+    matches!(
+        error,
+        rusqlite::Error::SqliteFailure(err, _)
+            if err.code == rusqlite::ErrorCode::OperationInterrupted
+    )
 }
 
 /// 名字前缀范围的上界：把最后一个可递增字符加一；全为最大码点时返回 `None`。
@@ -2139,6 +2261,90 @@ fn dir_row_by_path(conn: &Connection, path: &str) -> rusqlite::Result<Option<(i6
         |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
     )
     .optional()
+}
+
+/// 单块目录行的 stat 分类：返回 `(mtime 变化或待定, stat 失败或已不是目录)`。
+fn classify_dirs_chunk(rows: &[(String, i64)]) -> (Vec<String>, Vec<String>) {
+    use std::os::windows::fs::MetadataExt;
+    let mut changed = Vec::new();
+    let mut failed = Vec::new();
+    for (path, stored_mtime) in rows {
+        match fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.is_dir() => {
+                let mtime = metadata.last_write_time() as i64;
+                if *stored_mtime == PENDING_MTIME || mtime != *stored_mtime {
+                    changed.push(path.clone());
+                }
+            }
+            _ => failed.push(path.clone()),
+        }
+    }
+    (changed, failed)
+}
+
+/// 剪枝扫描的初始工作集：配置根 + 库中位于配置根范围内、磁盘 mtime 与记录不一致的
+/// 已知目录；stat 失败（含已删除、已不是目录）的目录单独返回。目录行按 id 游标分批读取，
+/// stat 在锁外分块并行执行。返回 `None` 表示连接已关闭或扫描已被取代。
+fn collect_known_dir_paths(shared: &Shared, scan_id: i64) -> Option<(Vec<String>, Vec<String>)> {
+    let mut rows: Vec<(String, i64)> = Vec::new();
+    let mut last_id: i64 = 0;
+    loop {
+        let batch = {
+            let state = shared.lock_state();
+            if state.conn.is_none() || state.latest_scan_id != scan_id {
+                return None;
+            }
+            let conn = state.conn.as_ref()?;
+            let mut stmt = conn
+                .prepare("SELECT id, path, mtime FROM dirs WHERE id > ?1 ORDER BY id LIMIT 4096")
+                .ok()?;
+            let collected: rusqlite::Result<Vec<(i64, String, i64)>> = stmt
+                .query_map(params![last_id], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })
+                .and_then(|iter| iter.collect());
+            collected.ok()?
+        };
+        if batch.is_empty() {
+            break;
+        }
+        for (id, path, mtime) in batch {
+            last_id = id;
+            if path_within_roots(&shared.roots, &path) {
+                rows.push((path, mtime));
+            }
+        }
+    }
+    let mut changed = Vec::new();
+    let mut failed = Vec::new();
+    if !rows.is_empty() {
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .clamp(1, 16);
+        let chunk_size = rows.len().div_ceil(threads).max(1);
+        let results: Vec<(Vec<String>, Vec<String>)> = std::thread::scope(|scope| {
+            let handles: Vec<_> = rows
+                .chunks(chunk_size)
+                .map(|chunk| scope.spawn(move || classify_dirs_chunk(chunk)))
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap_or_default())
+                .collect()
+        });
+        for (mut chunk_changed, mut chunk_failed) in results {
+            changed.append(&mut chunk_changed);
+            failed.append(&mut chunk_failed);
+        }
+    }
+    let mut worklist: Vec<String> = shared.roots.clone();
+    worklist.extend(changed);
+    worklist.sort();
+    worklist.dedup();
+    failed.sort();
+    failed.dedup();
+    Some((worklist, failed))
 }
 
 fn dir_id_by_path(conn: &Connection, path: &str) -> rusqlite::Result<Option<i64>> {
@@ -2957,6 +3163,7 @@ fn delete_subtree_batched(
             total_dirs += batch_dirs;
         }
         drop(state);
+        run_test_hook(&DELETE_BATCH_HOOK);
         if !more {
             // 目录行可能还有剩余：继续下一轮直到 entries 与 dirs 都删完。
             let (has_rows, _) = {
@@ -3519,73 +3726,44 @@ fn scan_worker(
     let mut pending: Vec<PendingScanDir> = Vec::new();
     let mut pending_rows: usize = 0;
 
-    // rebuild = true：全量枚举所有根目录。rebuild = false：目录 mtime 剪枝扫描，目录行
-    // mtime 与磁盘一致时跳过整棵子树；库为空时没有目录行，自然退化为全量。
-    let mut stack: Vec<String> = shared.roots.iter().rev().cloned().collect();
-    while !stack.is_empty() && !stop.load(Ordering::SeqCst) {
-        let directory = stack.pop().expect("栈非空");
-        if shared.is_excluded_path(&path_key(&directory)) {
-            continue;
-        }
-        if !rebuild {
-            let Some(disk_meta) = read_dir_meta(&directory) else {
-                errors += 1;
-                failed_dirs.push(directory);
-                let mut state = shared.lock_state();
-                if scan_id == state.latest_scan_id {
-                    state.errors = errors;
-                }
-                continue;
-            };
-            let unchanged = {
-                let state = shared.lock_state();
-                if state.conn.is_none() || scan_id != state.latest_scan_id {
-                    cancelled = true;
-                    break;
-                }
-                let conn = state.conn.as_ref().expect("连接已检查");
-                match dir_row_by_path(conn, &directory) {
-                    Ok(Some((_, mtime))) => mtime != PENDING_MTIME && mtime == disk_meta.mtime,
-                    _ => false,
-                }
-            };
-            if unchanged {
+    if rebuild {
+        // rebuild = true：全量枚举所有根目录（原有行为）。
+        let mut stack: Vec<String> = shared.roots.iter().rev().cloned().collect();
+        while !stack.is_empty() && !stop.load(Ordering::SeqCst) {
+            let directory = stack.pop().expect("栈非空");
+            if shared.is_excluded_path(&path_key(&directory)) {
                 continue;
             }
-        }
-        let collected = collect_directory(shared, &directory, Some(stop));
-        dirs_count += collected.dirs_inc;
-        files_count += collected.files_inc;
-        errors += collected.errors;
-        if collected.cancelled || stop.load(Ordering::SeqCst) {
-            cancelled = true;
-            break;
-        }
-        if collected.completed {
-            let allowed = {
-                let state = shared.lock_state();
-                state.conn.as_ref().is_some() && scan_id == state.latest_scan_id
-            };
-            if !allowed {
+            let collected = collect_directory(shared, &directory, Some(stop));
+            dirs_count += collected.dirs_inc;
+            files_count += collected.files_inc;
+            errors += collected.errors;
+            if collected.cancelled || stop.load(Ordering::SeqCst) {
                 cancelled = true;
                 break;
             }
-            let new_dirs = collected.dirs_inc;
-            let is_root = is_configured_root(shared, &directory);
-            pending_rows += collected.rows.len();
-            pending.push(PendingScanDir {
-                directory,
-                self_meta: collected.self_meta.unwrap_or_else(DirMeta::pending),
-                rows: collected.rows,
-                new_dirs,
-                root_row: None,
-                is_root,
-            });
-            if rebuild {
+            if collected.completed {
+                let allowed = {
+                    let state = shared.lock_state();
+                    state.conn.as_ref().is_some() && scan_id == state.latest_scan_id
+                };
+                if !allowed {
+                    cancelled = true;
+                    break;
+                }
+                let new_dirs = collected.dirs_inc;
+                let is_root = is_configured_root(shared, &directory);
+                pending_rows += collected.rows.len();
+                pending.push(PendingScanDir {
+                    directory,
+                    self_meta: collected.self_meta.unwrap_or_else(DirMeta::pending),
+                    rows: collected.rows,
+                    new_dirs,
+                    root_row: None,
+                    is_root,
+                });
                 stack.extend(collected.subdirs);
-            }
-            if pending_rows >= SCAN_FLUSH_ROWS || pending.len() >= SCAN_FLUSH_DIRS {
-                if rebuild {
+                if pending_rows >= SCAN_FLUSH_ROWS || pending.len() >= SCAN_FLUSH_DIRS {
                     flush_scan_pending(
                         shared,
                         scan_id,
@@ -3594,39 +3772,26 @@ fn scan_worker(
                         errors,
                         None,
                     )?;
-                } else {
-                    let mut changed: Vec<String> = Vec::new();
-                    flush_scan_pending(
-                        shared,
-                        scan_id,
-                        &mut pending,
-                        &mut pending_rows,
-                        errors,
-                        Some(&mut changed),
-                    )?;
-                    stack.extend(changed);
+                }
+            } else {
+                failed_dirs.push(directory);
+                let mut state = shared.lock_state();
+                if scan_id == state.latest_scan_id {
+                    state.errors = errors;
                 }
             }
-        } else {
-            failed_dirs.push(directory);
-            let mut state = shared.lock_state();
-            if scan_id == state.latest_scan_id {
-                state.errors = errors;
+            if let Some(callback) = progress {
+                callback(ScanProgress {
+                    entries: (dirs_count + files_count) as u64,
+                    dirs: dirs_count as u64,
+                    files: files_count as u64,
+                    errors: errors as u64,
+                });
             }
         }
-        if let Some(callback) = progress {
-            callback(ScanProgress {
-                entries: (dirs_count + files_count) as u64,
-                dirs: dirs_count as u64,
-                files: files_count as u64,
-                errors: errors as u64,
-            });
+        if stop.load(Ordering::SeqCst) {
+            cancelled = true;
         }
-    }
-    if stop.load(Ordering::SeqCst) {
-        cancelled = true;
-    }
-    if rebuild {
         flush_scan_pending(
             shared,
             scan_id,
@@ -3636,124 +3801,134 @@ fn scan_worker(
             None,
         )?;
     } else {
-        let mut changed: Vec<String> = Vec::new();
-        flush_scan_pending(
-            shared,
-            scan_id,
-            &mut pending,
-            &mut pending_rows,
-            errors,
-            Some(&mut changed),
-        )?;
-        // 收尾：已提交的差量里需要继续枚举的子目录全部入栈，继续剪枝遍历。
-        let mut remaining = changed;
-        while !remaining.is_empty() && !stop.load(Ordering::SeqCst) {
-            let mut next_changed: Vec<String> = Vec::new();
-            let mut batch: Vec<String> = Vec::new();
-            for directory in remaining {
-                if shared.is_excluded_path(&path_key(&directory)) {
-                    continue;
-                }
-                batch.push(directory);
+        // rebuild = false：目录 mtime 剪枝扫描。初始工作集 = 配置根 + 库中所有 mtime 与磁盘
+        // 不一致的目录行（stat 在锁外分块并行完成）；stat 失败或已不是目录的计入错误并保留
+        // 旧行。只枚举变化/新增的目录，未变化目录不产生任何写入。库为空时自然退化为全量。
+        let (mut worklist, pre_failed) = match collect_known_dir_paths(shared, scan_id) {
+            Some(result) => result,
+            None => {
+                cancelled = true;
+                (Vec::new(), Vec::new())
             }
-            for directory in batch {
-                if stop.load(Ordering::SeqCst) {
+        };
+        if !pre_failed.is_empty() {
+            errors += pre_failed.len() as i64;
+            failed_dirs.extend(pre_failed);
+            let mut state = shared.lock_state();
+            if scan_id == state.latest_scan_id {
+                state.errors = errors;
+            }
+        }
+        let mut visited: HashSet<String> = HashSet::new();
+        let mut cursor = 0usize;
+        while cursor < worklist.len() && !stop.load(Ordering::SeqCst) {
+            let directory = worklist[cursor].clone();
+            cursor += 1;
+            if shared.is_excluded_path(&path_key(&directory)) {
+                continue;
+            }
+            if !visited.insert(path_key(&directory)) {
+                continue;
+            }
+            let is_root = is_configured_root(shared, &directory);
+            let row_mtime = {
+                let state = shared.lock_state();
+                if state.conn.is_none() || scan_id != state.latest_scan_id {
                     cancelled = true;
                     break;
                 }
-                let Some(disk_meta) = read_dir_meta(&directory) else {
-                    errors += 1;
-                    failed_dirs.push(directory);
-                    let mut state = shared.lock_state();
-                    if scan_id == state.latest_scan_id {
-                        state.errors = errors;
-                    }
-                    continue;
-                };
-                let unchanged = {
+                let conn = state.conn.as_ref().expect("连接已检查");
+                match dir_row_by_path(conn, &directory) {
+                    Ok(row) => row.map(|(_, mtime)| mtime),
+                    Err(_) => None,
+                }
+            };
+            let Some(disk_meta) = read_dir_meta(&directory) else {
+                errors += 1;
+                failed_dirs.push(directory);
+                let mut state = shared.lock_state();
+                if scan_id == state.latest_scan_id {
+                    state.errors = errors;
+                }
+                continue;
+            };
+            match row_mtime {
+                Some(mtime) if mtime != PENDING_MTIME && mtime == disk_meta.mtime => continue,
+                None if !is_root => continue,
+                _ => {}
+            }
+            let collected = collect_directory(shared, &directory, Some(stop));
+            dirs_count += collected.dirs_inc;
+            files_count += collected.files_inc;
+            errors += collected.errors;
+            if collected.cancelled || stop.load(Ordering::SeqCst) {
+                cancelled = true;
+                break;
+            }
+            if collected.completed {
+                let allowed = {
                     let state = shared.lock_state();
-                    if state.conn.is_none() || scan_id != state.latest_scan_id {
-                        cancelled = true;
-                        break;
-                    }
-                    let conn = state.conn.as_ref().expect("连接已检查");
-                    match dir_row_by_path(conn, &directory) {
-                        Ok(Some((_, mtime))) => mtime != PENDING_MTIME && mtime == disk_meta.mtime,
-                        _ => false,
-                    }
+                    state.conn.as_ref().is_some() && scan_id == state.latest_scan_id
                 };
-                if unchanged {
-                    continue;
-                }
-                let collected = collect_directory(shared, &directory, Some(stop));
-                dirs_count += collected.dirs_inc;
-                files_count += collected.files_inc;
-                errors += collected.errors;
-                if collected.cancelled || stop.load(Ordering::SeqCst) {
+                if !allowed {
                     cancelled = true;
                     break;
                 }
-                if collected.completed {
-                    let allowed = {
-                        let state = shared.lock_state();
-                        state.conn.as_ref().is_some() && scan_id == state.latest_scan_id
-                    };
-                    if !allowed {
-                        cancelled = true;
-                        break;
-                    }
-                    let new_dirs = collected.dirs_inc;
-                    let is_root = is_configured_root(shared, &directory);
-                    pending_rows += collected.rows.len();
-                    pending.push(PendingScanDir {
-                        directory,
-                        self_meta: collected.self_meta.unwrap_or_else(DirMeta::pending),
-                        rows: collected.rows,
-                        new_dirs,
-                        root_row: None,
-                        is_root,
-                    });
-                    if pending_rows >= SCAN_FLUSH_ROWS || pending.len() >= SCAN_FLUSH_DIRS {
-                        let mut changed: Vec<String> = Vec::new();
-                        flush_scan_pending(
-                            shared,
-                            scan_id,
-                            &mut pending,
-                            &mut pending_rows,
-                            errors,
-                            Some(&mut changed),
-                        )?;
-                        next_changed.extend(changed);
-                    }
-                } else {
-                    failed_dirs.push(directory);
-                    let mut state = shared.lock_state();
-                    if scan_id == state.latest_scan_id {
-                        state.errors = errors;
-                    }
+                let new_dirs = collected.dirs_inc;
+                pending_rows += collected.rows.len();
+                pending.push(PendingScanDir {
+                    directory,
+                    self_meta: collected.self_meta.unwrap_or_else(DirMeta::pending),
+                    rows: collected.rows,
+                    new_dirs,
+                    root_row: None,
+                    is_root,
+                });
+                let at_end = cursor == worklist.len();
+                if pending_rows >= SCAN_FLUSH_ROWS
+                    || pending.len() >= SCAN_FLUSH_DIRS
+                    || (at_end && !pending.is_empty())
+                {
+                    let mut changed: Vec<String> = Vec::new();
+                    flush_scan_pending(
+                        shared,
+                        scan_id,
+                        &mut pending,
+                        &mut pending_rows,
+                        errors,
+                        Some(&mut changed),
+                    )?;
+                    worklist.extend(changed);
                 }
-                if let Some(callback) = progress {
-                    callback(ScanProgress {
-                        entries: (dirs_count + files_count) as u64,
-                        dirs: dirs_count as u64,
-                        files: files_count as u64,
-                        errors: errors as u64,
-                    });
+            } else {
+                failed_dirs.push(directory);
+                let mut state = shared.lock_state();
+                if scan_id == state.latest_scan_id {
+                    state.errors = errors;
                 }
             }
-            if !pending.is_empty() {
-                let mut changed: Vec<String> = Vec::new();
-                flush_scan_pending(
-                    shared,
-                    scan_id,
-                    &mut pending,
-                    &mut pending_rows,
-                    errors,
-                    Some(&mut changed),
-                )?;
-                next_changed.extend(changed);
+            if let Some(callback) = progress {
+                callback(ScanProgress {
+                    entries: (dirs_count + files_count) as u64,
+                    dirs: dirs_count as u64,
+                    files: files_count as u64,
+                    errors: errors as u64,
+                });
             }
-            remaining = next_changed;
+        }
+        if stop.load(Ordering::SeqCst) {
+            cancelled = true;
+        }
+        if !pending.is_empty() {
+            let mut changed: Vec<String> = Vec::new();
+            flush_scan_pending(
+                shared,
+                scan_id,
+                &mut pending,
+                &mut pending_rows,
+                errors,
+                Some(&mut changed),
+            )?;
         }
     }
 

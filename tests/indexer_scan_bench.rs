@@ -85,45 +85,50 @@ fn bench_full_vs_prune_scan() {
         fs::metadata(&source).unwrap().len() / (1024 * 1024)
     );
 
+    let skip_full = env_opt("OML_BENCH_SKIP_FULL").as_deref() == Some("1");
     let index = FileIndex::open(work.path(), None, &[], &[]).expect("打开索引库副本失败");
-    let version_before = {
-        // 通过一次全量扫描强制 v2→v3 重建并计时。
-        let started = Instant::now();
-        let before = index.total_changes();
-        index.start_scan(true, None).expect("启动全量扫描失败");
-        assert!(index.wait_idle(Some(Duration::from_secs(3600))));
-        let elapsed = started.elapsed();
-        let changes = index.total_changes().saturating_sub(before);
-        let stats = index.stats();
+    if !skip_full {
+        let stats = {
+            // 通过一次全量扫描强制 v2→v3 重建并计时。
+            let started = Instant::now();
+            let before = index.total_changes();
+            index.start_scan(true, None).expect("启动全量扫描失败");
+            assert!(index.wait_idle(Some(Duration::from_secs(3600))));
+            let elapsed = started.elapsed();
+            let changes = index.total_changes().saturating_sub(before);
+            let stats = index.stats();
+            println!(
+                "全量扫描：耗时 {:.2} s，total_changes={}，entries={} dirs={} files={} errors={}",
+                elapsed.as_secs_f64(),
+                changes,
+                stats.entries,
+                stats.dirs,
+                stats.files,
+                stats.errors
+            );
+            stats
+        };
+        let _ = stats;
+        if !index.close(Some(Duration::from_secs(30))) {
+            panic!("关闭索引失败");
+        }
         println!(
-            "全量扫描：耗时 {:.2} s，total_changes={}，entries={} dirs={} files={} errors={}",
-            elapsed.as_secs_f64(),
-            changes,
-            stats.entries,
-            stats.dirs,
-            stats.files,
-            stats.errors
+            "重建后数据目录大小 {} MB",
+            dir_size(work.path()) / (1024 * 1024)
         );
-        stats
-    };
-    let _ = version_before;
-    if !index.close(Some(Duration::from_secs(30))) {
+        if let Some(out) = env_opt("OML_BENCH_REBUILD_OUT") {
+            let out = PathBuf::from(out);
+            let _ = fs::remove_file(&out);
+            fs::copy(&db_path, &out).expect("另存重建后的库失败");
+            println!("已另存重建后的 v3 库：{}", out.display());
+        }
+    } else if !index.close(Some(Duration::from_secs(30))) {
         panic!("关闭索引失败");
-    }
-    println!(
-        "重建后数据目录大小 {} MB",
-        dir_size(work.path()) / (1024 * 1024)
-    );
-    if let Some(out) = env_opt("OML_BENCH_REBUILD_OUT") {
-        let out = PathBuf::from(out);
-        let _ = fs::remove_file(&out);
-        fs::copy(&db_path, &out).expect("另存重建后的库失败");
-        println!("已另存重建后的 v3 库：{}", out.display());
     }
 
     // 重新打开：先测全量，再测剪枝。
     let index = FileIndex::open(work.path(), None, &[], &[]).expect("再次打开索引库失败");
-    if env_opt("OML_BENCH_SKIP_FULL").as_deref() != Some("1") {
+    if !skip_full {
         let started = Instant::now();
         let before = index.total_changes();
         index.start_scan(true, None).expect("启动全量扫描失败");
