@@ -18,20 +18,24 @@ use windows::Win32::System::DataExchange::{
 };
 use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
 use windows::Win32::System::Ole::CF_UNICODETEXT;
+use windows::Win32::System::SystemInformation::GetTickCount;
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Input::Ime::{
     ImmGetContext, ImmReleaseContext, ImmSetCompositionStringW, SCS_SETSTR,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyboardState, SetKeyboardState, VK_DOWN, VK_MENU, VK_NUMPAD0, VK_NUMPAD1, VK_NUMPAD2,
-    VK_NUMPAD6, VK_NUMPAD9, VK_RETURN, VK_UP,
+    GetKeyboardState, GetLastInputInfo, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, LASTINPUTINFO,
+    SetKeyboardState, VIRTUAL_KEY, VK_DOWN, VK_END, VK_MENU, VK_NUMPAD0, VK_NUMPAD1, VK_NUMPAD2,
+    VK_NUMPAD6, VK_NUMPAD9, VK_RETURN, VK_UP, keybd_event,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows, FindWindowW,
-    GetClassNameW, IsIconic, MSG, PM_REMOVE, PeekMessageW, PostMessageW, SendMessageW,
-    TranslateMessage, WINDOW_EX_STYLE, WM_CHAR, WM_KEYDOWN, WM_MOUSEMOVE, WM_RBUTTONUP, WM_SYSCHAR,
-    WM_SYSKEYDOWN, WNDCLASSEXW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows, GetClassNameW,
+    GetForegroundWindow, GetWindowThreadProcessId, IsIconic, IsWindowVisible, MSG, PM_REMOVE,
+    PeekMessageW, PostMessageW, SendMessageW, SetForegroundWindow, TranslateMessage,
+    WINDOW_EX_STYLE, WM_CHAR, WM_KEYDOWN, WM_MOUSEMOVE, WM_RBUTTONUP, WM_SYSCHAR, WM_SYSKEYDOWN,
+    WNDCLASSEXW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
-use windows::core::{BOOL, PCWSTR, w};
+use windows::core::{BOOL, PCWSTR};
 
 static TEST_LOCK: Mutex<()> = Mutex::new(());
 
@@ -181,8 +185,19 @@ fn send_palette(palette: &Palette, message: u32, wparam: usize, lparam: isize) {
 }
 
 fn read_clipboard_text() -> Option<String> {
-    // SAFETY: 按线程打开剪贴板读取文本；失败返回 None。
-    unsafe { OpenClipboard(None) }.ok()?;
+    // 其他进程（剪贴板历史、资源管理器等）可能短暂占用剪贴板；重试约 0.5 秒再放弃，
+    // 避免并行测试下偶发读不回。
+    let mut opened = false;
+    for _ in 0..50 {
+        if unsafe { OpenClipboard(None) }.is_ok() {
+            opened = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    if !opened {
+        return None;
+    }
     let text = (|| {
         // SAFETY: 剪贴板已由本线程打开。
         let handle = unsafe { GetClipboardData(CF_UNICODETEXT.0 as u32) }.ok()?;
@@ -813,16 +828,146 @@ fn pump_messages() {
     }
 }
 
-/// 在后台线程等待右键菜单窗口（`#32768`）弹出，用键盘下移 `item_index + 1` 次后回车选中第 `item_index` 项。
-fn drive_popup_menu(item_index: usize) -> std::thread::JoinHandle<Result<(), String>> {
+/// 本进程当前可见的弹出菜单窗口（`#32768`）。
+///
+/// 不能用 `FindWindowW`：系统会复用/保留已隐藏的菜单窗口，可能拿到别的线程或已关闭菜单的
+/// 窗口，把按键投到空处。
+fn visible_popup_menu() -> Option<HWND> {
+    struct Ctx {
+        pid: u32,
+        found: Option<isize>,
+    }
+    unsafe extern "system" fn visit(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        // SAFETY: `lparam` 指向 `visible_popup_menu` 栈上的 `Ctx`。
+        let ctx = unsafe { &mut *(lparam.0 as *mut Ctx) };
+        let mut class = [0u16; 16];
+        // SAFETY: `hwnd` 由系统枚举提供，`class` 是可写缓冲区。
+        let len = unsafe { GetClassNameW(hwnd, &mut class) };
+        let name = String::from_utf16_lossy(&class[..len.max(0) as usize]);
+        if name == "#32768" {
+            let mut pid = 0u32;
+            // SAFETY: 只查询窗口所属进程。
+            unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+            // SAFETY: 只查询可见性。
+            if pid == ctx.pid && unsafe { IsWindowVisible(hwnd) }.as_bool() && ctx.found.is_none() {
+                ctx.found = Some(hwnd.0 as isize);
+                return BOOL(0);
+            }
+        }
+        BOOL(1)
+    }
+    let mut ctx = Ctx {
+        pid: std::process::id(),
+        found: None,
+    };
+    // SAFETY: 回调只读 `Ctx`。
+    unsafe {
+        let _ = EnumWindows(Some(visit), LPARAM((&mut ctx as *mut Ctx) as isize));
+    }
+    ctx.found.map(|raw| HWND(raw as *mut _))
+}
+
+/// 距最近一次真实键鼠输入经过的毫秒数；读取失败时返回 0（视为「正在使用」）。
+fn desktop_idle_ms() -> u32 {
+    let mut info = LASTINPUTINFO {
+        cbSize: size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    // SAFETY: `info` 是有效的 LASTINPUTINFO 变量，cbSize 已按结构大小填写。
+    if !unsafe { GetLastInputInfo(&mut info) }.as_bool() {
+        return 0;
+    }
+    // SAFETY: GetTickCount 无参数，只读取系统启动毫秒数。
+    unsafe { GetTickCount() }.wrapping_sub(info.dwTime)
+}
+
+/// 把测试面板切到前台，失败时返回 `Err`。
+///
+/// 后台进程直接调用 `SetForegroundWindow` 会被前台锁拒绝，而 `TrackPopupMenu` 要求所有者在前台，
+/// 否则菜单弹出即被系统关闭。先尝试不产生输入的方式（把本线程输入队列临时挂到当前前台线程），
+/// 仍不行再按一下并松开 Alt 键：系统会把这次输入记为来自本进程，从而授予前台权限。
+/// 后者是一次真实的按键注入，因此这两个用例保持 `#[ignore]`，只在空闲桌面上手工运行。
+fn bring_to_foreground(hwnd: HWND) -> Result<(), String> {
+    fn is_foreground(hwnd: HWND) -> bool {
+        // SAFETY: 只查询当前前台窗口。
+        unsafe { GetForegroundWindow() == hwnd }
+    }
+    fn try_attach(hwnd: HWND) {
+        // SAFETY: 仅查询当前线程 id 与前台窗口所属线程 id。
+        let current = unsafe { GetCurrentThreadId() };
+        let foreground = unsafe { GetForegroundWindow() };
+        if foreground.is_invalid() {
+            return;
+        }
+        let owner = unsafe { GetWindowThreadProcessId(foreground, None) };
+        if owner == 0 || owner == current {
+            return;
+        }
+        // SAFETY: 两个线程 id 都属于当前桌面的交互进程；挂接后立即解除。
+        let _ = unsafe { AttachThreadInput(current, owner, true) };
+        // SAFETY: `hwnd` 是本测试线程创建且仍有效的面板窗口。
+        let _ = unsafe { SetForegroundWindow(hwnd) };
+        let _ = unsafe { AttachThreadInput(current, owner, false) };
+    }
+    // SAFETY: `hwnd` 是本测试线程创建且仍有效的面板窗口。
+    let _ = unsafe { SetForegroundWindow(hwnd) };
+    if is_foreground(hwnd) {
+        return Ok(());
+    }
+    try_attach(hwnd);
+    if is_foreground(hwnd) {
+        return Ok(());
+    }
+    // SAFETY: 只注入一次 Alt 按下/抬起，不移动光标。
+    unsafe {
+        keybd_event(VK_MENU.0 as u8, 0, KEYEVENTF_EXTENDEDKEY, 0);
+        keybd_event(
+            VK_MENU.0 as u8,
+            0,
+            KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP,
+            0,
+        );
+    }
+    // SAFETY: 同上。
+    let switched = unsafe { SetForegroundWindow(hwnd) }.as_bool();
+    if switched || is_foreground(hwnd) {
+        Ok(())
+    } else {
+        Err("测试面板无法进入前台，右键菜单会被系统立即关闭".into())
+    }
+}
+/// 等待真实桌面空闲（至少 2 秒没有键鼠输入），最多等 60 秒。
+///
+/// 弹出菜单会捕获键盘：桌面上任何真实按键都会直接把菜单关掉，驱动必然失败。
+fn wait_for_idle_desktop() -> Result<(), String> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let idle = desktop_idle_ms();
+        if idle >= 2000 {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(format!(
+                "真实桌面正在使用中（空闲 {idle} ms），无法可靠驱动弹出菜单"
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+/// 在后台线程等待右键菜单窗口（`#32768`）弹出，再用键盘选中第 `item_index` 项（共 `item_count` 项）。
+///
+/// 菜单在真实光标处弹出，系统可能已把光标下的第 0 项置为高亮，也可能没有初始高亮；
+/// 鼠标方式弹出的菜单方向键不循环。因此先按「End」把两种情况都归一到最后一项，
+/// 再按 `item_count - 1 - item_index` 次「上」即稳定落在目标项，最后回车确认。
+fn drive_popup_menu(
+    item_index: usize,
+    item_count: usize,
+) -> std::thread::JoinHandle<Result<(), String>> {
     std::thread::spawn(move || {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let menu = loop {
-            // SAFETY: 查询系统菜单窗口类，不转移任何句柄所有权。
-            let found = unsafe { FindWindowW(w!("#32768"), None) };
-            if let Ok(hwnd) = found
-                && !hwnd.0.is_null()
-            {
+            if let Some(hwnd) = visible_popup_menu() {
                 break hwnd;
             }
             if std::time::Instant::now() >= deadline {
@@ -830,37 +975,35 @@ fn drive_popup_menu(item_index: usize) -> std::thread::JoinHandle<Result<(), Str
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         };
-        for _ in 0..=item_index {
-            // SAFETY: 向系统菜单窗口投递方向键，由菜单的模态消息循环处理。
-            let _ = unsafe {
-                PostMessageW(
-                    Some(menu),
-                    WM_KEYDOWN,
-                    WPARAM(VK_DOWN.0 as usize),
-                    LPARAM(0),
-                )
-            };
+        let ups = item_count
+            .checked_sub(1)
+            .and_then(|last| last.checked_sub(item_index))
+            .ok_or_else(|| format!("菜单下标 {item_index} 超出项数 {item_count}"))?;
+        let press = |key: VIRTUAL_KEY| {
+            // SAFETY: 菜单窗口已确认可见且属于本进程；投递的按键由菜单模态循环处理。
+            let _ =
+                unsafe { PostMessageW(Some(menu), WM_KEYDOWN, WPARAM(key.0 as usize), LPARAM(0)) };
+        };
+        press(VK_END);
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        for _ in 0..ups {
+            press(VK_UP);
             std::thread::sleep(std::time::Duration::from_millis(15));
         }
-        // SAFETY: 同上，回车确认当前选中项。
-        let _ = unsafe {
-            PostMessageW(
-                Some(menu),
-                WM_KEYDOWN,
-                WPARAM(VK_RETURN.0 as usize),
-                LPARAM(0),
-            )
-        };
+        press(VK_RETURN);
         Ok(())
     })
 }
 
 /// 向面板投递真实右键抬起消息，并在主线程泵消息直到后台线程完成菜单选择。
-fn right_click_and_choose(palette: &Palette, x: i32, y: i32, item_index: usize) {
+/// `item_index` / `item_count` 为目标菜单项的下标与菜单项总数。
+fn right_click_and_choose(palette: &Palette, x: i32, y: i32, item_index: usize, item_count: usize) {
+    wait_for_idle_desktop().expect("等待真实桌面空闲");
     let hwnd = msg::hwnd(palette.debug_hwnd());
+    bring_to_foreground(hwnd).expect("测试面板进入前台");
     // SAFETY: 向本测试线程创建的面板窗口投递右键消息；派发时窗口过程会进入 TrackPopupMenu 模态循环。
     let _ = unsafe { PostMessageW(Some(hwnd), WM_RBUTTONUP, WPARAM(0), LPARAM(lparam_xy(x, y))) };
-    let driver = drive_popup_menu(item_index);
+    let driver = drive_popup_menu(item_index, item_count);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
     while !driver.is_finished() && std::time::Instant::now() < deadline {
         pump_messages();
@@ -874,7 +1017,11 @@ fn right_click_and_choose(palette: &Palette, x: i32, y: i32, item_index: usize) 
 }
 
 /// 真实右键弹出菜单：文件行 →「复制路径」，读回剪贴板校验被右键那一行。
+///
+/// 需要空闲的真实桌面：会弹出真实菜单，期间若有真实鼠标/键盘输入或窗口切换，菜单会被系统
+/// 关掉；因此最多重试 3 次，仍不成立即失败。
 #[test]
+#[ignore = "需要空闲的真实桌面：会弹出真实右键菜单"]
 fn right_click_popup_copy_path_writes_clicked_row_to_clipboard() {
     let _guard = test_guard();
     // 测试会清空剪贴板：非文本格式（图片/文件列表）无法恢复，文本内容在结束时写回。
@@ -885,12 +1032,20 @@ fn right_click_popup_copy_path_writes_clicked_row_to_clipboard() {
         entry_file(r"C:\tmp\测试", "b.txt"),
     ]);
     let (x, y) = palette.debug_row_center(1).expect("第二个文件行");
+    let expected = r"C:\tmp\测试\b.txt";
     // 文件菜单顺序：打开(0) / 复制路径(1) / 在资源管理器中定位(2)。
-    right_click_and_choose(&palette, x, y, 1);
+    let mut actual = None;
+    for _ in 0..3 {
+        right_click_and_choose(&palette, x, y, 1, 3);
+        actual = read_clipboard_text();
+        if actual.as_deref() == Some(expected) {
+            break;
+        }
+    }
     assert_eq!(palette.debug_selected(), 1, "右键菜单先选中被右键的那一行");
     assert_eq!(
-        read_clipboard_text().as_deref(),
-        Some(r"C:\tmp\测试\b.txt"),
+        actual.as_deref(),
+        Some(expected),
         "菜单「复制路径」应把被右键行的路径写入剪贴板"
     );
     palette.destroy();
@@ -944,7 +1099,10 @@ fn create_test_window(title: &str) -> HWND {
 }
 
 /// 真实右键弹出菜单：窗口行 →「最小化」，目标窗口进入最小化状态。
+///
+/// 需要空闲的真实桌面（原因与复制路径用例相同），最多重试 3 次。
 #[test]
+#[ignore = "需要空闲的真实桌面：会弹出真实右键菜单"]
 fn right_click_popup_minimize_iconicizes_clicked_window() {
     let _guard = test_guard();
     let target = create_test_window("oml-panel-ops-minimize");
@@ -955,13 +1113,17 @@ fn right_click_popup_minimize_iconicizes_clicked_window() {
     ]);
     let (x, y) = palette.debug_row_center(1).expect("第二个窗口行");
     // 窗口菜单顺序：切换到该窗口(0) / 最小化(1) / 复制路径(2)。
-    right_click_and_choose(&palette, x, y, 1);
+    let mut iconic = false;
+    for _ in 0..3 {
+        right_click_and_choose(&palette, x, y, 1, 3);
+        // SAFETY: `target` 由本测试创建，仍有效。
+        iconic = unsafe { IsIconic(target) }.as_bool();
+        if iconic {
+            break;
+        }
+    }
     assert_eq!(palette.debug_selected(), 1, "右键菜单先选中被右键的那一行");
-    // SAFETY: `target` 由本测试创建，仍有效。
-    assert!(
-        unsafe { IsIconic(target) }.as_bool(),
-        "菜单「最小化」应使目标窗口进入最小化状态"
-    );
+    assert!(iconic, "菜单「最小化」应使目标窗口进入最小化状态");
     // SAFETY: `target` 由本测试创建。
     let _ = unsafe { DestroyWindow(target) };
     palette.destroy();
