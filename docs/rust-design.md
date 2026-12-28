@@ -8,6 +8,7 @@
 > 门禁修订（2026-12-19，Oracle Pass 1 门禁）：窗口状态改为 `StateCell` 并订立借用规则（§5 win/msg.rs、§6-16）；托盘菜单改为关联函数（§5 tray.rs）；热键配置的非法值不再回落默认值（§5 app.rs、§6-9）；需要真实桌面的测试一律 `#[ignore]`（§8）。
 > Pass 1a 落地修订（2026-12-19，Orchestrator）：`EverythingClient::version()` 返回四元组（含 build）；`HotkeyThread` 增加 `stop_timeout(&mut self, Duration) -> bool`（`stop()` = 3 秒）；`filesearch` 增加纯函数 `split_terms` / `rank_file_hits`；`PaletteModel::PAGE_SIZE = 8`；`Painter` 缓存 GDI 资源（不再 `Copy`），另加 `paint_to_memory` 供快照测试；托盘按 `NOTIFYICON_VERSION_4` 语义回调（左键 `lParam = WM_LBUTTONUP`，右键 `lParam = WM_CONTEXTMENU`，坐标在 `wParam`，与 Python 的 legacy 语义不同，见 §5 tray.rs 备注）。
 > Pass 2 契约（R2，2026-12-21，Orchestrator）：写入 Pass 2 跨 lane 契约（§5.1）、归属（§3）、索引线程模型（§4）、不变量 17（§6）与 Pass 2 计划补项（§9）；对应桩与编译探针已落盘。
+> Pass 3 契约（2026-12-28，Orchestrator）：索引 schema 升到 v3（§5.1 `indexer`）、`ServiceStatus` 增加字段与 `scan_requested` 补偿语义（§5.1 `index-service`）、新增 `recency` 模块与 `win::icon` 图标缓存（§4、§5.2）、不变量 20–22（§6）。
 
 ## 1. 目标
 
@@ -19,7 +20,7 @@
 - 依赖白名单（新增须 Orchestrator 同意）：
   - `windows`：微软官方 Win32 绑定，只开用到的 feature（当前 22 个，见 `Cargo.toml`；每新增一个都要在 `tests/api_probe.rs` 里加一条引用该 feature 符号的探针）。
   - `serde_json`：读写与 Python 版**同一份** `config.json` / `state.json`（手写规范化，不用 derive）。
-  - `rusqlite`（`bundled`）：自建索引库，schema 与 Python 版兼容（`index.sqlite3`，`user_version=2`）。
+  - `rusqlite`（`bundled`）：自建索引库 `index.sqlite3`，Pass 3 起 schema 为 v3（`user_version=3`，见 §5.1）；打开 v2 库时丢弃旧表重建并 `VACUUM`。
 - 一个 lib crate（`oml`）+ 两个可执行文件：
   - `omlw.exe`（GUI 子系统）：常驻实例，入口 `oml::app::run()`。
   - `oml.exe`（控制台子系统）：CLI，入口 `oml::cli::main()`，子命令、退出码与 Python 版一致。
@@ -43,7 +44,7 @@
 | `src/index_service.rs` | 索引服务：扫描、watcher 与维护线程的协调 | index-service |
 | `src/settings_form.rs` | 设置表单校验与合并（纯逻辑） | settings-form |
 | `src/ui/settings.rs` | Win32 设置对话框 | settings-ui |
-| `src/win/icon.rs`、`src/win/foreground_hook.rs` | Pass 3 | 届时指定 |
+| `src/win/icon.rs`、`src/win/foreground_hook.rs`、`src/recency.rs` | Pass 3：图标缓存、前台事件钩子与最近使用跟踪 | `icon.rs` VISUAL；`foreground_hook.rs` / `recency.rs` SYS |
 
 **并行纪律**：每个 lane 在自己的 git worktree 和子分支（Pass 1 用 `p1/<lane>`，如 `p1/sys`；`rust` 本身是分支名，不能用 `rust/<lane>`）上工作，只改归属表里自己的文件；需要动别人的文件或冻结文件时停下报给 Orchestrator。完成后在子分支提交（不推送），由 Orchestrator 合并进 `rust`。
 
@@ -55,7 +56,7 @@
 | 钩子线程 | `WH_KEYBOARD_LL` 钩子、`RegisterHotKey(hwnd=NULL)`；自带消息循环 | **回调里只做双击判定和入队** `PostMessageW(控制窗口, WM_APP_HOTKEY, source, 0)`，不做任何可能阻塞的事。就绪 / 失败原因经 `mpsc` 回传，不依赖主线程的消息循环；停止 = `PostThreadMessageW(tid, WM_QUIT)` + join。 |
 | 文件搜索线程 | 防抖、查询序号、`FileSearch::search`、Everything 查询窗口与消息泵 | 结果 `Box::into_raw` 后 `PostMessageW(控制窗口, WM_APP_FILE_RESULT, 0, ptr)` 回传；所有权规则见下。 |
 | 索引线程（Pass 2） | 扫描线程（`FileIndex` 内）、每个根目录一个 watcher 线程（overlapped `ReadDirectoryChangesW`）、维护线程（`IndexService` 内，1 秒一轮） | 三者只通过 `Arc<Mutex<..>>` 与闭包回调通信，不持有 HWND；扫描进度回调在扫描线程上执行，不得阻塞；watcher 变更经合并队列交维护线程处理。 |
-| 前台事件钩子（Pass 3） | `SetWinEventHook(EVENT_SYSTEM_FOREGROUND, WINEVENT_OUTOFCONTEXT)`，装在主线程 | 回调只记录「exe → 最近激活时间」，写入内存，定期落盘。 |
+| 前台事件钩子（Pass 3） | 独立跟踪线程：`SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, WINEVENT_OUTOFCONTEXT)` 并自带消息循环；`RecencyTable`（`Arc<Mutex<..>>`）存内存记录 | 回调只取前台窗口 pid 并查 exe 路径（pid → exe 缓存上限 512），更新 `RecencyTable`；写回 `state.json` 由维护/跟踪线程按 `WRITE_INTERVAL`（5 秒）节流，只在脏时写；`set_enabled(false)` 停用跟踪并清空当前表（不删磁盘记录）。 |
 
 约定：
 - 所有 `extern "system"` 回调（WndProc、钩子、定时器）统一经过 `win::msg` 的分发包装：内部 `std::panic::catch_unwind`，记日志后返回安全默认值，**绝不让 panic 穿过 FFI**（Rust 会直接 abort）。这对应 P0 复核的阻塞 1。
@@ -219,7 +220,7 @@ pub fn run() -> i32;  // 启动与清理顺序见 §4：DPI → 日志 → 读�
 
 ```rust
 // src/indexer.rs
-pub const SCHEMA_VERSION: i32 = 2;
+pub const SCHEMA_VERSION: i32 = 3;
 pub const INDEX_FILENAME: &str = "index.sqlite3";
 pub const CANDIDATE_FACTOR: usize = 20;
 pub const CANDIDATE_CAP: usize = 2000;
@@ -297,7 +298,8 @@ pub const MIN_RESCAN_INTERVAL: Duration = Duration::from_secs(5);
 // 私有常量：WATCH_BUFFER_SIZE = 1 MiB、WATCH_ARM_GRACE = 5 秒、MAX_CONSECUTIVE_BATCH_FAILURES = 3。
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)] // 同上：去 Copy
-pub struct ServiceStatus { pub entries: i64, pub dirs: i64, pub files: i64, pub scanning: bool, pub watching: bool, pub active: bool, pub last_scan_iso: Option<String>, pub errors: i64 }
+pub struct ScanSummary { pub finished_iso: String, pub rebuild: bool, pub ok: bool, pub errors: i64, pub last_error: Option<String> }
+pub struct ServiceStatus { pub entries: i64, pub dirs: i64, pub files: i64, pub scanning: bool, pub watching: bool, pub active: bool, pub last_scan_iso: Option<String>, pub errors: i64, pub watch_degraded: bool, pub watcher_failed_roots: Vec<String>, pub last_scan: Option<ScanSummary> }
 
 impl IndexService {
     pub fn new(builtin: &crate::config::BuiltinConfig, data_dir: &Path) -> IndexService;
@@ -360,17 +362,17 @@ impl Painter { pub fn set_show_process(&mut self, show: bool); }
 **`indexer`**（`FileIndex: Send + Sync`；`Drop` 调 `close(Some(3s))`）
 - `is_reparse_point`：判定 `FILE_ATTRIBUTE_REPARSE_POINT (0x400)` 位，纯函数（`oml/indexer.py:58-62`）。
 - `default_roots`：枚举本机固定盘根（`oml/indexer.py:63-77`）。
-- `FileIndex::open`：在 `data_dir` 打开/初始化 `index.sqlite3`，校验 `SCHEMA_VERSION` 不符时重建 schema；打开失败 `Err(Open)`，SQL 失败 `Err(Sqlite)`，已关闭 `Err(Closed)`（`oml/indexer.py:144-183`）。
+- `FileIndex::open`：在 `data_dir` 打开/初始化 `index.sqlite3`，校验 `SCHEMA_VERSION`（3）不符时重建 schema（v2→v3：丢弃旧 `entries` / `dirs` / `meta` 重建并 `VACUUM` 回收空间，首次打开后旧索引需要重新扫描）；打开失败 `Err(Open)`，SQL 失败 `Err(Sqlite)`，已关闭 `Err(Closed)`（`oml/indexer.py:144-183`）。**schema v3**（`ba88265`）：`dirs` 表存目录路径、mtime 与 `parent_id`，`entries` 表按 `dir_id + name` 存条目（含 `is_dir`、`bucket`（首字符）、`name_cf`、`scan_id`）；目录改名 / 移动只改 `dirs` 行，不再重写整棵子树的条目；`idx_entries_name_cf` 与 `idx_entries_bucket_name` 支持前缀分层。`entries` / `dirs` / `files` 计数持久化在 `meta`，扫描与维护同步增减，`open` 不再 `COUNT(*)`（`bd477e2` 补上 `write_prepared_ops` 提交前写回计数）。扫描期间 `PRAGMA wal_autocheckpoint = 0`，结束恢复默认 1000 并 `PRAGMA wal_checkpoint(TRUNCATE)`。
 - `start_scan`：起扫描线程；`rebuild=true` 与 `false` 相同，均执行非破坏性的全量重扫，**按目录差量**（Pass 2h 起，与 Python 不同）：每个目录枚举到的行与库里的旧行比较，只写增删，没变的行不动它的 `rowid` / `scan_id`；扫描期间每累计 50,000 行或 256 个目录提交一次（空库第一次建索引同样按组提交，不再每个目录一个事务），取消时先提交已扫完的目录；扫描结束后流式清理「父目录已不存在」的失效行（只写一行日志：删除条数与其中目录数），读不了的目录保留旧行；`progress` 在扫描线程回调；完成与没跑完各写一行日志；失败返回 `Err`（`oml/indexer.py:299-338`）。取消与代次（Oracle 复核后修订，`6c4d4dd`）：被新扫描取代的旧扫描丢弃缓冲、不写库；同代取消仍提交已完整枚举的目录。目录行被删除或由目录变成文件时，同一事务级联删除它的严格后代行（按实际删除的行数调整计数）。清理候选在锁外分批算出，删除前在事务内逐条复核（行仍在、父链确实断开），按实际删除行数扣减计数；清理用的根集合不含命中排除规则的配置根。UNC 共享根的路径键统一带尾随反斜杠（`\\server\share` 与 `\\server\share\` 视为同一根）。全量扫描进行中，维护入口（`run_maintenance`、`rescan_dir`、`rescan_tree`）返回 `IndexError::Scanning`，不写库（Oracle 复核后修订，`2d95e5a`）。
 - `cancel_scan`：置取消标志，任意线程可调，不阻塞（`oml/indexer.py:339-342`）。
 - `wait_idle`：等扫描线程结束，超时返回 `false`（`oml/indexer.py:343-352`）。
 - `is_path_excluded`：按配置的目录名/路径排除规则判定（`oml/indexer.py:356-369`）。
 - `stats`：读计数与扫描状态快照（`oml/indexer.py:554-573`）。
 - `rescan_dir`：单目录重扫并对齐其直接子项，返回变更条数；差量提交（只写增删，没变的行不动 `rowid` / `scan_id`），目录枚举在锁外、写库前复查扫描号与停止标志；失败 `Err(Rescan)`（`oml/indexer.py:574-617`）。
-- `remove_subtree`：删除某子树及其目录项，返回 `(条目数, 目录数)`；失败 `Err(Rescan)`（`oml/indexer.py:618-647`）。
+- `remove_subtree`：删除某子树及其目录项，返回 `(条目数, 目录数)`；失败 `Err(Rescan)`（`oml/indexer.py:618-647`）。Pass 3 起大子树分批删除、批间让锁；删除用单条 `DELETE ... WHERE rowid IN (SELECT ... LIMIT ?) RETURNING is_dir`，按返回行计数 `is_dir`，避免两次子查询求值间行集变化导致计数偏差（`f27be7c`）。
 - `rescan_tree`：重扫目录树并对齐条目，返回插入条数；流式差量：边枚举边按目录提交，不先把整棵子树读进内存，收尾时流式清理子树内的失效行；失败 `Err(Rescan)`（`oml/indexer.py:648-771`）。
 - `run_maintenance`（Pass 2h 增）：一轮维护里的全部操作合成一次调用，常规情况只提交一个事务（实测：一行改动单独提交约 42 KB，合成后约 0.7 KB）。文件系统枚举全部在锁外完成，锁内只读旧行、写差异、提交（不变量 17）；准备阶段累计行数超过 500,000 时先提交再继续。单个操作失败不影响同批其他操作（进 `failed`，它的行保持原样）；`RescanTree` 超过 `BATCH_TREE_DIR_LIMIT`（200）个目录时不动它的行并进 `deferred`，由调用方单独 `rescan_tree`。遇到停止标志或扫描号变化时整批回滚并返回 `Err`，调用方重新入队。准备与写入之间到达的变化由监听送进下一批。
-- `search`：按词做候选查询（`CANDIDATE_FACTOR`/`CANDIDATE_CAP`）并排序返回 `FileHit`（`oml/indexer.py:772-815`）。
+- `search`：按词做候选查询并排序返回 `FileHit`（`oml/indexer.py:772-815`）。Pass 3 起分层（`6aaded5`）：(a) 名称前缀 / 词首命中（走 `bucket, name_cf` 索引与 `name_cf LIKE '词%'`）；(b) 名称包含（`name_cf LIKE '%词%'`，扫描前 `CANDIDATE_CAP` 上限内）；(c) 路径包含（`CROSS JOIN` 强制先扫 `dirs`，避免退化为全表扫 `entries`）；(a) 层已填满结果上限时不再补 (b)(c)。
 - `close`：等在途扫描至超时后关闭 SQLite 连接，成功返回 `true`（`oml/indexer.py:254-283`）。
 
 **`watcher`**（`ChangeCoalescer` 与 `DirectoryWatcher` 均 `Send + Sync`）
@@ -383,13 +385,16 @@ impl Painter { pub fn set_show_process(&mut self, show: bool); }
 - `new`：仅保存规范化配置与数据目录，未启动（`oml/index_service.py:44-75`）。
 - `start`：创建数据目录并打开索引；幂等；不扫描、不监听、不起维护线程（`oml/index_service.py:76-85`）。
 - `activate`：启用服务并按需触发扫描/watcher（`oml/index_service.py:87-92`）。
-- `deactivate`：停用；「停用后再次启用必须全量扫描」（`oml/index_service.py:93-101`）。
-- `ensure_ready`：确保索引已打开；若从未扫描、全量扫描超 24 小时或标记强制，则启动全量扫描（`oml/index_service.py:102-139`）。
+- `deactivate`：停用；Pass 3 起不再置强制全量扫描，改为持久化 `scan_requested` 标记（`reconfigure` 关库时同样写），下次启用走剪枝扫描并在成功后清除（`cb85f03`）。
+- `ensure_ready`：确保索引已打开；若从未扫描、全量扫描超 24 小时、标记强制或 `scan_requested` 为真，则启动全量 / 剪枝扫描（`oml/index_service.py:102-139`）；`rebuild` 与 24 小时过期传 `rebuild = true`，仅 `scan_requested` 走剪枝扫描。
 - `rebuild`：强制全量重建（`oml/index_service.py:353-364`）。
 - `reconfigure`：配置变化时重建/替换索引与 watcher，保留启动与启用状态（`oml/index_service.py:365-388`）。
 - `search`：索引未打开时先 `ensure_ready()`（这一步会把服务置为启用），仍拿不到索引则返回空；否则转发 `FileIndex::search`（`oml/index_service.py:389-400`）。
-- `status`：汇总统计、扫描中、活跃、至少一个 watcher 存活即 `watching`、错误数（`oml/index_service.py:401-425`）。
-- `shutdown`：停维护线程、watcher 与索引（`oml/index_service.py:459` 起）。
+- `status`：汇总统计、扫描中、活跃、至少一个 watcher 存活即 `watching`、错误数（`oml/index_service.py:401-425`）；Pass 3 起另有 `watch_degraded`（监听溢出暂停过）、`watcher_failed_roots`（创建失败且未恢复的根，上限 32）、`last_scan: Option<ScanSummary>`（最近一次全量 / 重建 / 剪枝扫描的结果摘要）。
+- `shutdown`：停维护线程、watcher 与索引（`oml/index_service.py:459` 起）。Pass 3 起停止前在 1 秒预算内沿维护路径冲刷合并队列里的待处理变化（含溢出标记），冲刷不完整则写 `scan_requested` 标记供下次启动补扫；正常干净退出本身不写标记、不补扫（`cb85f03`）。
+- **待补扫标记与补偿**（Pass 3，`cb85f03`、`487c071`）：`scan_requested` 持久化在库 meta，`activate` / `ensure_ready` 见到它就发起剪枝扫描，扫描成功完成后清除。三条丢批路径都统一补写标记（`compensate_discarded_batch_locked`）：维护线程被分离或异常退出、换代后已取出的批被丢弃、停止前冲刷未完成（或 `mark_scan_requested` 显式要求）。仅在线程分离、冲刷失败或标记为真时补写，干净 `shutdown` 不补。
+- **扫描结束回调**（Pass 3，`cb85f03`、`d81898a`）：全量 / 重建 / 剪枝扫描正常完成时无锁调用 `scan_finished_hook(ScanSummary)`；回调先复核代次、`active` 与当前句柄（旧代次 / 已停用 / 停止中直接返回），清除 `scan_requested`、更新 `last_scan` 与调用钩子在同一状态锁内复核。取消或关库导致的结束不触发。
+- **Everything 超时回退**（Pass 3，`8260a6e`）：文件搜索线程在 Everything 超时后回退自建索引，发布结果前复核服务 `active`；已失活则按超时不可用路径返回，不发布带 Builtin 标记的结果。
 - **批量维护**（Pass 2h 增，与 Python 不同）：`process_changes` 每个 tick 把「被删除的路径 → `RemoveSubtree`」「目录事件 → `RescanTree`」「到期延后重扫与本批目录 → `RescanDir`」合成一次 `FileIndex::run_maintenance`，不再每个目录、每个被删文件各提交一个事务。整批 `Err` 时原样放回合并队列（不计入重试次数），连续失败超过 `MAX_CONSECUTIVE_BATCH_FAILURES`（3）次后丢弃该批并记一条 error，避免索引库持续出错时每秒失败一次。根目录整树重扫失败单独处理：计数放在独立的 `root_retry_counts`（上限仍是 `MAX_MAINTENANCE_RETRIES`，3 次），按子树重新入队（`ChangeCoalescer::add_subtree`，不登记根的父目录），普通目录重扫成功不会清掉它；达到上限后记一次维护错误并放弃。全量扫描进行中（`stats().scanning`）维护线程不取批、不写索引：这一轮的到期补扫与变更留在合并队列里，溢出根和监听重启的根进「扫描结束后重扫」列表（`pending_post_scan_rescans`，按路径去重）；`run_maintenance` 因扫描开始而返回 `Err` 时原样放回、不计失败次数。丢弃批次之后置 `force_full_scan`、登记一个以**丢弃时的最新扫描号**为下界的补扫请求（`FileIndex::latest_scan_id()`：当时已在跑的扫描不可能包含「它枚举之后才发生、又随该批被丢弃」的变化，所以不能由它清掉补偿），并立即尝试一次全量扫描补齐（已有扫描在跑则等它结束）。
 - **维护轮次的存活复核**（Pass 2h 增，Oracle 第五轮后修订，`28b7d22`）：维护线程超过 3 秒没退出会被分离，旧轮次之后仍可能继续跑。每轮开头在同一次状态锁内捕获 `Round { handle, generation, coalescer }`，整轮只用这三个值；`Round::is_live(&State)` 要求「没在停止、已启用、代次相同、当前句柄与当前合并器都是本轮捕获的那两个 `Arc`」。取批（`take_batch_for_round`）与复核在同一次状态锁临界区内完成，不存活就不碰合并器——被分离的旧轮次不会取走（更不会丢弃）新代次的事件。所有按代次生效的状态（重试计数、根重试计数、延后表、连续失败计数、扫描结束后的重扫队列，以及失败后重新入队的资格与计数）只在复核通过的同一把状态锁内修改；重新入队时实际写合并器发生在状态锁释放之后，若期间换代，写入的是已经没人读的旧合并器，由新代次的全量扫描兜底；扫描结束后的重扫队列只取走「条目代次等于本轮代次」的条目。取批之后才失效的批保持丢弃：代次推进的两条路径（`deactivate_locked`、`reconfigure`）都置 `force_full_scan`，被丢弃的变化由新代次的全量扫描覆盖。锁序：生命周期锁（见下一条 auto 模式）→ `open_lock` / `scan_op` / 状态锁 → 合并器；只有 `take_batch_for_round` 一处在状态锁内拿合并器锁，合并器的方法不回调服务层。
 - **补扫完成确认**（Pass 2h 增，Oracle 第三、四轮后修订）：强制 / 补偿全量扫描的标志不在启动时清，等扫描**成功完成**才清。登记信息 `ScanRequest { before, generation, handle, seq }`（`seq` 是单调递增的请求序号）：`before` 是持有 `scan_op` 时在 `start_scan` 紧前读到的「最近一次成功完成的全量扫描号」（`FileIndex::completed_scan_id()`：全量扫描成功收尾且仍是当前扫描时与 `last_scan_iso` 同一把锁写入，打开库时按 meta `scan_id` 回填，连接关闭返回 0）。维护线程每轮确认一次，四条同时成立才清：调用方代次仍是当前代次、登记的句柄仍是当前句柄、该句柄的扫描已结束、`completed_scan_id() > before`。不用秒级的 `last_scan_iso` 当完成凭据（同秒完成会让标志滞留，`rebuild` 交错会提前清除）；确认时只读调用方手里、且已确认是当前句柄的那个句柄；两次加锁（退避分支与成功分支）都复核「当前登记的请求序号仍是本次读到的 `seq`」，被分离的旧维护轮次不会清掉新配置的请求，也不会在新扫描成功之后补写一个旧的退避。扫描已结束却没有成功完成时标志保留并安排退避重试（`scan_start_retry_at`，与启动失败共用；维护线程每轮按 `full_scan_request.is_some()` 且当前不在扫描触发）：启动失败与没跑完共用连续计数 `scan_retry_streak`，退避从 10 秒起逐次翻倍、封顶 10 分钟（`scan_retry_backoff`，`b1a762b`），成功完成一次才清零——索引库持续出错时不会固定每 10 秒扫一遍盘；退避时长可用 `set_scan_start_retry_backoff_for_test` 注入。退避期内 `ensure_ready` 与维护线程都不再启动扫描；用户点「重建索引」不受退避影响。`rebuild` 发起的扫描现在也置 `force_full_scan`，没跑完时同样自动重试；界面上的中途失败反馈仍未做（已知问题第 20 条）。已知并接受：`rebuild` 时旧扫描恰好在「读 `before`」与「`start_scan` 取消它」之间成功完成，之后新扫描即使失败也会清标志（同句柄同配置，效果等同）。
@@ -420,6 +425,37 @@ impl Painter { pub fn set_show_process(&mut self, show: bool); }
 - `FileSearchWorker::set_index_service`：传入即视自建后端可用（即使仍在扫描），`None` 取消。
 - `theme_for(name, dpi, font_size)`：`font_size` 来自配置（默认 14）；`Painter::set_show_process(show)`：绘制/主题套用处传入 `config.show_process`。
 
+### 5.2 Pass 3 模块（`recency`、`win::icon`、热键与配置）
+
+```rust
+// src/recency.rs
+pub const WRITE_INTERVAL: Duration = Duration::from_secs(5);
+pub const PID_CACHE_LIMIT: usize = 512;
+pub struct RecencyTable;  // new(entries), record(exe, now_ms) -> bool, snapshot(), is_dirty(), is_due(now, interval), mark_written(now), take_dirty_snapshot() -> Option<HashMap<String, RecencyEntry>>
+pub fn tracker() -> Option<Arc<Mutex<RecencyTable>>>;
+pub fn current() -> HashMap<String, RecencyEntry>;
+pub fn set_enabled(enabled: bool);
+pub struct ForegroundTracker;  // start() -> Self, stop(&mut self)；Drop 时 set_enabled(false)
+// src/win/icon.rs
+pub const ICON_LOGICAL_SIZE: i32 = 16;
+pub const MAX_ICONS: usize = 256;
+pub fn normalize_path_key(path: &str) -> String;   // trim、'/'→'\'、转小写
+pub fn window_icon_key(exe_path: &str) -> String;  // "exe:" + normalize_path_key
+pub fn file_icon_key(is_dir: bool, name: &str) -> String; // "dir" / "ext:.扩展名" / "ext:"
+pub fn generic_application_icon() -> isize;        // IDI_APPLICATION，系统共享句柄不释放
+pub struct IconCache; // new(dpi), with_extractor(dpi, extractor), size_px(), generation(), len(), is_empty(), set_dpi(dpi) -> u64, clear() -> u64, lookup(key) -> CachedIcon, with_cached(key, f), put(key, Option<OwnedIcon>), prewarm(...)
+// src/config.rs 新增键
+// double_modifier: "ctrl" | "alt" | "shift"（默认 "ctrl"；非法值记 warn 回落默认；"win" 不支持并记 warn 回落）
+// remember_recent: bool（默认 true）
+pub const MAX_RECENCY_ENTRIES: usize = 256;
+pub struct RecencyEntry { pub count: u32, pub last: u64 }
+pub fn normalize_recency_key(key: &str) -> Option<String>;
+```
+
+- **`recency`**（SYS）：独立跟踪线程装 `SetWinEventHook(EVENT_SYSTEM_FOREGROUND, WINEVENT_OUTOFCONTEXT)` 并自带消息循环；回调只做 pid → exe 路径查询（缓存上限 512）并更新 `RecencyTable`（`count` 饱和加一、`last` 为毫秒时间戳、超出 256 条按「最近时间最旧」淘汰按 `(last, count, key)` 最小的条目。写回按 `WRITE_INTERVAL`（5 秒）节流、只在 `dirty` 时原子写 `state.json`，保留未知键。`set_enabled(false)` 停用钩子并清空内存表（`current()` 变空），不删磁盘记录；`set_enabled(true)` 幂等，重复启用不重复挂钩子。配置保存时 `remember_recent` 变化会运行中启停跟踪线程（`src/app.rs`，失败回滚旧配置并提示），无需重启 GUI。排序：`rank_windows_with_recency` 只在空查询时使用 recency（30 天内使用过的应用，`last` 降序、`count` 降序、名称小写升序），非空查询不参与排序。
+- **`win::icon`**（VISUAL）：缓存键见上；`SHGetFileInfoW` 提取（窗口按 exe 路径不带 `USEFILEATTRIBUTES`，目录 / 文件按 `SHGFI_USEFILEATTRIBUTES` 与 `SHGFI_SMALLICON`），失败记负缓存（`Some(None)`）。目标尺寸 = `dpi::scale(16, dpi)`；DPI 变化或 `clear()` 整表清空并递增 `generation`。新键超出 `MAX_ICONS`（256）时清空整表再插入。后台 `prewarm` 线程按当前 `generation` 提取，完成后仅当代次与序号仍匹配时 `PostMessageW(WM_PAINT)` 通知面板重绘；绘制用 `with_cached` 在锁内取句柄，防止并发淘汰释放。UWP 窗口的 `exe_path` 来自真实进程（`src/win/window.rs` 的 `resolve_uwp_host`），取不到应用图标时显示宿主 / 通用图标（见 `known-issues.md` 第 25 条）。
+- **热键与输入**（INPUT / PALETTE）：`double_modifier` 取 `ctrl` / `alt` / `shift` 之一，`DoubleCtrlDetector` 改为可配修饰键；热键解析放宽（`parse_hotkey` 支持更多键名与修饰键组合，详见 `src/hotkey.rs` 与其单测）。面板输入：拼音首字母搜索（`src/ui/model.rs` 内置常用应用名表）、Alt+数字直选（主键盘与小键盘，`0` = 第 10 项，带查询时同样生效）、输入法组字期间屏蔽面板动作、两行条目与图标、悬停选中、右键菜单（最小化 / 复制路径 / 定位，文件另有打开）。
+
 ## 6. 不变量（全部继承自 P0 复核，任何 pass 不得回退）
 
 1. 钩子回调只做判定与入队。
@@ -429,7 +465,7 @@ impl Painter { pub fn set_show_process(&mut self, show: bool); }
 5. 对外部进程的消息带超时且保证生效；启动路径不同步探测 Everything。
 6. 自启只写 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`，命令行各段带引号。
 7. `restart` 等控制窗口消失且互斥量释放后再启动新实例，最多等 5 秒（沿用 `oml/main.py:760-775`）。
-8. 索引（Pass 2）：扫描失败不删旧行；全表 `COUNT` 不进热路径；watcher 停止先等未完成的 overlapped 读；监听溢出只丢弃该根的待处理变化并重扫该根（其他根不受影响，不全量重扫；扫描进行中溢出不重启扫描，等扫描结束再重扫该根）；全量扫描进行中维护不写索引（索引层对维护入口返回 `IndexError::Scanning`）；停用后重新启用全量扫描。
+8. 索引（Pass 2；Pass 3 修订）：扫描失败不删旧行；全表 `COUNT` 不进热路径（计数持久化在 `meta`）；watcher 停止先等未完成的 overlapped 读；监听溢出只丢弃该根的待处理变化并重扫该根（其他根不受影响，不全量重扫；扫描进行中溢出不重启扫描，等扫描结束再重扫该根）；全量扫描进行中维护不写索引（索引层对维护入口返回 `IndexError::Scanning`）；停用后重新启用走 `scan_requested` 标记的剪枝扫描（`rebuild` 与超过 24 小时仍是全量重建）；丢弃的变更批必须留持久化待补扫标记。
 9. 配置写入原子化（临时文件 + rename），保留文件里的未知键；非法值回落默认并记日志（`hotkey` 除外：非法的热键字符串原样保留，由应用层解析失败后记 error 并禁用热键，不得回落成默认的 Ctrl+G 被意外注册）。
 10. 启动常驻实例的 shell 命令必须以 0 退出（操作纪律：OpenCode 会清理非零退出命令的进程树）。
 11. Everything 回复上限 16 MiB，且只接受 `dwData` 等于本次查询 cookie 的回复（`oml/everything.py:62`、473-526）。
@@ -441,6 +477,9 @@ impl Painter { pub fn set_show_process(&mut self, show: bool); }
 17. `FileIndex` 内部用一把 `Mutex` 保护 SQLite 连接；文件系统遍历不得持锁；每批写入一个事务。
 18. `reconfigure` / `deactivate` / `shutdown` 必须使在途的 `ensure_open` / `ensure_ready` 失效，旧句柄不得在它们返回后被安装（以单调递增的 `generation` 校验，打开后的句柄仅在代际未变且未处于 stopping 时安装，否则在锁外关闭并返回错误）。
 19. `auto` 模式下 Everything 恢复后，自建索引必须自动停用：不能让用户看不见的维护开销（监听、重扫、写入）在 Everything 可用时继续跑。
+20. 输入法组字期间（`ImmGetContext` / `GCS_COMPSTR`）屏蔽面板动作（方向键、回车、数字选择等不触发行选择 / 打开），组字结束后恢复（Pass 3）。
+21. `remember_recent = false` 时不记录、不写回 `state.json`，也不删除已有记录；`recency` 键归一化（小写 exe 路径）且上限 256 条。
+22. `win::icon` 图标句柄只在持有缓存锁期间用于绘制（`with_cached`），淘汰 / 失效释放的句柄不会被正在进行的绘制使用。
 
 ## 7. 隔离与冒烟
 
@@ -456,6 +495,7 @@ impl Painter { pub fn set_show_process(&mut self, show: bool); }
 - 纯逻辑：把 Python `tests/` 里对应用例逐条移植为 Rust 单测，用例名保留原名（`py_` 前缀）。重点：`test_search*`、`test_hotkey*`、`test_config*`、`test_filesearch*`、`test_everything*`、`test_indexer*`、`test_watcher*`、`test_settings_form*`、`test_ui*` 中不依赖 Tk 的部分。
 - 需要替换系统调用的逻辑（前台切换重试、钩子线程状态机）通过注入闭包或小 trait 做单测。
 - 真机冒烟移植 `smoke_hotkey.py`、`smoke_tray.py`、`smoke_everything.py`、`smoke_index.py`、`smoke_index_watch.py` 的检查项。
+- Pass 3 新增的 `#[ignore]` 真机用例：`tests/recency_hook.rs`（真实前台切换记录）、`tests/panel_ops.rs`（真实输入法组字、右键菜单人工点击）、`tests/visual_snap.rs` / `tests/visual_layout.rs`（真机 BitBlt 截图与几何；无交互桌面下截图全黑，离屏渲染快照可用），清单见 `docs/known-issues.md` 第 29、30 条。
 - 每个 lane 交付前：`cargo test`、`cargo clippy --all-targets -- -D warnings`、`cargo fmt --check`（只对自己的文件）。
 - 性能基准：`tests/index_search_bench.rs` 的 `bench_search_latency_and_recall`（`#[ignore]`）在合成百万行库上测自建索引检索的 p50 / p95 / 最大时延与 recall@50；运行 `cargo test --release --test index_search_bench -- --ignored --nocapture`（`OML_BENCH_ROWS`、`OML_BENCH_ITERS`、`OML_BENCH_DB`、`OML_BENCH_OUT` 可调）。2026-12-21 基线（release，100 万行，候选上限 1000）：`name_cf LIKE '%词%'` 用不上索引，需要扫全表的查询 p50 约 200 ms；命中数超过候选上限时 recall@50 只有 0–0.22（`report` 146472 命中 → 0，`合同` 9808 命中 → 0.10，`budget` 3909 命中 → 0.22），因为候选是按表顺序截取的任意 1000 行，真实 top-50 大多不在其中。
 - 写入量（Pass 2h）：门槛测试 `tests/index_scan_delta.rs`、`tests/index_scan_group_commit.rs`（空库第一次建索引按组提交 < 2 MB；内容不变再扫只写 meta）、`tests/index_batch_commit.rs`（400 条操作一次调用 WAL < 1 MB，逐条 > 4 MB）、`tests/index_batch_service.rs`、`tests/index_overflow.rs`、`tests/app_auto_mode.rs`、`tests/index_oracle_fixes.rs`（缓冲代次、取消时级联删除、排除根清理、清理候选复核）、`tests/index_maint_scanning.rs`（扫描期间维护不写库、扫描结束后补上）；真实库副本上的量测 `tests/index_write_bench.rs`（`bench_scan_rescan_writes_on_real_db_copy`，`#[ignore]`）与 `tests/index_rescan_bench.rs`。整机对照用隔离实例量进程 I/O：真实库副本强制全量扫描，旧构建（24578f4）写 36.5 GB、340 秒，新构建写 1.7 GB（对应真实变更）约 70 秒；内容不变时再启动不触发全量扫描，每分钟写约 0.2 MB。空库第一次建索引（31,800 条）10 秒、写入约 30 MB（旧构建约 529 MB）。缩小根目录范围后的第一次全量扫描要删掉范围外的旧行：224 万行约 70 秒、写 9.2 GB（一次性，见 `known-issues.md` 第 19 条）。
@@ -467,7 +507,7 @@ impl Painter { pub fn set_show_process(&mut self, show: bool); }
 | R0 | 可编译的骨架：工程、全部模块桩、契约类型、冻结文件 | `cargo build`、`cargo test`、`cargo clippy` 全绿 |
 | 1 Sketch | Rust 版能完成核心动作：托盘常驻、两种热键唤出面板、窗口实时筛选与切换、Everything 文件结果打开/定位；读 Python 版同一份配置 | 隔离实例真机走通 9 条冒烟；`cargo test` 全绿 |
 | 2 Structure | 行为对等 P0：自建索引与监听、设置窗口、自启、全部 CLI、日志、启动失败可见、restart 竞态；`font_size`、`show_process` 生效；`autostart::RUN_VALUE` 统一为 `"oh-my-listary"`（与 `oml/autostart.py:11` 一致）。已知待解：CLI 请求确认；`locate → record_use` 与常驻实例之间的丢失更新（文件锁或交由主实例写入） | Python 版冒烟的 Rust 移植全部通过 |
-| 3 Detail | P1 体验（图标、两行、高亮、最近使用排序、UWP 名称、窗口过滤、IME 组字、右键菜单）与 P2/P3 质量；双击触发前用 `GetAsyncKeyState` 复核修饰键 | Oracle 门禁 + 用户试用 |
+| 3 Detail | P1 体验（图标、两行、高亮、最近使用排序、UWP 名称、窗口过滤、IME 组字、右键菜单）与 P2/P3 质量；双击触发前用 `GetAsyncKeyState` 复核修饰键 | Oracle 门禁 + 用户试用（已完成，`rust` = `b4813fc`，待终审与切换） |
 | 切换 | 合并 `rust` → `main`，本机直接覆盖安装 Rust 版（exe 放在现部署目录 `D:\Code\Projects\oh-my-listary`，Run 键改指 `omlw.exe`），Python 版一并归档，README 重写 | 用户确认 |
 
 已知问题（改造前就有的、Python 版也有同类做法的）单独记在 `docs/known-issues.md`，留给后续阶段一并修复；Pass 3 开工前先过一遍。
