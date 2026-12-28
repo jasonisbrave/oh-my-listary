@@ -642,3 +642,16 @@ fn timeout_fallback_does_not_activate_inactive_builtin_index() {
         "超时不得为了当次回退而永久启用自建索引"
     );
 }
+
+#[test]
+fn timeout_fallback_notice_mentions_incomplete_results_while_scanning() {
+    assert_eq!(
+        oml::filesearch::timeout_fallback_notice(false),
+        oml::filesearch::EVERYTHING_TIMEOUT_FALLBACK_NOTICE
+    );
+    assert_eq!(
+        oml::filesearch::timeout_fallback_notice(true),
+        oml::filesearch::EVERYTHING_TIMEOUT_FALLBACK_SCANNING_NOTICE
+    );
+    assert!(oml::filesearch::EVERYTHING_TIMEOUT_FALLBACK_SCANNING_NOTICE.contains("扫描中"));
+}

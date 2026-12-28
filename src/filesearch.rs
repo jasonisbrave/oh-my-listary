@@ -103,6 +103,9 @@ pub const EVERYTHING_TIMEOUT_RETRIED_STATUS: &str =
     "Everything 查询超时（已重试），请确认 Everything 正在运行";
 /// Everything 查询超时并重试一次后仍失败、本次回退到自建索引时的提示文案。
 pub const EVERYTHING_TIMEOUT_FALLBACK_NOTICE: &str = "Everything 查询超时，已改用自建索引";
+/// Everything 查询超时回退自建索引、且索引仍在扫描（结果可能不完整）时的提示文案。
+pub const EVERYTHING_TIMEOUT_FALLBACK_SCANNING_NOTICE: &str =
+    "Everything 查询超时，已改用自建索引（索引扫描中，结果可能不完整）";
 
 /// Everything 客户端接缝：供工作线程测试注入可控的可用性与搜索结果。
 #[doc(hidden)]
@@ -727,7 +730,8 @@ fn timeout_builtin_fallback(
     index_service: Option<&IndexService>,
 ) -> Option<FileResults> {
     let service = index_service?;
-    if !service.status().active {
+    let status = service.status();
+    if !status.active {
         return None;
     }
     if let Err(err) = service.ensure_ready() {
@@ -748,8 +752,18 @@ fn timeout_builtin_fallback(
         seq: request.seq,
         hits,
         backend: Some(Backend::Builtin),
-        status: EVERYTHING_TIMEOUT_FALLBACK_NOTICE.to_string(),
+        status: timeout_fallback_notice(status.scanning).to_string(),
     })
+}
+
+/// 超时回退自建索引时的提示文案；索引仍在扫描时结果可能不完整，需要一并说明。
+#[doc(hidden)]
+pub fn timeout_fallback_notice(scanning: bool) -> &'static str {
+    if scanning {
+        EVERYTHING_TIMEOUT_FALLBACK_SCANNING_NOTICE
+    } else {
+        EVERYTHING_TIMEOUT_FALLBACK_NOTICE
+    }
 }
 
 fn builtin_status_text(status: &crate::index_service::ServiceStatus) -> String {
