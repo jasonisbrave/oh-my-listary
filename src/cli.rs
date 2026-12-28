@@ -429,6 +429,29 @@ fn format_list_line(item: &WindowItem, score: i32) -> String {
     )
 }
 
+fn rank_for_cli<'a>(
+    query: &str,
+    items: &'a [WindowItem],
+    limit: usize,
+) -> Vec<(&'a WindowItem, crate::search::Scored)> {
+    if crate::search::normalize_text(query).is_empty() {
+        let recency = if config::Config::load().remember_recent {
+            config::load_state().recency
+        } else {
+            Default::default()
+        };
+        crate::search::rank_windows_with_recency(
+            query,
+            items,
+            limit,
+            &recency,
+            config::now_unix_ms(),
+        )
+    } else {
+        rank_windows(query, items, limit)
+    }
+}
+
 fn execute(
     command: Command,
     ops: &mut dyn CliOps,
@@ -439,7 +462,7 @@ fn execute(
     match command {
         Command::List { query, limit } => {
             let items = ops.collect_windows();
-            let ranked = rank_windows(&query, &items, limit);
+            let ranked = rank_for_cli(&query, &items, limit);
             if ranked.is_empty() {
                 let _ = writeln!(out, "no matching window");
                 return 1;
@@ -451,7 +474,7 @@ fn execute(
         }
         Command::Jump(query) => {
             let items = ops.collect_windows();
-            let ranked = rank_windows(&query, &items, 1);
+            let ranked = rank_for_cli(&query, &items, 1);
             let Some((item, _)) = ranked.first() else {
                 let _ = writeln!(err, "no matching window");
                 return 1;
@@ -464,7 +487,7 @@ fn execute(
         }
         Command::Locate(query) => {
             let items = ops.collect_windows();
-            let ranked = rank_windows(&query, &items, 1);
+            let ranked = rank_for_cli(&query, &items, 1);
             let Some((item, _)) = ranked.first() else {
                 let _ = writeln!(err, "no matching window");
                 return 1;

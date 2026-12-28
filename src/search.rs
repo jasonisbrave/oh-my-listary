@@ -1,6 +1,13 @@
 //! 窗口搜索与匹配打分（PALETTE lane 实现）。
 
+use std::cmp::Ordering;
+use std::collections::HashMap;
+
+use crate::config::RecencyEntry;
 use crate::win::window::WindowItem;
+
+/// 空查询时「最近使用」的有效窗口：30 天（毫秒）。
+pub const RECENT_ACTIVE_WINDOW_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 
 /// 搜索打分结果。
 ///
@@ -217,6 +224,48 @@ pub fn rank_windows<'a>(
     items: &'a [WindowItem],
     limit: usize,
 ) -> Vec<(&'a WindowItem, Scored)> {
+    rank_windows_with_recency(query, items, limit, &HashMap::new(), 0)
+}
+
+/// 过滤并排序窗口列表；空查询按最近使用记录排序，非空查询保持分数排序不变。
+///
+/// 空查询时：最近 30 天内使用过的应用（`last` 降序）排在前面；其余按 `count` 降序、
+/// 再标题小写升序。非空查询忽略 `recency`。
+pub fn rank_windows_with_recency<'a>(
+    query: &str,
+    items: &'a [WindowItem],
+    limit: usize,
+    recency: &HashMap<String, RecencyEntry>,
+    now_ms: u64,
+) -> Vec<(&'a WindowItem, Scored)> {
+    if normalize_text(query).is_empty() {
+        let mut ranked: Vec<(&WindowItem, Scored)> =
+            items.iter().map(|item| (item, Scored::default())).collect();
+        ranked.sort_by(|(a_item, _), (b_item, _)| {
+            let a = lookup_recency(recency, &a_item.exe_name);
+            let b = lookup_recency(recency, &b_item.exe_name);
+            let a_active = is_recently_active(a, now_ms);
+            let b_active = is_recently_active(b, now_ms);
+            b_active
+                .cmp(&a_active)
+                .then_with(|| {
+                    if a_active && b_active {
+                        b.last.cmp(&a.last)
+                    } else {
+                        Ordering::Equal
+                    }
+                })
+                .then_with(|| b.count.cmp(&a.count))
+                .then_with(|| {
+                    a_item
+                        .title
+                        .to_lowercase()
+                        .cmp(&b_item.title.to_lowercase())
+                })
+        });
+        ranked.truncate(limit);
+        return ranked;
+    }
     let mut ranked: Vec<(&WindowItem, Scored)> = items
         .iter()
         .filter_map(|item| score_window(query, item).map(|scored| (item, scored)))
@@ -231,4 +280,15 @@ pub fn rank_windows<'a>(
     });
     ranked.truncate(limit);
     ranked
+}
+
+fn lookup_recency(recency: &HashMap<String, RecencyEntry>, exe_name: &str) -> RecencyEntry {
+    recency
+        .get(&exe_name.to_lowercase())
+        .copied()
+        .unwrap_or_default()
+}
+
+fn is_recently_active(entry: RecencyEntry, now_ms: u64) -> bool {
+    entry.last > 0 && now_ms.saturating_sub(entry.last) <= RECENT_ACTIVE_WINDOW_MS
 }

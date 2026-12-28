@@ -20,6 +20,7 @@ pub mod indexer;
 pub mod launcher;
 pub mod logging;
 pub mod messages;
+pub mod recency;
 pub mod search;
 pub mod settings_form;
 pub mod single_instance;

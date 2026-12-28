@@ -650,7 +650,7 @@ pub fn normalize_recency_key(key: &str) -> Option<String> {
 }
 
 /// 超过上限时淘汰 `(last, count)` 最小的条目（并列时淘汰字典序更小的键）。
-fn cap_recency_entries(entries: &mut HashMap<String, RecencyEntry>) {
+pub(crate) fn cap_recency_entries(entries: &mut HashMap<String, RecencyEntry>) {
     if entries.len() <= MAX_RECENCY_ENTRIES {
         return;
     }

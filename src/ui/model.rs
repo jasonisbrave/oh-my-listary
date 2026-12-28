@@ -1,7 +1,7 @@
 //! 面板状态模型（PALETTE lane 实现）。
 
 use crate::filesearch::{Backend, ScoredFile};
-use crate::search::{Scored, rank_windows};
+use crate::search::{Scored, rank_windows, rank_windows_with_recency};
 use crate::win::window::WindowItem;
 
 /// 翻页移动的条目数。
@@ -51,12 +51,20 @@ impl PaletteModel {
 
         let mut entries: Vec<Entry> = Vec::new();
         if query.trim().is_empty() {
-            let mut sorted: Vec<&WindowItem> = windows.iter().collect();
-            sorted.sort_by_key(|a| a.title.to_lowercase());
-            entries.extend(sorted.into_iter().map(|item| Entry::Window {
-                item: item.clone(),
-                scored: Scored::default(),
-            }));
+            entries.extend(
+                rank_windows_with_recency(
+                    query,
+                    windows,
+                    windows.len(),
+                    &crate::recency::current(),
+                    crate::config::now_unix_ms(),
+                )
+                .into_iter()
+                .map(|(item, scored)| Entry::Window {
+                    item: item.clone(),
+                    scored,
+                }),
+            );
         } else {
             entries.extend(rank_windows(query, windows, windows.len()).into_iter().map(
                 |(item, scored)| Entry::Window {
