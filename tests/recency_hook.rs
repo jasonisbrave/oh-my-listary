@@ -20,7 +20,7 @@ fn foreground_hook_records_event() {
     // SAFETY: 本测试是独立进程中的唯一用例，结束前恢复环境变量。
     unsafe { env::set_var("OML_DATA_DIR", &root) };
 
-    let mut tracker = RecencyTracker::start();
+    let mut tracker = RecencyTracker::start().expect("启动跟踪器失败");
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut received = false;
     while Instant::now() < deadline {

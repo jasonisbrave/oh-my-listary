@@ -62,7 +62,7 @@ struct DisableOnDrop;
 
 impl Drop for DisableOnDrop {
     fn drop(&mut self) {
-        set_enabled(false);
+        let _ = set_enabled(false);
     }
 }
 
@@ -70,8 +70,8 @@ impl Drop for DisableOnDrop {
 fn panel_record_while_tracker_runs_is_persisted_by_flush() {
     let _data = TempDataDir::new("panel");
     let _cleanup = DisableOnDrop;
-    set_enabled(false);
-    set_enabled(true);
+    set_enabled(false).expect("停用失败");
+    set_enabled(true).expect("启用失败");
 
     // 面板记录路径：跟踪器运行时只更新内存表，不直接写盘。
     record_use("chrome.exe");
@@ -105,8 +105,8 @@ fn flush_merges_cli_disk_writes_instead_of_overwriting() {
     )
     .expect("写入初始 state 失败");
 
-    set_enabled(false);
-    set_enabled(true);
+    set_enabled(false).expect("停用失败");
+    set_enabled(true).expect("启用失败");
 
     // 第一次面板记录触发节流写回。
     record_use("panel.exe");
@@ -137,8 +137,8 @@ fn flush_merges_cli_disk_writes_instead_of_overwriting() {
 fn concurrent_disk_rmw_and_flush_200_rounds_do_not_lose_or_deadlock() {
     let _data = TempDataDir::new("concurrent");
     let _cleanup = DisableOnDrop;
-    set_enabled(false);
-    set_enabled(true);
+    set_enabled(false).expect("停用失败");
+    set_enabled(true).expect("启用失败");
 
     let disk = thread::spawn(|| {
         for _ in 0..200 {

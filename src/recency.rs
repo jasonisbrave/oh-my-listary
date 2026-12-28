@@ -207,10 +207,18 @@ fn lifecycle() -> &'static (Mutex<LifecycleState>, Condvar) {
 
 /// 运行中启用/停用最近使用跟踪器；重复调用幂等。
 ///
-/// `true` 时若未运行则启动；`false` 时若运行则停止并最终写回，随后清空内存表快照，
-/// 使 [`current`] 返回空表。启动/停止（含 join）均在锁外执行，并发调用通过条件变量
-/// 串行化，不会阻塞 [`current`]/[`tracker`]。
-pub fn set_enabled(enabled: bool) {
+/// `true` 时若未运行则启动，只有工作线程已安装钩子并进入消息循环（`ready` 成功）才视为
+/// 启用成功；失败时返回错误且生命周期保持未启用，可再次调用重试。`false` 时若运行则停止
+/// 并最终写回，随后清空内存表快照，使 [`current`] 返回空表。启动/停止（含 join）均在锁外
+/// 执行，并发调用通过条件变量串行化，不会阻塞 [`current`]/[`tracker`]。
+pub fn set_enabled(enabled: bool) -> Result<(), String> {
+    set_enabled_with(enabled, RecencyTracker::start)
+}
+
+fn set_enabled_with<F>(enabled: bool, start: F) -> Result<(), String>
+where
+    F: FnOnce() -> Result<RecencyTracker, String>,
+{
     let (lock, ready) = lifecycle();
     let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     while state.busy {
@@ -218,18 +226,45 @@ pub fn set_enabled(enabled: bool) {
             .wait(state)
             .unwrap_or_else(|poisoned| poisoned.into_inner());
     }
-    if state.enabled == enabled {
-        return;
+    if enabled {
+        if state.enabled && state.tracker.is_some() {
+            return Ok(());
+        }
+    } else if !state.enabled && state.tracker.is_none() {
+        return Ok(());
     }
     state.busy = true;
     if enabled {
         drop(state);
-        let tracker = RecencyTracker::start();
+        let started = start();
         let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.tracker = Some(tracker);
-        state.enabled = true;
-        state.busy = false;
-        ready.notify_all();
+        match started {
+            Ok(mut tracker) => {
+                if tracker.is_finished() {
+                    // 线程在就绪后立即退出：在锁外清理句柄，保持未启用状态并允许重试。
+                    drop(state);
+                    tracker.stop();
+                    let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    state.tracker = None;
+                    state.enabled = false;
+                    state.busy = false;
+                    ready.notify_all();
+                    return Err("最近使用跟踪线程在启动后立即退出".to_string());
+                }
+                state.tracker = Some(tracker);
+                state.enabled = true;
+                state.busy = false;
+                ready.notify_all();
+                Ok(())
+            }
+            Err(err) => {
+                state.tracker = None;
+                state.enabled = false;
+                state.busy = false;
+                ready.notify_all();
+                Err(err)
+            }
+        }
     } else {
         let mut tracker = state.tracker.take();
         state.enabled = false;
@@ -244,6 +279,7 @@ pub fn set_enabled(enabled: bool) {
         let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         state.busy = false;
         ready.notify_all();
+        Ok(())
     }
 }
 
@@ -257,51 +293,42 @@ pub struct RecencyTracker {
 impl RecencyTracker {
     /// 启动专用跟踪线程并安装 `EVENT_SYSTEM_FOREGROUND` 钩子。
     ///
-    /// 钩子安装失败只记录警告并返回不活跃的句柄，不会 panic。
-    pub fn start() -> Self {
+    /// 只有线程已安装钩子并进入消息循环后才返回 `Ok`；线程创建或钩子安装失败返回 `Err`，
+    /// 由调用方记录日志，不会 panic。
+    pub fn start() -> Result<Self, String> {
         let initial = config::load_state().recency;
         let table = Arc::new(Mutex::new(RecencyTable::new(initial)));
         let thread_table = Arc::clone(&table);
         let (ready_tx, ready_rx) = mpsc::channel::<Result<u32, String>>();
-        let join = match thread::Builder::new()
+        let join = thread::Builder::new()
             .name("oml-recency".to_string())
             .spawn(move || tracker_thread(thread_table, ready_tx))
-        {
-            Ok(handle) => handle,
-            Err(err) => {
-                crate::logging::warn(&format!("创建最近使用跟踪线程失败：{err}"));
-                return Self {
-                    table,
-                    thread_id: 0,
-                    join: None,
-                };
-            }
-        };
+            .map_err(|err| format!("创建最近使用跟踪线程失败：{err}"))?;
         match ready_rx.recv() {
-            Ok(Ok(thread_id)) => Self {
+            Ok(Ok(thread_id)) => Ok(Self {
                 table,
                 thread_id,
                 join: Some(join),
-            },
+            }),
             Ok(Err(err)) => {
-                crate::logging::warn(&format!("最近使用跟踪器启动失败：{err}"));
                 let _ = join.join();
-                Self {
-                    table,
-                    thread_id: 0,
-                    join: None,
-                }
+                Err(format!("最近使用跟踪器启动失败：{err}"))
             }
             Err(_) => {
-                crate::logging::warn("最近使用跟踪线程在就绪前退出");
                 let _ = join.join();
-                Self {
-                    table,
-                    thread_id: 0,
-                    join: None,
-                }
+                Err("最近使用跟踪线程在就绪前退出".to_string())
             }
         }
+    }
+
+    fn is_finished(&self) -> bool {
+        self.join.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+
+    /// 脱离工作线程句柄（由工作线程自身清理生命周期时使用），避免 `Drop` 时 join 当前线程。
+    fn detach_thread(&mut self) {
+        self.thread_id = 0;
+        self.join.take();
     }
 
     /// 停止跟踪线程并最终写回未持久化的记录；可重复调用。
@@ -393,7 +420,35 @@ fn tracker_thread(table: Arc<Mutex<RecencyTable>>, ready: mpsc::Sender<Result<u3
 
     // SAFETY: hook 由本线程安装且仍然有效。
     let _ = unsafe { UnhookWinEvent(hook) };
+    finalize_worker(&table);
     drop(table);
+}
+
+/// 工作线程退出时的清理：若它仍是当前活动跟踪器（意外退出），脱离并最终写回，
+/// 清空生命周期状态以便下一次 `set_enabled(true)` 重建；正常 `stop()` 路径下
+/// 生命周期已先取走句柄，这里只负责清空活跃表。
+fn finalize_worker(table: &Arc<Mutex<RecencyTable>>) {
+    let detached = {
+        let (lock, ready) = lifecycle();
+        let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state
+            .tracker
+            .as_ref()
+            .is_some_and(|tracker| Arc::ptr_eq(&tracker.table, table))
+        {
+            let mut tracker = state.tracker.take().expect("上面已确认 tracker 存在");
+            tracker.detach_thread();
+            state.enabled = false;
+            ready.notify_all();
+            Some(tracker)
+        } else {
+            None
+        }
+    };
+    match detached {
+        Some(mut tracker) => tracker.stop(),
+        None => clear_active_table(table),
+    }
 }
 
 fn process_exe_name(pid: u32) -> Option<String> {
@@ -518,7 +573,7 @@ mod tests {
 
     impl Drop for DisableOnDrop {
         fn drop(&mut self) {
-            set_enabled(false);
+            let _ = set_enabled(false);
         }
     }
 
@@ -606,20 +661,20 @@ mod tests {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let _env = TempEnv::new("idempotent");
         let _cleanup = DisableOnDrop;
-        set_enabled(false);
+        set_enabled(false).expect("停用失败");
         assert!(tracker().is_none());
         assert!(current().is_empty());
 
-        set_enabled(true);
+        set_enabled(true).expect("启用失败");
         let first = tracker().expect("启用后应存在跟踪器");
-        set_enabled(true);
+        set_enabled(true).expect("重复启用应成功");
         let second = tracker().expect("重复启用不应停止跟踪器");
         assert!(Arc::ptr_eq(&first, &second));
 
-        set_enabled(false);
+        set_enabled(false).expect("停用失败");
         assert!(tracker().is_none());
         assert!(current().is_empty());
-        set_enabled(false);
+        set_enabled(false).expect("重复停用应成功");
         assert!(tracker().is_none());
         assert!(current().is_empty());
     }
@@ -631,7 +686,7 @@ mod tests {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let _env = TempEnv::new("concurrent");
         let _cleanup = DisableOnDrop;
-        set_enabled(false);
+        set_enabled(false).expect("停用失败");
 
         let stop = Arc::new(AtomicBool::new(false));
         let readers: Vec<_> = (0..4)
@@ -646,15 +701,95 @@ mod tests {
             })
             .collect();
         for _ in 0..4 {
-            set_enabled(true);
+            set_enabled(true).expect("启用失败");
             thread::sleep(Duration::from_millis(5));
-            set_enabled(false);
+            set_enabled(false).expect("停用失败");
             assert!(current().is_empty());
         }
         stop.store(true, Ordering::Relaxed);
         for reader in readers {
             let _ = reader.join();
         }
+        assert!(tracker().is_none());
+        assert!(current().is_empty());
+    }
+
+    #[test]
+    fn set_enabled_failure_keeps_disabled_and_allows_retry() {
+        let _guard = ENABLE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _env = TempEnv::new("start-failure");
+        let _cleanup = DisableOnDrop;
+        let _ = set_enabled(false);
+
+        let err = set_enabled_with(true, || Err("注入钩子安装失败".to_string()))
+            .expect_err("注入启动失败应返回错误");
+        assert!(err.contains("注入钩子安装失败"));
+        assert!(tracker().is_none());
+        assert!(current().is_empty());
+        {
+            let (lock, _) = lifecycle();
+            let state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            assert!(!state.enabled);
+            assert!(state.tracker.is_none());
+            assert!(!state.busy);
+        }
+
+        set_enabled(true).expect("启动失败后再次启用应可重试成功");
+        assert!(tracker().is_some());
+        set_enabled(false).expect("停用失败");
+        assert!(tracker().is_none());
+        assert!(current().is_empty());
+    }
+
+    #[test]
+    fn unexpected_worker_exit_clears_state_and_allows_restart() {
+        let _guard = ENABLE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _env = TempEnv::new("worker-exit");
+        let _cleanup = DisableOnDrop;
+        let _ = set_enabled(false);
+
+        set_enabled(true).expect("启用失败");
+        let first = tracker().expect("启用后应存在跟踪器");
+        let thread_id = {
+            let (lock, _) = lifecycle();
+            let state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            state
+                .tracker
+                .as_ref()
+                .expect("生命周期中应保存跟踪器")
+                .thread_id
+        };
+        assert_ne!(thread_id, 0);
+        // SAFETY: thread_id 属于刚启动且已建立消息队列的工作线程。
+        unsafe { PostThreadMessageW(thread_id, WM_QUIT, WPARAM(0), LPARAM(0)) }
+            .expect("投递 WM_QUIT 失败");
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let cleared = tracker().is_none() && {
+                let (lock, _) = lifecycle();
+                let state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                !state.enabled && state.tracker.is_none()
+            };
+            if cleared {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "工作线程意外退出后未清理生命周期状态"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(current().is_empty());
+
+        set_enabled(true).expect("工作线程意外退出后应可重建");
+        let second = tracker().expect("重建后应存在跟踪器");
+        assert!(!Arc::ptr_eq(&first, &second));
+        set_enabled(false).expect("停用失败");
         assert!(tracker().is_none());
         assert!(current().is_empty());
     }
