@@ -327,6 +327,8 @@ struct State {
     activate_entered_test_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     /// 测试接缝：维护线程取走变更批之后、处理之前调用，用于确定性地模拟取批后换代或线程被分离。
     maintenance_batch_taken_test_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// 测试接缝：扫描最终回调确认扫描号之后、复核代次之前调用，用于确定性地拉长旧代次回调。
+    scan_finished_test_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     /// 完整扫描结束回调（应用层据此通知设置窗口刷新），由 [`IndexService::set_scan_finished_hook`] 设置。
     scan_finished_hook: Option<ScanFinishedHook>,
     /// 测试注入：全量扫描最大年龄；`None` 使用 [`FULL_SCAN_MAX_AGE`]。
@@ -611,6 +613,7 @@ impl IndexService {
             deactivate_test_hook: None,
             activate_entered_test_hook: None,
             maintenance_batch_taken_test_hook: None,
+            scan_finished_test_hook: None,
             scan_finished_hook: None,
             full_scan_max_age_for_test: None,
         };
@@ -720,6 +723,12 @@ impl IndexService {
     #[doc(hidden)]
     pub fn root_retry_requeues(&self) -> u64 {
         self.inner.lock_state().root_retry_requeues
+    }
+
+    /// 测试接缝：扫描最终回调确认扫描号之后、复核代次之前调用。
+    #[doc(hidden)]
+    pub fn set_scan_finished_test_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        self.inner.lock_state().scan_finished_test_hook = hook;
     }
 
     /// 测试接缝：维护线程取走变更批之后、处理之前调用。
@@ -2393,7 +2402,7 @@ fn flush_pending_changes(
 fn make_scan_progress_callback(
     inner: Arc<Inner>,
     handle: Arc<IndexHandle>,
-    _generation: u64,
+    generation: u64,
     rebuild: bool,
     scan_id: i64,
 ) -> ScanProgressCallback {
@@ -2405,26 +2414,42 @@ fn make_scan_progress_callback(
         if reported.swap(true, Ordering::SeqCst) {
             return;
         }
-        if let Err(err) = handle.index.set_scan_requested(false) {
-            crate::logging::warn(&format!("清除待补扫标记失败：{err}"));
+        let test_hook = inner.lock_state().scan_finished_test_hook.clone();
+        if let Some(test_hook) = test_hook {
+            test_hook();
         }
-        let errors = handle.index.stats().last_scan_errors;
-        let summary = ScanSummary {
-            finished_iso: local_iso_now(),
-            rebuild,
-            ok: true,
-            errors,
-            last_error: if errors > 0 {
-                Some(format!("{errors} 个目录无法读取"))
-            } else {
-                None
-            },
-        };
-        let hook = {
+        let (summary, hook) = {
             let mut state = inner.lock_state();
+            // 旧代次、已停用或正在停止：这次扫描的结果已不属于当前服务，不得清除
+            // 新代次写入的待补扫标记，也不得触发最终回调。
+            if state.generation != generation
+                || state.stopping
+                || !state.active
+                || !state
+                    .index
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(current, &handle))
+            {
+                return;
+            }
+            if let Err(err) = handle.index.set_scan_requested(false) {
+                crate::logging::warn(&format!("清除待补扫标记失败：{err}"));
+            }
+            let errors = handle.index.stats().last_scan_errors;
+            let summary = ScanSummary {
+                finished_iso: local_iso_now(),
+                rebuild,
+                ok: true,
+                errors,
+                last_error: if errors > 0 {
+                    Some(format!("{errors} 个目录无法读取"))
+                } else {
+                    None
+                },
+            };
             state.last_scan = Some(summary.clone());
             state.status_dirty = true;
-            state.scan_finished_hook.clone()
+            (summary, state.scan_finished_hook.clone())
         };
         if let Some(hook) = hook {
             hook(summary);
