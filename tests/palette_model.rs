@@ -16,6 +16,7 @@ fn window(hwnd: isize, title: &str) -> WindowItem {
         pid: 10,
         exe_path: r"C:\x\msedge.exe".to_string(),
         exe_name: "msedge.exe".to_string(),
+        aumid: None,
     }
 }
 

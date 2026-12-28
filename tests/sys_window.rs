@@ -59,3 +59,268 @@ fn foreground_hwnd_is_none_or_nonzero() {
         assert_ne!(hwnd, 0);
     }
 }
+
+mod uwp_tests {
+    use oml::win::msg::{register_class, wide};
+    use oml::win::window::collect_windows;
+    use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::System::Threading::{
+        OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+        QueryFullProcessImageNameW,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowExW, GetWindowThreadProcessId,
+        PostMessageW, WINDOW_EX_STYLE, WM_CLOSE, WNDCLASSEXW, WS_CHILD, WS_POPUP, WS_VISIBLE,
+    };
+    use windows::core::{PCWSTR, PWSTR, w};
+
+    unsafe extern "system" fn plain_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+
+    fn register_plain(name: &str) -> Vec<u16> {
+        let class_name = wide(name);
+        let class = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(plain_proc),
+            lpszClassName: PCWSTR(class_name.as_ptr()),
+            ..Default::default()
+        };
+        register_class(&class).expect("注册测试窗口类");
+        class_name
+    }
+
+    fn create_window(
+        class: &[u16],
+        title: &str,
+        style: windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE,
+        ex_style: WINDOW_EX_STYLE,
+        parent: Option<HWND>,
+    ) -> HWND {
+        let title = wide(title);
+        unsafe {
+            CreateWindowExW(
+                ex_style,
+                PCWSTR(class.as_ptr()),
+                PCWSTR(title.as_ptr()),
+                style,
+                0,
+                0,
+                200,
+                100,
+                parent,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("创建测试窗口")
+    }
+
+    #[test]
+    fn collect_windows_keeps_frame_hwnd_for_fake_uwp_window() {
+        let frame_class = register_plain("ApplicationFrameWindow");
+        let core_class = register_plain("Windows.UI.Core.CoreWindow");
+        let title = format!("oml-uwp-fixture-{}", std::process::id());
+        let frame = create_window(
+            &frame_class,
+            &title,
+            WS_POPUP | WS_VISIBLE,
+            WINDOW_EX_STYLE(0),
+            None,
+        );
+        let core = create_window(
+            &core_class,
+            "",
+            WS_CHILD | WS_VISIBLE,
+            WINDOW_EX_STYLE(0),
+            Some(frame),
+        );
+
+        let items = collect_windows(&[]);
+        let item = items
+            .iter()
+            .find(|item| item.hwnd == frame.0 as isize)
+            .expect("顶层宿主窗口应按原句柄保留在列表中");
+        assert_eq!(item.class_name, "ApplicationFrameWindow");
+        assert_eq!(item.title, title);
+        assert_eq!(
+            item.pid,
+            std::process::id(),
+            "应解析为 CoreWindow 子窗口的进程"
+        );
+        let current = std::env::current_exe().expect("当前测试进程路径");
+        let expected_name = current.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        assert!(item.exe_name.eq_ignore_ascii_case(expected_name));
+        assert_eq!(
+            item.exe_path.to_lowercase(),
+            current.to_string_lossy().to_lowercase()
+        );
+        assert!(item.aumid.is_none());
+        assert!(
+            items.iter().all(|i| i.hwnd != core.0 as isize),
+            "CoreWindow 子窗口不是顶层窗口，不应单独出现"
+        );
+
+        // SAFETY: 两个句柄都由本测试创建。
+        unsafe {
+            let _ = DestroyWindow(core);
+            let _ = DestroyWindow(frame);
+        }
+    }
+
+    fn probe_pid(raw: isize) -> u32 {
+        let mut pid = 0u32;
+        // SAFETY: `raw` 为枚举得到的窗口句柄，`pid` 可写。
+        unsafe {
+            GetWindowThreadProcessId(HWND(raw as *mut core::ffi::c_void), Some(&mut pid));
+        }
+        pid
+    }
+
+    fn probe_exe(pid: u32) -> String {
+        if pid == 0 {
+            return String::new();
+        }
+        // SAFETY: 标准 OpenProcess + 查询镜像路径流程。
+        unsafe {
+            let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+                return String::new();
+            };
+            let mut buf = vec![0u16; 1024];
+            let mut size = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(
+                h,
+                PROCESS_NAME_WIN32,
+                PWSTR(buf.as_mut_ptr()),
+                &mut size,
+            )
+            .is_ok();
+            let _ = CloseHandle(h);
+            if ok {
+                String::from_utf16_lossy(&buf[..size as usize])
+            } else {
+                String::new()
+            }
+        }
+    }
+
+    fn probe_core(frame: isize) -> Option<isize> {
+        // SAFETY: 只查询子窗口关系。
+        unsafe {
+            FindWindowExW(
+                Some(HWND(frame as *mut core::ffi::c_void)),
+                None,
+                w!("Windows.UI.Core.CoreWindow"),
+                PCWSTR::null(),
+            )
+        }
+        .ok()
+        .map(|h| h.0 as isize)
+        .filter(|h| *h != 0)
+    }
+
+    fn close_frame(raw: isize, real_pid: u32) {
+        // SAFETY: 对枚举到的顶层窗口发送关闭消息。
+        unsafe {
+            let _ = PostMessageW(
+                Some(HWND(raw as *mut core::ffi::c_void)),
+                WM_CLOSE,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            // SAFETY: 查询窗口是否仍存在。
+            let exists = unsafe {
+                windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(HWND(
+                    raw as *mut core::ffi::c_void,
+                )))
+            }
+            .as_bool();
+            if !exists {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        if real_pid != 0 && real_pid != std::process::id() {
+            let _ = std::process::Command::new("taskkill")
+                .args(["/PID", &real_pid.to_string(), "/F"])
+                .status();
+        }
+    }
+
+    #[test]
+    #[ignore = "真机 UWP 探测：会打开并关闭计算器与设置窗口"]
+    fn uwp_probe() {
+        let before: Vec<isize> = collect_windows(&[])
+            .into_iter()
+            .filter(|item| item.class_name == "ApplicationFrameWindow")
+            .map(|item| item.hwnd)
+            .collect();
+        for target in ["calculator:", "ms-settings:"] {
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "start", "", target])
+                .status();
+            println!("launch {target}: {status:?}");
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(25);
+        let mut frames;
+        loop {
+            frames = collect_windows(&[])
+                .into_iter()
+                .filter(|item| item.class_name == "ApplicationFrameWindow")
+                .collect::<Vec<_>>();
+            let fresh = frames
+                .iter()
+                .filter(|item| !before.contains(&item.hwnd))
+                .count();
+            if fresh >= 2 || std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        println!(
+            "== UWP probe (fresh frame count: {}) ==",
+            frames.iter().filter(|i| !before.contains(&i.hwnd)).count()
+        );
+        let mut fresh: Vec<_> = frames
+            .into_iter()
+            .filter(|item| !before.contains(&item.hwnd))
+            .collect();
+        for item in &fresh {
+            let host_pid = probe_pid(item.hwnd);
+            let core = probe_core(item.hwnd);
+            let real_pid = core.map(probe_pid).unwrap_or(0);
+            println!(
+                "class={} title={:?} frame_hwnd=0x{:X} host_pid={} host_exe={} core_hwnd={} real_pid={} real_exe={} item_pid={} item_exe_name={} aumid={:?}",
+                item.class_name,
+                item.title,
+                item.hwnd as usize,
+                host_pid,
+                probe_exe(host_pid),
+                core.map(|h| format!("0x{:X}", h as usize))
+                    .unwrap_or_else(|| "none".into()),
+                real_pid,
+                probe_exe(real_pid),
+                item.pid,
+                item.exe_name,
+                item.aumid,
+            );
+        }
+        if fresh.is_empty() {
+            println!("未观察到新的 ApplicationFrameWindow");
+        }
+        fresh.sort_by_key(|i| i.hwnd);
+        for item in &fresh {
+            let real_pid = probe_core(item.hwnd).map(probe_pid).unwrap_or(0);
+            close_frame(item.hwnd, real_pid);
+        }
+    }
+}

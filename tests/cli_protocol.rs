@@ -62,6 +62,7 @@ fn cli_window_item_for_ranking_is_plain_data() {
         pid: 2,
         exe_path: String::new(),
         exe_name: "Notepad.exe".to_string(),
+        aumid: None,
     };
     let scored = oml::search::score_window("note", &item).expect("应匹配");
     assert!(scored.score > 0);

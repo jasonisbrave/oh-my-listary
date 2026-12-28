@@ -3,11 +3,12 @@
 use std::ffi::c_void;
 use std::mem::size_of;
 
-use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, POINT};
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, POINT, WIN32_ERROR};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
 };
+use windows::Win32::Storage::Packaging::Appx::{GetApplicationUserModelId, GetPackageFamilyName};
 use windows::Win32::System::Threading::{
     AttachThreadInput, GetCurrentThreadId, OpenProcess, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
@@ -16,13 +17,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VK_F24, VK_MENU, keybd_event,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, EnumWindows, FLASHW_ALL, FLASHW_TIMERNOFG, FLASHWINFO, FlashWindowEx,
-    GW_OWNER, GWL_EXSTYLE, GetClassNameW, GetCursorPos, GetForegroundWindow, GetSystemMetrics,
-    GetWindow, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
-    IsIconic, IsWindowVisible, SM_CXSCREEN, SM_CYSCREEN, SW_RESTORE, SW_SHOW, SetForegroundWindow,
-    ShowWindow, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    BringWindowToTop, EnumWindows, FLASHW_ALL, FLASHW_TIMERNOFG, FLASHWINFO, FindWindowExW,
+    FlashWindowEx, GW_OWNER, GWL_EXSTYLE, GetClassNameW, GetCursorPos, GetForegroundWindow,
+    GetSystemMetrics, GetWindow, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, SM_CXSCREEN, SM_CYSCREEN, SW_RESTORE,
+    SW_SHOW, SetForegroundWindow, ShowWindow, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
-use windows::core::{BOOL, PWSTR};
+use windows::core::{BOOL, PCWSTR, PWSTR, w};
 
 use crate::win::geom::Rect;
 use crate::win::handle::OwnedHandle;
@@ -37,6 +38,8 @@ pub struct WindowItem {
     pub pid: u32,
     pub exe_path: String,
     pub exe_name: String,
+    /// UWP 应用的 AUMID（`包族名!AppId`），普通桌面窗口为空。
+    pub aumid: Option<String>,
 }
 
 /// 显示器工作区。
@@ -193,6 +196,104 @@ fn exe_name(path: &str) -> String {
     path.rsplit(['\\', '/']).next().unwrap_or("").to_string()
 }
 
+const APP_FRAME_HOST_EXE: &str = "ApplicationFrameHost.exe";
+const APP_FRAME_CLASS: &str = "ApplicationFrameWindow";
+
+/// 判断顶层窗口是否由 UWP 宿主（`ApplicationFrameHost.exe`）托管。
+fn is_uwp_host(class_name: &str, host_exe_name: &str) -> bool {
+    class_name == APP_FRAME_CLASS || host_exe_name.eq_ignore_ascii_case(APP_FRAME_HOST_EXE)
+}
+
+/// 查找 `ApplicationFrameWindow` 下的真实 `CoreWindow` 子窗口。
+///
+/// `FindWindowExW` 只查询父窗口的子窗口关系，不向其他线程发送窗口消息；仅对 UWP 宿主调用。
+fn core_window_hwnd(frame: isize) -> Option<isize> {
+    // SAFETY: `frame` 来自 `EnumWindows` 返回的顶层窗口；类名为静态 UTF-16 常量。
+    let child = unsafe {
+        FindWindowExW(
+            Some(to_hwnd(frame)),
+            None,
+            w!("Windows.UI.Core.CoreWindow"),
+            PCWSTR::null(),
+        )
+    }
+    .ok()?;
+    let raw = child.0 as isize;
+    (raw != 0).then_some(raw)
+}
+
+/// 查询进程的 AUMID 或包族名（字符串形式由 `full_aumid` 决定）。
+fn query_app_model_string(pid: u32, full_aumid: bool) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    // SAFETY: `OpenProcess` 只接收标量参数，失败返回 `Err`，成功返回拥有的进程句柄。
+    let raw_handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let handle = OwnedHandle::new(raw_handle.0 as isize).ok()?;
+    let process = HANDLE(handle.raw() as *mut c_void);
+    let query: unsafe fn(HANDLE, *mut u32, Option<PWSTR>) -> WIN32_ERROR = if full_aumid {
+        GetApplicationUserModelId
+    } else {
+        GetPackageFamilyName
+    };
+    let mut length = 0u32;
+    // SAFETY: 首次调用传空缓冲区以取得所需长度；`process` 是有效进程句柄。
+    let _ = unsafe { query(process, &mut length, None) };
+    if length == 0 {
+        return None;
+    }
+    let mut buf = vec![0u16; length as usize];
+    // SAFETY: `buf` 长度等于 API 返回的所需长度，`length` 是可写长度变量。
+    let status = unsafe { query(process, &mut length, Some(PWSTR(buf.as_mut_ptr()))) };
+    if status.0 != 0 {
+        return None;
+    }
+    let n = (length as usize).min(buf.len());
+    let text = String::from_utf16_lossy(&buf[..n]);
+    let text = text.trim_end_matches('\0');
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+/// 取进程的 AUMID（`包族名!AppId`）；取不到时退回包族名。
+fn process_aumid(pid: u32) -> Option<String> {
+    query_app_model_string(pid, true).or_else(|| query_app_model_string(pid, false))
+}
+
+struct UwpTarget {
+    pid: u32,
+    exe_path: String,
+    exe_name: String,
+    aumid: Option<String>,
+}
+
+/// 解析 UWP 宿主窗口的真实进程、exe 名与 AUMID。
+///
+/// 子窗口不存在（宿主未挂上 CoreWindow 或不是 UWP）时返回 `None`，调用方保持原样。
+fn resolve_uwp_host(frame: isize, class_name: &str, host_exe_name: &str) -> Option<UwpTarget> {
+    if !is_uwp_host(class_name, host_exe_name) {
+        return None;
+    }
+    let core = core_window_hwnd(frame)?;
+    let pid = window_pid(core);
+    if pid == 0 {
+        return None;
+    }
+    let exe_path = exe_path(pid);
+    let mut exe_name = exe_name(&exe_path);
+    let aumid = process_aumid(pid);
+    if exe_name.is_empty()
+        && let Some(id) = &aumid
+    {
+        exe_name = id.clone();
+    }
+    Some(UwpTarget {
+        pid,
+        exe_path,
+        exe_name,
+        aumid,
+    })
+}
+
 /// 枚举当前用户可切换的顶层窗口（按 Z 序，过滤不可见/工具窗口等）。
 pub fn collect_windows(exclude_pids: &[u32]) -> Vec<WindowItem> {
     let mut items = Vec::new();
@@ -216,9 +317,14 @@ pub fn collect_windows(exclude_pids: &[u32]) -> Vec<WindowItem> {
         if !is_candidate(visible, cloaked, &title, style, owner, pid, exclude_pids) {
             continue;
         }
-        let exe_path = exe_path(pid);
-        let exe_name = exe_name(&exe_path);
         let class_name = window_class(raw);
+        let host_exe_path = exe_path(pid);
+        let host_exe_name = exe_name(&host_exe_path);
+        let (pid, exe_path, exe_name, aumid) =
+            match resolve_uwp_host(raw, &class_name, &host_exe_name) {
+                Some(target) => (target.pid, target.exe_path, target.exe_name, target.aumid),
+                None => (pid, host_exe_path, host_exe_name, None),
+            };
         items.push(WindowItem {
             hwnd: raw,
             title,
@@ -226,6 +332,7 @@ pub fn collect_windows(exclude_pids: &[u32]) -> Vec<WindowItem> {
             pid,
             exe_path,
             exe_name,
+            aumid,
         });
     }
     items
@@ -363,4 +470,125 @@ pub fn monitor_at_mouse() -> MonitorArea {
     }
     area.dpi = crate::win::dpi::dpi_for_monitor(monitor.0 as isize);
     area
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::win::msg::{register_class, wide};
+    use windows::Win32::Foundation::{LRESULT, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSEXW,
+        WS_CHILD, WS_POPUP, WS_VISIBLE,
+    };
+
+    unsafe extern "system" fn plain_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        // SAFETY: 透传给默认窗口过程。
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+
+    fn register_plain(name: &str) -> Vec<u16> {
+        let class_name = wide(name);
+        let class = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(plain_proc),
+            lpszClassName: PCWSTR(class_name.as_ptr()),
+            ..Default::default()
+        };
+        register_class(&class).expect("注册测试窗口类");
+        class_name
+    }
+
+    fn create_window(
+        class: &[u16],
+        style: WINDOW_STYLE,
+        ex_style: WINDOW_EX_STYLE,
+        parent: Option<HWND>,
+    ) -> HWND {
+        let title = wide("oml-uwp-test");
+        // SAFETY: 类名与标题缓冲区在调用期间存活。
+        unsafe {
+            CreateWindowExW(
+                ex_style,
+                PCWSTR(class.as_ptr()),
+                PCWSTR(title.as_ptr()),
+                style,
+                0,
+                0,
+                200,
+                100,
+                parent,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("创建测试窗口")
+    }
+
+    #[test]
+    fn is_uwp_host_recognizes_class_or_exe() {
+        assert!(is_uwp_host(
+            "ApplicationFrameWindow",
+            "ApplicationFrameHost.exe"
+        ));
+        assert!(is_uwp_host("SomeOtherClass", "applicationframehost.exe"));
+        assert!(!is_uwp_host("Notepad", "notepad.exe"));
+    }
+
+    #[test]
+    fn resolve_uwp_host_uses_core_window_process() {
+        let frame_class = register_plain("ApplicationFrameWindow");
+        let core_class = register_plain("Windows.UI.Core.CoreWindow");
+        let frame = create_window(
+            &frame_class,
+            WS_POPUP | WS_VISIBLE,
+            WINDOW_EX_STYLE(0),
+            None,
+        );
+        let frame_raw = frame.0 as isize;
+
+        assert!(
+            resolve_uwp_host(frame_raw, "ApplicationFrameWindow", APP_FRAME_HOST_EXE).is_none(),
+            "没有 CoreWindow 子窗口时应保持原样"
+        );
+        let core = create_window(
+            &core_class,
+            WS_CHILD | WS_VISIBLE,
+            WINDOW_EX_STYLE(0),
+            Some(frame),
+        );
+        assert_eq!(core_window_hwnd(frame_raw), Some(core.0 as isize));
+
+        let target = resolve_uwp_host(frame_raw, "ApplicationFrameWindow", APP_FRAME_HOST_EXE)
+            .expect("挂上 CoreWindow 子窗口后应解析出真实进程");
+        assert_eq!(
+            target.pid,
+            std::process::id(),
+            "PID 应来自 CoreWindow 子窗口"
+        );
+        let current = std::env::current_exe().expect("当前测试进程路径");
+        let expected = exe_name(&current.to_string_lossy());
+        assert!(
+            target.exe_name.eq_ignore_ascii_case(&expected),
+            "exe 名应来自真实进程：{} vs {expected}",
+            target.exe_name
+        );
+        assert_eq!(
+            target.exe_path.to_lowercase(),
+            current.to_string_lossy().to_lowercase()
+        );
+        assert!(target.aumid.is_none(), "未打包测试进程不应有 AUMID");
+
+        // SAFETY: 两个句柄都由本测试创建。
+        unsafe {
+            let _ = DestroyWindow(core);
+            let _ = DestroyWindow(frame);
+        }
+    }
 }

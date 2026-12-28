@@ -11,6 +11,7 @@ fn edge_item_with_title(title: &str) -> WindowItem {
         pid: 123,
         exe_path: r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe".to_string(),
         exe_name: "msedge.exe".to_string(),
+        aumid: None,
     }
 }
 
@@ -26,6 +27,7 @@ fn plain_item() -> WindowItem {
         pid: 456,
         exe_path: r"C:\Windows\System32\notepad.exe".to_string(),
         exe_name: "notepad.exe".to_string(),
+        aumid: None,
     }
 }
 
@@ -37,6 +39,7 @@ fn wechat_item() -> WindowItem {
         pid: 789,
         exe_path: r"C:\Program Files\Tencent\WeChat\WeChat.exe".to_string(),
         exe_name: "WeChat.exe".to_string(),
+        aumid: None,
     }
 }
 
@@ -176,6 +179,7 @@ fn py_test_zero_width_in_exe_and_class() {
         pid: 1,
         exe_path: r"C:\x\msedge.exe".to_string(),
         exe_name: "ms\u{200b}edge.exe".to_string(),
+        aumid: None,
     };
     assert_eq!(score("msedge", &item), Some(1200));
     assert_eq!(score("chrome", &item), Some(1200));
