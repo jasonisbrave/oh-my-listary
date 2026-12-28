@@ -311,3 +311,60 @@ fn migration_v2_to_v3_vacuums_and_shrinks() {
         "迁移后 VACUUM 应回收空闲页：前 {size_before} 后 {size_after}"
     );
 }
+
+#[test]
+fn full_scan_reconciles_corrupted_counts() {
+    let temp = TempDir::new("counts");
+    let data_dir = temp.path.join("indexdata");
+    let root = temp.path.join("root");
+    write_file(&root.join("a.txt"), b"a");
+    write_file(&root.join("sub").join("b.txt"), b"b");
+    let roots = vec![path_string(&root)];
+
+    let index = FileIndex::open(&data_dir, Some(&roots), &[], &[]).expect("打开索引");
+    scan_full(&index);
+    let stats = index.stats();
+    assert_eq!((stats.entries, stats.dirs, stats.files), (3, 1, 2));
+    drop(index);
+
+    {
+        let conn = Connection::open(db_path(&data_dir)).expect("打开库改计数");
+        conn.execute("UPDATE meta SET value='999' WHERE key='count_entries'", [])
+            .expect("改 entries 计数");
+        conn.execute("UPDATE meta SET value='888' WHERE key='count_dirs'", [])
+            .expect("改 dirs 计数");
+        conn.execute("UPDATE meta SET value='777' WHERE key='count_files'", [])
+            .expect("改 files 计数");
+    }
+
+    let index = FileIndex::open(&data_dir, Some(&roots), &[], &[]).expect("重开索引");
+    let before_scan = index.stats();
+    assert_eq!(
+        (before_scan.entries, before_scan.dirs, before_scan.files),
+        (999, 888, 777),
+        "仅打开时不应 COUNT 核对"
+    );
+    // 维护路径不核对计数。
+    write_file(&root.join("c.txt"), b"c");
+    index.rescan_dir(&path_string(&root)).expect("维护重扫目录");
+    let after_maint = index.stats();
+    assert_ne!(
+        (after_maint.entries, after_maint.dirs, after_maint.files),
+        (4, 1, 3),
+        "维护路径不应执行全量计数对账"
+    );
+
+    scan_full(&index);
+    let after_scan = index.stats();
+    assert_eq!(
+        (after_scan.entries, after_scan.dirs, after_scan.files),
+        (4, 1, 3),
+        "完整扫描后应修正计数"
+    );
+    drop(index);
+
+    let conn = Connection::open(db_path(&data_dir)).expect("检查持久化计数");
+    assert_eq!(meta_value(&conn, "count_entries").as_deref(), Some("4"));
+    assert_eq!(meta_value(&conn, "count_dirs").as_deref(), Some("1"));
+    assert_eq!(meta_value(&conn, "count_files").as_deref(), Some("3"));
+}

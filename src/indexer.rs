@@ -3893,6 +3893,42 @@ fn finish_full_scan(
         state.last_scan_errors = failed_dirs.len() as i64;
         state.last_scan_iso = Some(finished.clone());
         state.completed_scan_id = scan_id;
+        // 完整扫描成功结束后用一次 COUNT 核对持久化计数（维护路径不做全表 COUNT）。
+        let actual = {
+            let conn = state.conn.as_ref().expect("连接已检查");
+            conn.query_row(
+                "SELECT (SELECT COUNT(*) FROM entries), \
+                 (SELECT COUNT(*) FROM entries WHERE is_dir != 0), \
+                 (SELECT COUNT(*) FROM entries WHERE is_dir = 0)",
+                [],
+                |row| {
+                    Ok(Counts {
+                        entries: row.get(0)?,
+                        dirs: row.get(1)?,
+                        files: row.get(2)?,
+                    })
+                },
+            )
+            .map_err(sqlite_error)?
+        };
+        if actual != state.counts {
+            {
+                let conn = state.conn.as_ref().expect("连接已检查");
+                let tx = conn.unchecked_transaction().map_err(sqlite_error)?;
+                write_counts_meta(&tx, &actual).map_err(sqlite_error)?;
+                tx.commit().map_err(sqlite_error)?;
+            }
+            crate::logging::info(&format!(
+                "索引计数对账修正：entries {}→{}，dirs {}→{}，files {}→{}",
+                state.counts.entries,
+                actual.entries,
+                state.counts.dirs,
+                actual.dirs,
+                state.counts.files,
+                actual.files
+            ));
+            state.counts = actual;
+        }
     }
     if deleted_count > 0 {
         crate::logging::info(&format!(
