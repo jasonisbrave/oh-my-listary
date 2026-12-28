@@ -329,6 +329,8 @@ struct State {
     maintenance_batch_taken_test_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     /// 测试接缝：扫描最终回调确认扫描号之后、复核代次之前调用，用于确定性地拉长旧代次回调。
     scan_finished_test_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// 测试接缝：`search` 返回结果之后、返回给调用方之前调用，用于模拟搜索期间服务被停用。
+    search_after_test_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     /// 完整扫描结束回调（应用层据此通知设置窗口刷新），由 [`IndexService::set_scan_finished_hook`] 设置。
     scan_finished_hook: Option<ScanFinishedHook>,
     /// 测试注入：全量扫描最大年龄；`None` 使用 [`FULL_SCAN_MAX_AGE`]。
@@ -614,6 +616,7 @@ impl IndexService {
             activate_entered_test_hook: None,
             maintenance_batch_taken_test_hook: None,
             scan_finished_test_hook: None,
+            search_after_test_hook: None,
             scan_finished_hook: None,
             full_scan_max_age_for_test: None,
         };
@@ -723,6 +726,12 @@ impl IndexService {
     #[doc(hidden)]
     pub fn root_retry_requeues(&self) -> u64 {
         self.inner.lock_state().root_retry_requeues
+    }
+
+    /// 测试接缝：`search` 返回结果之后、返回给调用方之前调用。
+    #[doc(hidden)]
+    pub fn set_search_after_test_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        self.inner.lock_state().search_after_test_hook = hook;
     }
 
     /// 测试接缝：扫描最终回调确认扫描号之后、复核代次之前调用。
@@ -1193,7 +1202,12 @@ impl IndexService {
                 return Vec::new();
             }
         }
-        handle.index.search(terms, limit)
+        let results = handle.index.search(terms, limit);
+        let hook = self.inner.lock_state().search_after_test_hook.clone();
+        if let Some(hook) = hook {
+            hook();
+        }
+        results
     }
 
     pub fn status(&self) -> ServiceStatus {
