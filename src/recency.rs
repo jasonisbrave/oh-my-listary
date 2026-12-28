@@ -81,10 +81,12 @@ impl PidCache {
     }
 }
 
-/// 最近使用记录的内存表，带脏标记与写回节流时间。
+/// 最近使用记录的内存表，带未落盘增量、脏标记与写回节流时间。
 #[derive(Debug, Clone)]
 pub struct RecencyTable {
     entries: HashMap<String, RecencyEntry>,
+    /// 自上次成功写回以来新增的增量；写回成功前不清零。
+    pending: HashMap<String, RecencyEntry>,
     dirty: bool,
     last_write: Option<Instant>,
 }
@@ -93,6 +95,7 @@ impl RecencyTable {
     pub fn new(entries: HashMap<String, RecencyEntry>) -> Self {
         Self {
             entries,
+            pending: HashMap::new(),
             dirty: false,
             last_write: None,
         }
@@ -103,16 +106,24 @@ impl RecencyTable {
         let Some(key) = config::normalize_recency_key(exe) else {
             return false;
         };
-        let entry = self.entries.entry(key).or_default();
+        let entry = self.entries.entry(key.clone()).or_default();
         entry.count = entry.count.saturating_add(1);
         entry.last = now_ms;
+        let pending = self.pending.entry(key).or_default();
+        pending.count = pending.count.saturating_add(1);
+        pending.last = now_ms;
         config::cap_recency_entries(&mut self.entries);
+        self.pending.retain(|key, _| self.entries.contains_key(key));
         self.dirty = true;
         true
     }
 
     pub fn snapshot(&self) -> HashMap<String, RecencyEntry> {
         self.entries.clone()
+    }
+
+    pub fn pending_snapshot(&self) -> HashMap<String, RecencyEntry> {
+        self.pending.clone()
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -127,16 +138,42 @@ impl RecencyTable {
                 .is_none_or(|last| now.saturating_duration_since(last) >= interval)
     }
 
-    /// 标记已尝试写回并记录时间；即使写回失败也按节流间隔等待下次重试。
+    /// 标记一次写回成功并记录时间（清除待写回增量）。
     pub fn mark_written(&mut self, now: Instant) {
         self.dirty = false;
+        self.pending.clear();
         self.last_write = Some(now);
     }
 
-    /// 取出待写回的快照并清除脏标记（停止跟踪器时使用）。
+    /// 取出本批待写回增量并标记为尝试写回（清除脏标记、记录节流时间）。
+    ///
+    /// 返回的增量在保存成功后才可丢弃；保存失败时必须用 [`Self::restore_pending_batch`]
+    /// 合并回表，期间新产生的记录留在 `pending` 中不会被覆盖。
+    pub fn take_pending_batch(&mut self, now: Instant) -> Option<HashMap<String, RecencyEntry>> {
+        if !self.dirty {
+            return None;
+        }
+        self.dirty = false;
+        self.last_write = Some(now);
+        let batch = std::mem::take(&mut self.pending);
+        if batch.is_empty() { None } else { Some(batch) }
+    }
+
+    /// 把保存失败的增量合并回 `pending`，并重新标记为脏以便下次节流写回或退出前重试。
+    pub fn restore_pending_batch(&mut self, batch: HashMap<String, RecencyEntry>) {
+        for (key, entry) in batch {
+            let pending = self.pending.entry(key).or_default();
+            pending.count = pending.count.saturating_add(entry.count);
+            pending.last = pending.last.max(entry.last);
+        }
+        self.dirty = true;
+    }
+
+    /// 取出待写回的完整快照并清除脏标记（旧接口，保留供兼容测试使用）。
     pub fn take_dirty_snapshot(&mut self) -> Option<HashMap<String, RecencyEntry>> {
         if self.dirty {
             self.dirty = false;
+            self.pending.clear();
             Some(self.snapshot())
         } else {
             None
@@ -188,52 +225,84 @@ pub fn current() -> HashMap<String, RecencyEntry> {
 
 /// 记录一次应用使用：跟踪器运行时只更新活动表（由跟踪器统一节流写回），
 /// 跟踪器未运行时才走磁盘读—改—写路径。
-pub fn record_use(exe: &str) {
+///
+/// 返回 `Err` 表示本次写入（或触发的节流写回）失败，增量仍保留在内存表中等待下次重试；
+/// 调用方应记录日志或向 CLI 用户提示。
+pub fn record_use(exe: &str) -> std::io::Result<()> {
     if let Some(table) = tracker() {
-        record_and_maybe_persist(&table, exe, config::now_unix_ms());
-    } else if let Err(err) = config::record_app_use(exe) {
-        crate::logging::warn(&format!("记录应用使用失败：{err}"));
+        record_and_maybe_persist(&table, exe, config::now_unix_ms())
+    } else {
+        config::record_app_use(exe)
     }
 }
 
-/// 立即把活动表中尚未写回的记录合并写回磁盘；无脏数据或跟踪器未运行时直接返回。
+/// 立即把活动表中尚未写回的增量合并写回磁盘；无脏数据或跟踪器未运行时直接返回。
+///
+/// 保存失败时把本批增量合并回内存表并重新标脏，返回错误供调用方重试或提示。
 pub fn flush_now() -> std::io::Result<()> {
+    flush_now_with(config::save_recency)
+}
+
+/// 同 [`flush_now`]，但由调用方注入保存函数（供测试注入失败，不引入全局钩子）。
+pub fn flush_now_with<F>(save: F) -> std::io::Result<()>
+where
+    F: FnOnce(&HashMap<String, RecencyEntry>) -> std::io::Result<()>,
+{
     let Some(table) = tracker() else {
         return Ok(());
     };
-    let snapshot = {
+    let batch = {
         let mut table = table
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !table.is_dirty() {
-            return Ok(());
-        }
-        table.mark_written(Instant::now());
-        table.snapshot()
+        table.take_pending_batch(Instant::now())
     };
-    config::save_recency(&snapshot)
+    let Some(batch) = batch else {
+        return Ok(());
+    };
+    match save(&batch) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            let mut table = table
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            table.restore_pending_batch(batch);
+            Err(err)
+        }
+    }
 }
 
-fn record_and_maybe_persist(table: &Arc<Mutex<RecencyTable>>, exe: &str, now_ms: u64) {
-    let snapshot = {
+fn record_and_maybe_persist(
+    table: &Arc<Mutex<RecencyTable>>,
+    exe: &str,
+    now_ms: u64,
+) -> std::io::Result<()> {
+    let batch = {
         let mut table = table
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if !table.record(exe, now_ms) {
-            return;
+            return Ok(());
         }
         let now = Instant::now();
         if table.is_due(now, WRITE_INTERVAL) {
-            table.mark_written(now);
-            Some(table.snapshot())
+            table.take_pending_batch(now)
         } else {
             None
         }
     };
-    if let Some(snapshot) = snapshot
-        && let Err(err) = config::save_recency(&snapshot)
-    {
-        crate::logging::warn(&format!("写回最近使用记录失败：{err}"));
+    let Some(batch) = batch else {
+        return Ok(());
+    };
+    match config::save_recency(&batch) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            let mut table = table
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            table.restore_pending_batch(batch);
+            Err(err)
+        }
     }
 }
 
@@ -296,7 +365,9 @@ where
                 if tracker.is_finished() {
                     // 线程在就绪后立即退出：在锁外清理句柄，保持未启用状态并允许重试。
                     drop(state);
-                    tracker.stop();
+                    if let Err(err) = tracker.stop() {
+                        crate::logging::warn(&format!("写回最近使用记录失败：{err}"));
+                    }
                     let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                     state.tracker = None;
                     state.enabled = false;
@@ -326,13 +397,14 @@ where
             clear_active_table(&tracker.table);
         }
         drop(state);
-        if let Some(tracker) = tracker.as_mut() {
-            tracker.stop();
-        }
+        let stop_result = tracker.as_mut().map(|tracker| tracker.stop());
         let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         state.busy = false;
         ready.notify_all();
-        Ok(())
+        match stop_result {
+            Some(Err(err)) => Err(format!("写回最近使用记录失败：{err}")),
+            _ => Ok(()),
+        }
     }
 }
 
@@ -384,8 +456,10 @@ impl RecencyTracker {
         self.join.take();
     }
 
-    /// 停止跟踪线程并最终写回未持久化的记录；可重复调用。
-    pub fn stop(&mut self) {
+    /// 停止跟踪线程并最终写回未持久化的增量；可重复调用。
+    ///
+    /// 最终写回失败时会把增量合并回内存表并返回错误，调用方可记录日志或提示。
+    pub fn stop(&mut self) -> std::io::Result<()> {
         if self.thread_id != 0 {
             // SAFETY: thread_id 由工作线程在建立消息队列后发布；线程仍存活时投递 WM_QUIT 有效。
             if let Err(err) =
@@ -398,25 +472,32 @@ impl RecencyTracker {
         if let Some(join) = self.join.take() {
             let _ = join.join();
         }
-        let snapshot = {
+        let result = {
             let mut table = self
                 .table
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            table.take_dirty_snapshot()
+            match table.take_pending_batch(Instant::now()) {
+                Some(batch) => match config::save_recency(&batch) {
+                    Ok(()) => Ok(()),
+                    Err(err) => {
+                        table.restore_pending_batch(batch);
+                        Err(err)
+                    }
+                },
+                None => Ok(()),
+            }
         };
-        if let Some(snapshot) = snapshot
-            && let Err(err) = config::save_recency(&snapshot)
-        {
-            crate::logging::warn(&format!("写回最近使用记录失败：{err}"));
-        }
         clear_active_table(&self.table);
+        result
     }
 }
 
 impl Drop for RecencyTracker {
     fn drop(&mut self) {
-        self.stop();
+        if let Err(err) = self.stop() {
+            crate::logging::warn(&format!("写回最近使用记录失败：{err}"));
+        }
     }
 }
 
@@ -499,7 +580,11 @@ fn finalize_worker(table: &Arc<Mutex<RecencyTable>>) {
         }
     };
     match detached {
-        Some(mut tracker) => tracker.stop(),
+        Some(mut tracker) => {
+            if let Err(err) = tracker.stop() {
+                crate::logging::warn(&format!("写回最近使用记录失败：{err}"));
+            }
+        }
         None => clear_active_table(table),
     }
 }
@@ -570,7 +655,9 @@ unsafe extern "system" fn foreground_event_proc(
         return;
     };
     let now_ms = config::now_unix_ms();
-    record_and_maybe_persist(&table, &exe, now_ms);
+    if let Err(err) = record_and_maybe_persist(&table, &exe, now_ms) {
+        crate::logging::warn(&format!("写回最近使用记录失败：{err}"));
+    }
 }
 
 /// 用于测试：把 `exe` 归一化后的键写入给定表（仅暴露必要常量与类型时避免死代码）。
@@ -670,6 +757,44 @@ mod tests {
         assert!(snapshot.contains_key("new.exe"));
         assert!(snapshot.contains_key("tie_high_count.exe"));
         assert!(!snapshot.contains_key("tie_low_count.exe"));
+    }
+
+    #[test]
+    fn pending_batch_tracks_increments_and_restores_on_failure() {
+        let mut table = RecencyTable::new(HashMap::new());
+        assert!(table.record("chrome.exe", 10));
+        assert!(table.record("chrome.exe", 20));
+        assert_eq!(
+            table.pending_snapshot().get("chrome.exe"),
+            Some(&entry(2, 20))
+        );
+
+        let now = Instant::now();
+        let batch = table.take_pending_batch(now).expect("应有待写回批次");
+        assert_eq!(batch.get("chrome.exe"), Some(&entry(2, 20)));
+        assert!(!table.is_dirty());
+
+        // 保存进行期间产生的新记录不进入旧批次。
+        assert!(table.record("chrome.exe", 30));
+        assert_eq!(
+            table.pending_snapshot().get("chrome.exe"),
+            Some(&entry(1, 30))
+        );
+
+        // 保存失败：旧批次合并回 pending，新记录不丢失。
+        table.restore_pending_batch(batch);
+        assert!(table.is_dirty());
+        assert_eq!(
+            table.pending_snapshot().get("chrome.exe"),
+            Some(&entry(3, 30))
+        );
+
+        let batch = table
+            .take_pending_batch(now)
+            .expect("重试应取出合并后的批次");
+        assert_eq!(batch.get("chrome.exe"), Some(&entry(3, 30)));
+        assert!(!table.is_dirty());
+        assert!(table.take_pending_batch(now).is_none());
     }
 
     #[test]

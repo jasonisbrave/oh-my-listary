@@ -635,10 +635,18 @@ fn acquire_state_file_lock(path: &Path, deadline: Instant) -> io::Result<Option<
     }
 }
 
+/// 锁超时错误：明确区别于写盘失败，调用方可据此重试或提示。
+fn state_lock_timeout_error(detail: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        format!("获取最近使用状态写入锁超时（{detail}）"),
+    )
+}
+
 /// 获取 `state.json` 的进程内串行锁与跨进程文件锁后执行写操作。
 ///
-/// 总等待超过 2 秒时放弃本次写入并记录警告，返回 `Ok(None)`。
-fn with_state_write_lock<T>(write: impl FnOnce() -> io::Result<T>) -> io::Result<Option<T>> {
+/// 总等待超过 2 秒时返回 `ErrorKind::TimedOut`，不会把未执行的写入当成成功。
+fn with_state_write_lock<T>(write: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
     let deadline = Instant::now() + STATE_WRITE_LOCK_TIMEOUT;
     let _guard = loop {
         match RECENCY_WRITE_LOCK.try_lock() {
@@ -646,20 +654,18 @@ fn with_state_write_lock<T>(write: impl FnOnce() -> io::Result<T>) -> io::Result
             Err(TryLockError::Poisoned(poisoned)) => break poisoned.into_inner(),
             Err(TryLockError::WouldBlock) => {
                 if Instant::now() >= deadline {
-                    crate::logging::warn("获取最近使用状态写入锁超时（进程内），放弃本次写入");
-                    return Ok(None);
+                    return Err(state_lock_timeout_error("进程内"));
                 }
                 std::thread::sleep(Duration::from_millis(2));
             }
         }
     };
     let Some(file_lock) = acquire_state_file_lock(&state_lock_path(), deadline)? else {
-        crate::logging::warn("获取 state.json.lock 超时（2 秒），放弃本次最近使用写入");
-        return Ok(None);
+        return Err(state_lock_timeout_error("跨进程 state.json.lock"));
     };
     let result = write();
     drop(file_lock);
-    result.map(Some)
+    result
 }
 
 /// 实例身份（互斥量名、窗口类名、窗口标题）。
@@ -887,7 +893,8 @@ pub fn load_state() -> AppState {
 
 /// 记录一次应用使用（按小写 exe 文件名）并原子写回 `state.json`，保留根对象中的未知键。
 ///
-/// 读—改—写全程持有跨进程锁 `state.json.lock`；2 秒内拿不到锁时放弃本次写入并记录警告。
+/// 读—改—写全程持有跨进程锁 `state.json.lock`；2 秒内拿不到锁时返回
+/// `ErrorKind::TimedOut`，由调用方决定重试或提示。
 /// `remember_recent` 为 `false` 时不写回，也不删除已有数据。
 pub fn record_app_use(exe: &str) -> io::Result<()> {
     if !Config::load().remember_recent {
@@ -896,7 +903,7 @@ pub fn record_app_use(exe: &str) -> io::Result<()> {
     let Some(exe) = normalize_recency_key(exe) else {
         return Ok(());
     };
-    let _ = with_state_write_lock(|| {
+    with_state_write_lock(|| {
         let target = state_path();
         let mut root = read_json_object(&target);
         let mut entries = parse_recency_map(root.get("recency"));
@@ -925,27 +932,27 @@ fn normalize_recency_entries(
     normalized
 }
 
-/// 把给定记录表原子写回 `state.json`，保留根对象中的未知键。
+/// 把本写者自上次成功写回以来尚未落盘的增量原子写入 `state.json`，保留根对象中的未知键。
 ///
-/// 写回前在跨进程锁内重新读取磁盘上的 `state.json`，把磁盘 `recency` 与内存表按键合并
-/// （键取并集，`count`、`last` 各取较大值），因此 CLI 等其它进程期间写入的新键和计数会被保留，
-/// 而不是被内存快照整体覆盖。同一键在同一周期内两边各加一次时，取较大值会少算一次增量，
-/// 这是为避免双写者冲突而接受的取舍。
+/// `pending` 中每个 `count` 是待叠加到磁盘的增量，而不是累计快照：写回前在跨进程锁内
+/// 重新读取磁盘上的 `state.json`，对每个键执行 `disk.count + pending.count`（新键从 0 开始），
+/// `last` 取较大值。因此 CLI 等其它进程期间写入的同键计数会累加而不会被覆盖或少算；
+/// 调用方只有在本函数返回 `Ok` 后才能丢弃对应增量。
 ///
-/// 2 秒内拿不到 `state.json.lock` 时放弃本次写入并记录警告；
+/// 2 秒内拿不到 `state.json.lock` 时返回 `ErrorKind::TimedOut`；
 /// `remember_recent` 为 `false` 时不写回，也不删除已有数据。
-pub fn save_recency(entries: &HashMap<String, RecencyEntry>) -> io::Result<()> {
+pub fn save_recency(pending: &HashMap<String, RecencyEntry>) -> io::Result<()> {
     if !Config::load().remember_recent {
         return Ok(());
     }
-    let incoming = normalize_recency_entries(entries);
-    let _ = with_state_write_lock(|| {
+    let incoming = normalize_recency_entries(pending);
+    with_state_write_lock(|| {
         let target = state_path();
         let mut root = read_json_object(&target);
         let mut merged = parse_recency_map(root.get("recency"));
         for (key, entry) in incoming {
             let disk = merged.entry(key).or_default();
-            disk.count = disk.count.max(entry.count);
+            disk.count = disk.count.saturating_add(entry.count);
             disk.last = disk.last.max(entry.last);
         }
         cap_recency_entries(&mut merged);
