@@ -98,6 +98,12 @@ pub trait FileSearch: Send {
     fn search(&self, query: &str, max_results: usize) -> Vec<FileHit>;
 }
 
+/// Everything 查询超时并重试一次后仍失败、且没有可用自建索引时的状态文案。
+pub const EVERYTHING_TIMEOUT_RETRIED_STATUS: &str =
+    "Everything 查询超时（已重试），请确认 Everything 正在运行";
+/// Everything 查询超时并重试一次后仍失败、本次回退到自建索引时的提示文案。
+pub const EVERYTHING_TIMEOUT_FALLBACK_NOTICE: &str = "Everything 查询超时，已改用自建索引";
+
 /// Everything 客户端接缝：供工作线程测试注入可控的可用性与搜索结果。
 #[doc(hidden)]
 pub trait EverythingOps: Send {
@@ -109,6 +115,11 @@ pub trait EverythingOps: Send {
 
     /// 执行 Everything 查询，失败返回错误文本。
     fn search(&self, query: &str, max_results: u32) -> Result<Vec<FileHit>, String>;
+
+    /// 超时后重试一次（使用放宽后的超时阈值）；默认复用 `search`。
+    fn retry_search(&self, query: &str, max_results: u32) -> Result<Vec<FileHit>, String> {
+        self.search(query, max_results)
+    }
 }
 
 impl EverythingOps for EverythingClient {
@@ -121,7 +132,23 @@ impl EverythingOps for EverythingClient {
     }
 
     fn search(&self, query: &str, max_results: u32) -> Result<Vec<FileHit>, String> {
-        EverythingClient::search(self, query, max_results).map_err(|err| err.to_string())
+        EverythingClient::search_once(
+            self,
+            query,
+            max_results,
+            crate::everything::SEARCH_TIMEOUT_MS,
+        )
+        .map_err(|err| err.to_string())
+    }
+
+    fn retry_search(&self, query: &str, max_results: u32) -> Result<Vec<FileHit>, String> {
+        EverythingClient::search_once(
+            self,
+            query,
+            max_results,
+            crate::everything::SEARCH_RETRY_TIMEOUT_MS,
+        )
+        .map_err(|err| err.to_string())
     }
 }
 
@@ -581,7 +608,14 @@ fn execute(
             }
             let candidate_limit = request.max_results.saturating_mul(4).max(64);
             let candidate_limit = u32::try_from(candidate_limit).unwrap_or(u32::MAX);
-            let (results, everything_ok) = match client.search(&request.query, candidate_limit) {
+            let search_result = match client.search(&request.query, candidate_limit) {
+                Err(err) if is_everything_timeout(&err) => {
+                    crate::logging::warn(&format!("Everything 查询超时，重试一次：{err}"));
+                    client.retry_search(&request.query, candidate_limit)
+                }
+                other => other,
+            };
+            let (results, everything_ok) = match search_result {
                 Ok(candidates) => {
                     let hits = rank_file_hits(&request.query, &candidates, request.max_results);
                     (
@@ -596,15 +630,32 @@ fn execute(
                 }
                 Err(err) => {
                     crate::logging::error(&format!("文件搜索失败：{err}"));
-                    (
-                        FileResults {
-                            seq: request.seq,
-                            hits: Vec::new(),
-                            backend: Some(Backend::Everything),
-                            status: err,
-                        },
-                        false,
-                    )
+                    if is_everything_timeout(&err)
+                        && let Some(results) =
+                            timeout_builtin_fallback(request, &terms, index_service)
+                    {
+                        (results, false)
+                    } else if is_everything_timeout(&err) {
+                        (
+                            FileResults {
+                                seq: request.seq,
+                                hits: Vec::new(),
+                                backend: Some(Backend::Everything),
+                                status: EVERYTHING_TIMEOUT_RETRIED_STATUS.to_string(),
+                            },
+                            false,
+                        )
+                    } else {
+                        (
+                            FileResults {
+                                seq: request.seq,
+                                hits: Vec::new(),
+                                backend: Some(Backend::Everything),
+                                status: err,
+                            },
+                            false,
+                        )
+                    }
                 }
             };
             ExecuteOutcome {
@@ -663,6 +714,42 @@ fn execute(
             }
         }
     }
+}
+
+fn is_everything_timeout(err: &str) -> bool {
+    err == crate::everything::TIMEOUT_ERROR_MESSAGE
+}
+
+/// 超时重试仍失败后的当次回退：只在自建索引已启用时使用，不激活、不改变模式。
+fn timeout_builtin_fallback(
+    request: &Request,
+    terms: &[String],
+    index_service: Option<&IndexService>,
+) -> Option<FileResults> {
+    let service = index_service?;
+    if !service.status().active {
+        return None;
+    }
+    if let Err(err) = service.ensure_ready() {
+        crate::logging::error(&format!("启用文件索引失败：{err}"));
+        return None;
+    }
+    let candidates = if terms.is_empty() {
+        Vec::new()
+    } else {
+        service.search(terms, request.max_results)
+    };
+    let hits = if candidates.is_empty() {
+        Vec::new()
+    } else {
+        rank_file_hits(&request.query, &candidates, request.max_results)
+    };
+    Some(FileResults {
+        seq: request.seq,
+        hits,
+        backend: Some(Backend::Builtin),
+        status: EVERYTHING_TIMEOUT_FALLBACK_NOTICE.to_string(),
+    })
 }
 
 fn builtin_status_text(status: &crate::index_service::ServiceStatus) -> String {

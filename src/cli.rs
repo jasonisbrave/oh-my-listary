@@ -3,6 +3,7 @@
 //! 子命令、输出文案与退出码与 Python 版 `oml/main.py:650-852` 一致。
 //! 所有有副作用的操作都经过 [`CliOps`]，测试可注入假实现并通过 `out`/`err` 捕获输出。
 
+use std::fs;
 use std::io::Write;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
@@ -16,6 +17,7 @@ use windows::core::PCWSTR;
 use crate::autostart::{RUN_KEY, RUN_VALUE};
 use crate::config;
 use crate::filesearch::FileHit;
+use crate::index_service::{ScanSummary, ServiceStatus};
 use crate::messages::{ControlAction, WM_CONTROL};
 use crate::search::rank_windows;
 use crate::single_instance::InstanceLock;
@@ -173,15 +175,59 @@ impl CliOps for RealCliOps {
 
     fn index_status_line(&mut self) -> Option<String> {
         let config = config::Config::load();
-        let configured = crate::app::builtin_index_configured(&config);
-        let mode = crate::app::normalize_file_search_mode(&config.file_search.mode).to_string();
-        let available = mode == "auto"
-            && configured
-            && crate::everything::EverythingClient::new().is_available();
-        Some(crate::app::index_status_text_for(
-            &mode, configured, available, None,
-        ))
+        Some(index_status_output_for(&config::data_dir(), &config))
     }
+}
+
+/// 生成 `status` 命令的索引状态输出（多行）。
+///
+/// 优先读取数据目录下的 `index-status.json`；文件缺失或解析失败时回退到按模式与
+/// Everything 可用性推断的结果，并标注缓存状态不可用。
+#[doc(hidden)]
+pub fn index_status_output_for(data_dir: &Path, config: &config::Config) -> String {
+    let configured = crate::app::builtin_index_configured(config);
+    let mode = crate::app::normalize_file_search_mode(&config.file_search.mode).to_string();
+    let available =
+        mode == "auto" && configured && crate::everything::EverythingClient::new().is_available();
+    let status = fs::read_to_string(ServiceStatus::status_file_path(data_dir))
+        .ok()
+        .and_then(|text| ServiceStatus::from_json(&text));
+    let Some(status) = status else {
+        let inferred = crate::app::index_status_text_for(&mode, configured, available, None);
+        return format!("（缓存状态不可用，以下为推断）\n{inferred}");
+    };
+    let index_line = if status.scanning && configured {
+        "自建索引扫描中".to_string()
+    } else {
+        crate::app::index_status_text_for(&mode, configured, available, Some(&status))
+    };
+    let mut lines = vec![index_line, watcher_status_line(&status)];
+    if let Some(scan) = &status.last_scan {
+        lines.push(last_scan_status_line(scan));
+    }
+    lines.join("\n")
+}
+
+fn watcher_status_line(status: &ServiceStatus) -> String {
+    if status.watch_degraded {
+        "目录监听：已暂停".to_string()
+    } else if !status.watcher_failed_roots.is_empty() {
+        format!(
+            "目录监听：{} 个目录监听启动失败",
+            status.watcher_failed_roots.len()
+        )
+    } else {
+        "目录监听：正常".to_string()
+    }
+}
+
+fn last_scan_status_line(scan: &ScanSummary) -> String {
+    format!(
+        "上次扫描：{} {}，{} 个错误",
+        scan.finished_iso,
+        if scan.ok { "成功" } else { "失败" },
+        scan.errors
+    )
 }
 
 /// 向当前实例的控制窗口投递控制动作；找不到窗口或投递失败返回 `false`。
