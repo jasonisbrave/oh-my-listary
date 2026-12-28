@@ -15,6 +15,9 @@ pub const WM_APP_FILE_RESULT: u32 = WM_APP + 11;
 pub const WM_APP_HOTKEY: u32 = WM_APP + 12;
 /// Everything 探测结果：wParam 1 = 可用，0 = 不可用。仅本进程内部使用。
 pub const WM_APP_PROBE_RESULT: u32 = WM_APP + 13;
+/// 一次完整扫描（全量 / 重建 / 强制补偿）结束：由索引服务扫描线程经 `PostMessage` 投递，无参数。
+/// 仅本进程内部使用（`WM_APP + 14` 已被 `win::msg::WM_APP_INDEX_SWITCHED` 占用）。
+pub const WM_APP_SCAN_FINISHED: u32 = WM_APP + 15;
 /// 控制窗口标题（控制窗口类名为 `omlTrayWindow`）。
 pub const CONTROL_TITLE: &str = "oh-my-listary-tray";
 
@@ -97,12 +100,14 @@ mod tests {
             WM_APP_FILE_RESULT,
             WM_APP_HOTKEY,
             WM_APP_PROBE_RESULT,
+            WM_APP_SCAN_FINISHED,
         ];
         assert_eq!(WM_CONTROL, WM_APP + 1);
         assert_eq!(WM_APP_TRAY, WM_APP + 2);
         assert_eq!(WM_APP_FILE_RESULT, WM_APP + 11);
         assert_eq!(WM_APP_HOTKEY, WM_APP + 12);
         assert_eq!(WM_APP_PROBE_RESULT, WM_APP + 13);
+        assert_eq!(WM_APP_SCAN_FINISHED, WM_APP + 15);
         assert_eq!(CONTROL_TITLE, "oh-my-listary-tray");
         for (i, a) in ids.iter().enumerate() {
             assert!(*a >= WM_APP);
