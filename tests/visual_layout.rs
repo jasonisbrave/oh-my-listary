@@ -56,6 +56,60 @@ fn theme_metrics(theme: &Theme) -> [i32; 13] {
     ]
 }
 
+/// 真机几何验证：真实面板窗口在 96 / 144 / 192 DPI 下的行矩形与主题行高一致。
+#[test]
+#[ignore = "真机窗口几何验证：需要交互式桌面；cargo test --test visual_layout -- --ignored --nocapture"]
+fn real_window_geometry_96_144_192() {
+    use std::sync::Arc;
+
+    use oml::config::Config;
+    use oml::filesearch::FileSearchWorker;
+    use oml::ui::Palette;
+
+    let config = Config::default();
+    let mut palette =
+        Palette::new(0, &config, Arc::new(FileSearchWorker::new(0))).expect("创建真实面板窗口");
+    for dpi in [96_u32, 144, 192] {
+        palette.apply_settings_at_dpi(&config, Arc::new(FileSearchWorker::new(0)), dpi);
+        palette.debug_set_entries(vec![window(0), window(2), file(1), file(3)]);
+        let theme = theme_for(&config.theme, dpi, config.font_size);
+        let mut previous_bottom = i32::MIN;
+        let mut row_left = None;
+        for index in 0..4 {
+            let rect = palette.debug_row_rect(index).expect("条目行矩形");
+            assert_eq!(
+                rect.height(),
+                theme.entry_row_height(),
+                "dpi={dpi} row={index}"
+            );
+            match row_left {
+                None => row_left = Some(rect.left),
+                Some(left) => assert_eq!(rect.left, left, "dpi={dpi} row={index} 左边界不一致"),
+            }
+            if index > 0 {
+                if index == 2 {
+                    // 窗口组与文件组之间有分组标题行。
+                    assert!(
+                        rect.top > previous_bottom,
+                        "dpi={dpi} row={index} 缺少分组标题间距"
+                    );
+                } else {
+                    assert_eq!(
+                        rect.top, previous_bottom,
+                        "dpi={dpi} row={index} 未紧邻上一行"
+                    );
+                }
+            }
+            previous_bottom = rect.bottom;
+        }
+        println!(
+            "dpi={dpi} row_height={} four_rows_bottom={previous_bottom}",
+            theme.entry_row_height()
+        );
+    }
+    palette.destroy();
+}
+
 #[test]
 fn empty_query_has_chinese_prompt_and_one_row() {
     let theme = Theme::default();

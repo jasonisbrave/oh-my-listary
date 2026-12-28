@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 use std::ffi::c_void;
+use std::sync::Arc;
 
 use windows::Win32::Foundation::{COLORREF, HWND, RECT, SIZE};
 use windows::Win32::Graphics::Gdi::{
@@ -11,17 +12,18 @@ use windows::Win32::Graphics::Gdi::{
     GetTextMetricsW, HDC, HGDIOBJ, IntersectClipRect, PAINTSTRUCT, RestoreDC, SRCCOPY, SaveDC,
     SelectObject, SetBkMode, SetTextColor, TEXTMETRICW, TRANSPARENT,
 };
-use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+use windows::Win32::UI::WindowsAndMessaging::{DI_NORMAL, DrawIconEx, GetClientRect, HICON};
 use windows::core::PCWSTR;
 
 use crate::search::{normalize_text, normalized_char_indices};
 use crate::ui::layout::{
-    Layout, RowKind, entry_has_second_line, entry_primary_text_rect, entry_secondary_text_rect,
-    entry_text_rect, layout_with_process,
+    Layout, RowKind, entry_has_second_line, entry_icon_rect, entry_primary_text_rect,
+    entry_secondary_text_rect, entry_text_rect, layout_with_process,
 };
 use crate::ui::model::{Entry, PaletteModel};
 use crate::ui::theme::Theme;
 use crate::win::geom::Rect;
+use crate::win::icon::{self, IconCache};
 
 #[derive(Debug)]
 struct OffscreenBuffer {
@@ -49,24 +51,36 @@ impl Drop for OffscreenBuffer {
 }
 
 /// 面板绘制器。缓存兼容 DC 与随客户区尺寸调整的离屏位图。
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Painter {
     dpi: u32,
     buffer: Option<OffscreenBuffer>,
     show_process: bool,
+    icons: Arc<IconCache>,
 }
 
 impl Painter {
     pub fn new(dpi: u32) -> Self {
+        let dpi = dpi.max(1);
         Self {
-            dpi: dpi.max(1),
+            dpi,
             buffer: None,
             show_process: false,
+            icons: Arc::new(IconCache::new(dpi)),
         }
     }
 
     pub fn set_show_process(&mut self, show: bool) {
         self.show_process = show;
+    }
+
+    /// 与面板共享同一份图标缓存（由状态层负责后台预热与 DPI 失效）。
+    pub fn set_icons(&mut self, icons: Arc<IconCache>) {
+        self.icons = icons;
+    }
+
+    pub fn icons(&self) -> Arc<IconCache> {
+        Arc::clone(&self.icons)
     }
 
     /// WM_PAINT 入口：BeginPaint/EndPaint 成对发生，实际场景先画进离屏位图。
@@ -118,7 +132,15 @@ impl Painter {
         let Some(buffer) = self.buffer.as_ref() else {
             return;
         };
-        draw_scene(buffer.hdc, width, height, model, theme, self.show_process);
+        draw_scene(
+            buffer.hdc,
+            width,
+            height,
+            model,
+            theme,
+            self.show_process,
+            &self.icons,
+        );
         // SAFETY: 两个 DC 在调用期间均有效，源位图尺寸与复制区域一致。
         let _ = unsafe { BitBlt(target, 0, 0, width, height, Some(buffer.hdc), 0, 0, SRCCOPY) };
     }
@@ -205,6 +227,7 @@ fn draw_scene(
     model: &PaletteModel,
     theme: &Theme,
     show_process: bool,
+    icons: &IconCache,
 ) {
     let panel = layout_with_process(width, height, model, theme, show_process);
     let full = Rect {
@@ -268,6 +291,7 @@ fn draw_scene(
                             model.selected == *index,
                             theme,
                             show_process,
+                            icons,
                         );
                     }
                 }
@@ -328,10 +352,12 @@ fn draw_entry(
     selected: bool,
     theme: &Theme,
     show_process: bool,
+    icons: &IconCache,
 ) {
     if selected {
         fill_rect(hdc, rect, theme.selected_bg_brush());
     }
+    draw_entry_icon(hdc, entry_icon_rect(rect, theme), &entry.icon_key(), icons);
     let base_color = if selected {
         theme.selected_text_color()
     } else {
@@ -422,6 +448,33 @@ fn draw_entry(
             hit_color,
         );
     }
+}
+
+/// 绘制条目图标；缓存未命中或负缓存时画 `IDI_APPLICATION` 占位，绝不在此同步提取。
+fn draw_entry_icon(hdc: HDC, rect: Rect, key: &str, icons: &IconCache) {
+    if rect.width() <= 0 || rect.height() <= 0 {
+        return;
+    }
+    icons.with_cached(key, |cached| {
+        let raw = cached.unwrap_or_else(icon::generic_application_icon);
+        if raw == 0 {
+            return;
+        }
+        // SAFETY: raw 为有效图标句柄（缓存持有的自有图标或系统共享图标），hdc 有效；只读绘制。
+        let _ = unsafe {
+            DrawIconEx(
+                hdc,
+                rect.left,
+                rect.top,
+                HICON(raw as *mut c_void),
+                rect.width(),
+                rect.height(),
+                0,
+                None,
+                DI_NORMAL,
+            )
+        };
+    });
 }
 
 fn draw_status(hdc: HDC, rect: Rect, model: &PaletteModel, theme: &Theme) {

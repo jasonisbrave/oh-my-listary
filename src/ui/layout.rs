@@ -271,11 +271,28 @@ pub fn row_rect(layout: &Layout, entry_index: usize) -> Option<Rect> {
     })
 }
 
-/// 条目文本区域（左右各留 `text_padding`）。
+/// 条目图标矩形：逻辑 16px 按 DPI 缩放，在行内垂直居中。
+pub fn entry_icon_rect(row: Rect, theme: &Theme) -> Rect {
+    let size = theme.icon_size().max(0);
+    let left = row.left.saturating_add(theme.text_padding());
+    let right = left.saturating_add(size).min(row.right);
+    let top = row
+        .top
+        .saturating_add(row.height().saturating_sub(size).max(0) / 2);
+    let bottom = top.saturating_add(size).min(row.bottom);
+    Rect {
+        left,
+        top,
+        right,
+        bottom,
+    }
+}
+
+/// 条目文本区域（图标之后，右侧留 `text_padding`）。
 pub fn entry_text_rect(row: Rect, theme: &Theme) -> Rect {
-    let padding = theme.text_padding();
-    let left = row.left.saturating_add(padding).min(row.right);
-    let right = row.right.saturating_sub(padding).max(left);
+    let icon = entry_icon_rect(row, theme);
+    let left = icon.right.saturating_add(theme.icon_gap()).min(row.right);
+    let right = row.right.saturating_sub(theme.text_padding()).max(left);
     Rect {
         left,
         top: row.top,

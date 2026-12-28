@@ -48,6 +48,7 @@ use crate::launcher;
 use crate::logging;
 use crate::win::geom::Rect;
 use crate::win::handle::OwnedMenu;
+use crate::win::icon::IconCache;
 use crate::win::msg::{self, StateCell};
 use crate::win::{dpi, window};
 
@@ -216,6 +217,8 @@ struct PaletteState {
     model: PaletteModel,
     theme: Theme,
     painter: Painter,
+    /// 与绘制器共享的图标缓存；列表变化与 DPI 变化时后台预热。
+    icons: Arc<IconCache>,
     layout: Layout,
     dpi: u32,
     visible: bool,
@@ -357,6 +360,10 @@ fn install_theme(
     let mut new_painter = Painter::new(dpi);
     new_painter.set_show_process(show_process);
     let (edit_hwnd, font, old_theme, old_painter) = cell.with(|state| {
+        if state.dpi != dpi {
+            state.icons.set_dpi(dpi);
+        }
+        new_painter.set_icons(Arc::clone(&state.icons));
         let old_theme = std::mem::replace(&mut state.theme, new_theme);
         let old_painter = std::mem::replace(&mut state.painter, new_painter);
         state.dpi = dpi;
@@ -450,7 +457,26 @@ fn reveal_and_layout(cell: &StateCell<PaletteState>) {
     if changed {
         relayout(cell);
     }
+    prewarm_icons(cell);
     invalidate_cell(cell);
+}
+
+/// 把当前列表条目的图标键交给后台线程预热；未命中由绘制画占位，不阻塞。
+fn prewarm_icons(cell: &StateCell<PaletteState>) {
+    let Some((hwnd, icons, keys)) = cell.try_with(|state| {
+        let mut keys = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for entry in &state.model.entries {
+            let key = entry.icon_key();
+            if seen.insert(key.clone()) {
+                keys.push(key);
+            }
+        }
+        (state.hwnd, Arc::clone(&state.icons), keys)
+    }) else {
+        return;
+    };
+    icons.prewarm_async(hwnd, keys);
 }
 
 fn ensure_foreground(cell: &StateCell<PaletteState>) {
@@ -1340,6 +1366,8 @@ impl Palette {
         let theme = theme::theme_for(&config.theme, dpi, config.font_size);
         let mut painter = Painter::new(dpi);
         painter.set_show_process(config.show_process);
+        let icons = Arc::new(IconCache::new(dpi));
+        painter.set_icons(Arc::clone(&icons));
         let model = PaletteModel {
             status: STATUS_HINT.to_string(),
             ..PaletteModel::default()
@@ -1396,6 +1424,7 @@ impl Palette {
             model,
             theme,
             painter,
+            icons,
             layout: Layout::default(),
             dpi,
             visible: false,
@@ -1542,6 +1571,7 @@ impl Palette {
         });
         // SAFETY: 显示本面板窗口；不销毁窗口。
         let _ = unsafe { ShowWindow(msg::hwnd(hwnd), SW_SHOW) };
+        prewarm_icons(&cell);
         set_focus_edit(&cell);
         ensure_foreground(&cell);
     }
@@ -1642,6 +1672,7 @@ impl Palette {
             }
             reveal_and_layout(&cell);
         } else {
+            prewarm_icons(&cell);
             invalidate_cell(&cell);
         }
     }
@@ -1796,6 +1827,7 @@ impl Palette {
                 )
             };
             relayout(&cell);
+            prewarm_icons(&cell);
         }
     }
 
