@@ -497,7 +497,7 @@ fn probe_pass2_contracts() {
     let _: fn(&serde_json::Value, &serde_json::Value) -> serde_json::Value = merge_settings;
     let _: [(&str, i64, i64); 4] = RANGES;
     let _: [(&str, &str); 4] = LABELS;
-    let _: [&str; 3] = BOOL_FIELDS;
+    let _: [&str; 4] = BOOL_FIELDS;
     let _: &str = FILE_SEARCH_MODE_LABEL;
     let _: &str = FILE_SEARCH_MAX_LABEL;
     let _: [(&str, &str); 3] = BUILTIN_LIST_LABELS;
@@ -540,7 +540,7 @@ fn probe_pass2_contracts() {
     const _: () = assert!(RANGES[1].1 == 400 && RANGES[1].2 == 1600);
     const _: () = assert!(RANGES[2].1 == 8 && RANGES[2].2 == 32);
     const _: () = assert!(RANGES[3].1 == 3 && RANGES[3].2 == 50);
-    const _: () = assert!(BOOL_FIELDS.len() == 3);
+    const _: () = assert!(BOOL_FIELDS.len() == 4);
     const _: () = assert!(BUILTIN_LIST_LABELS.len() == 3);
     const _: () = assert!(BUILTIN_RAW_KEYS.len() == 3);
     const _: () = assert!(WM_APP_PROBE_RESULT == WM_APP + 13);

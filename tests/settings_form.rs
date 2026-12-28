@@ -5,7 +5,7 @@ fn raw() -> Value {
     json!({
         "hotkey": "ctrl+k", "double_ctrl_ms": "250", "width": "600",
         "font_size": "14", "max_results": "12", "double_ctrl": true,
-        "show_process": true, "topmost": false
+        "show_process": true, "topmost": false, "remember_recent": true
     })
 }
 
@@ -26,8 +26,16 @@ fn py_test_valid_input_maps_to_patch() {
         out,
         json!({"hotkey": "ctrl+k", "double_ctrl_ms": 250, "width": 600,
         "font_size": 14, "max_results": 12, "double_ctrl": true,
-        "show_process": true, "topmost": false})
+        "show_process": true, "topmost": false, "remember_recent": true})
     );
+}
+
+#[test]
+fn remember_recent_maps_to_boolean_patch() {
+    let enabled = validate_settings_input(&changed(json!({}))).unwrap();
+    assert_eq!(enabled.get("remember_recent"), Some(&Value::Bool(true)));
+    let disabled = validate_settings_input(&changed(json!({"remember_recent": false}))).unwrap();
+    assert_eq!(disabled.get("remember_recent"), Some(&Value::Bool(false)));
 }
 
 #[test]

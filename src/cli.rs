@@ -56,8 +56,8 @@ pub trait CliOps {
     fn flash_window(&mut self, hwnd: isize) -> bool;
     /// 在资源管理器中选中可执行文件。
     fn reveal_in_explorer(&mut self, path: &str) -> bool;
-    /// 记录一次使用频次。
-    fn record_use(&mut self, key: &str);
+    /// 记录一次应用使用（按 exe 文件名）。
+    fn record_app_use(&mut self, exe: &str);
     /// 开机自启命令（用于 install 输出）。
     fn autostart_command(&mut self) -> String;
     /// 开启/关闭自启；关闭时返回是否删除了已存在的值。
@@ -141,8 +141,8 @@ impl CliOps for RealCliOps {
         reveal_in_explorer(path)
     }
 
-    fn record_use(&mut self, key: &str) {
-        let _ = config::record_use(key);
+    fn record_app_use(&mut self, exe: &str) {
+        let _ = config::record_app_use(exe);
     }
 
     fn autostart_command(&mut self) -> String {
@@ -457,7 +457,7 @@ fn execute(
                 return 1;
             };
             let ok = ops.force_foreground(item.hwnd);
-            ops.record_use(&format!("{}|{}", item.exe_name, item.title));
+            ops.record_app_use(&item.exe_name);
             let state = if ok { "ok" } else { "requested" };
             let _ = writeln!(out, "jumped to: {} (foreground={state})", item.title);
             0
@@ -473,7 +473,7 @@ fn execute(
             if !item.exe_path.is_empty() {
                 ops.reveal_in_explorer(&item.exe_path);
             }
-            ops.record_use(&format!("{}|{}", item.exe_name, item.title));
+            ops.record_app_use(&item.exe_name);
             let _ = writeln!(out, "located: {}  exe={}", item.title, item.exe_path);
             0
         }

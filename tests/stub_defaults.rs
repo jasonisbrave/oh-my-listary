@@ -182,7 +182,10 @@ fn pass2_contract_constants_match_python() {
             ("max_results", "最多结果数"),
         ]
     );
-    assert_eq!(BOOL_FIELDS, ["double_ctrl", "show_process", "topmost"]);
+    assert_eq!(
+        BOOL_FIELDS,
+        ["double_ctrl", "show_process", "topmost", "remember_recent"]
+    );
     assert_eq!(FILE_SEARCH_MODE_LABEL, "文件搜索模式");
     assert_eq!(FILE_SEARCH_MAX_LABEL, "文件搜索最多显示条数");
     assert_eq!(

@@ -54,7 +54,7 @@ fn hooks() -> (SettingsHooks, Arc<Recorder>) {
 fn config() -> Config {
     Config::from_json_value(&json!({
         "hotkey": "ctrl+k", "double_ctrl": true, "double_ctrl_ms": 250,
-        "topmost": false, "show_process": true, "width": 760,
+        "topmost": false, "show_process": true, "remember_recent": false, "width": 760,
         "font_size": 15, "theme": "dark", "max_results": 40,
         "file_search": {"mode": "auto", "max_results": 12, "builtin": {
             "roots": ["D:\\Docs", "D:\\Code"],
@@ -159,6 +159,7 @@ fn hidden_window_creates_all_controls_and_prefills_config() {
         settings::IDC_DOUBLE_CTRL,
         settings::IDC_DOUBLE_CTRL_MS,
         settings::IDC_TOPMOST,
+        settings::IDC_REMEMBER_RECENT,
         settings::IDC_SHOW_PROCESS,
         settings::IDC_WIDTH,
         settings::IDC_FONT_SIZE,
@@ -197,6 +198,7 @@ fn hidden_window_creates_all_controls_and_prefills_config() {
     );
     assert!(checked(&dialog, settings::IDC_DOUBLE_CTRL));
     assert!(!checked(&dialog, settings::IDC_TOPMOST));
+    assert!(!checked(&dialog, settings::IDC_REMEMBER_RECENT));
     assert!(checked(&dialog, settings::IDC_SHOW_PROCESS));
     assert_eq!(selected(&dialog, settings::IDC_THEME), 0);
     assert_eq!(selected(&dialog, settings::IDC_FILE_MODE), 0);
@@ -337,6 +339,7 @@ const TAB_ORDER_EXPECTED: &[i32] = &[
     settings::IDC_MAX_RESULTS,
     settings::IDC_SHOW_PROCESS,
     settings::IDC_TOPMOST,
+    settings::IDC_REMEMBER_RECENT,
     settings::IDC_FILE_MODE,
     settings::IDC_FILE_MAX_RESULTS,
     settings::IDC_BUILTIN_ROOTS,
@@ -696,4 +699,18 @@ mod visual {
     fn settings_dark_96_errors() {
         snapshot("settings_dark_96_errors", 96, true);
     }
+}
+
+#[test]
+fn remember_recent_checkbox_round_trips() {
+    let (hooks, recorder) = hooks();
+    let dialog =
+        settings::SettingsDialog::open_with_visibility(0, &config(), hooks, false).unwrap();
+    assert!(!checked(&dialog, settings::IDC_REMEMBER_RECENT));
+    set_check(&dialog, settings::IDC_REMEMBER_RECENT, true);
+    click(&dialog, settings::IDC_SAVE);
+    assert!(!dialog.is_open());
+    let saves = recorder.saves.lock().unwrap();
+    assert_eq!(saves.len(), 1);
+    assert!(saves[0].remember_recent);
 }
