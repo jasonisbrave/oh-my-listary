@@ -170,10 +170,15 @@ fn decode_utf16_lenient(raw: &[u8]) -> String {
     text
 }
 
+/// 单批精确条目路径的上限；与目录批大小独立，保证 50_000 条积压可在数轮内排空。
+pub const ENTRY_BATCH_SIZE: usize = 2000;
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ChangeBatch {
     pub dirs: Vec<String>,
     pub subtrees: Vec<String>,
+    /// `add` 记录的精确文件/目录路径（未分类），由服务层按磁盘 stat 决定增量同步或回退目录重扫。
+    pub entries: Vec<String>,
     /// 发生溢出的根目录（按首次出现顺序去重）。
     pub overflow_roots: Vec<String>,
     /// 溢出来源未知（如队列满）：调用方应视为全部根目录溢出。
@@ -229,6 +234,7 @@ impl OrderedSet {
 struct Pending {
     dirs: OrderedSet,
     subtrees: OrderedSet,
+    entries: OrderedSet,
     overflow_roots: OrderedSet,
     overflow_all: bool,
 }
@@ -264,6 +270,7 @@ impl ChangeCoalescer {
             pending: Mutex::new(Pending {
                 dirs: OrderedSet::default(),
                 subtrees: OrderedSet::default(),
+                entries: OrderedSet::default(),
                 overflow_roots: OrderedSet::default(),
                 overflow_all: false,
             }),
@@ -276,7 +283,7 @@ impl ChangeCoalescer {
 
     pub fn pending_count(&self) -> usize {
         let pending = lock(&self.pending);
-        pending.dirs.len() + pending.subtrees.len()
+        pending.dirs.len() + pending.subtrees.len() + pending.entries.len()
     }
 
     /// 记录一次溢出，并只丢弃位于 `root` 之下的待处理项。`root` 是发生溢出的根目录。
@@ -286,6 +293,7 @@ impl ChangeCoalescer {
         pending.overflow_roots.insert(root.clone());
         pending.dirs.retain(|path| !is_under_root(&root, path));
         pending.subtrees.retain(|path| !is_under_root(&root, path));
+        pending.entries.retain(|path| !is_under_root(&root, path));
     }
 
     pub fn add(&self, path: &str) {
@@ -298,21 +306,18 @@ impl ChangeCoalescer {
         {
             return;
         }
-        let parent = parent_dir(&absolute);
         let mut pending = lock(&self.pending);
         // `overflow_all` 表示所有根的待处理变化都会被整轮重扫覆盖，可安全丢弃新事件；
         // 单根溢出只覆盖该根，其它根的新事件必须保留到下一批，避免丢失更新。
         if pending.overflow_all {
             return;
         }
-        if let Some(parent) = parent {
-            pending.dirs.insert(parent);
-        }
-        pending.subtrees.insert(absolute);
-        if pending.dirs.len() + pending.subtrees.len() > self.max_pending {
+        pending.entries.insert(absolute);
+        if pending.dirs.len() + pending.subtrees.len() + pending.entries.len() > self.max_pending {
             pending.overflow_all = true;
             pending.dirs.clear();
             pending.subtrees.clear();
+            pending.entries.clear();
         }
     }
 
@@ -332,10 +337,11 @@ impl ChangeCoalescer {
             return;
         }
         pending.subtrees.insert(absolute);
-        if pending.dirs.len() + pending.subtrees.len() > self.max_pending {
+        if pending.dirs.len() + pending.subtrees.len() + pending.entries.len() > self.max_pending {
             pending.overflow_all = true;
             pending.dirs.clear();
             pending.subtrees.clear();
+            pending.entries.clear();
         }
     }
 
@@ -355,10 +361,11 @@ impl ChangeCoalescer {
             return;
         }
         pending.dirs.insert(absolute);
-        if pending.dirs.len() + pending.subtrees.len() > self.max_pending {
+        if pending.dirs.len() + pending.subtrees.len() + pending.entries.len() > self.max_pending {
             pending.overflow_all = true;
             pending.dirs.clear();
             pending.subtrees.clear();
+            pending.entries.clear();
         }
     }
 
@@ -369,10 +376,11 @@ impl ChangeCoalescer {
             let overflow_roots = pending.overflow_roots.drain_all();
             let overflow_all = pending.overflow_all;
             pending.overflow_all = false;
-            // 保留溢出后新登记的 dirs / subtrees，留给下一批处理。
+            // 保留溢出后新登记的 dirs / subtrees / entries，留给下一批处理。
             return ChangeBatch {
                 dirs: Vec::new(),
                 subtrees: Vec::new(),
+                entries: Vec::new(),
                 overflow_roots,
                 overflow_all,
             };
@@ -391,9 +399,17 @@ impl ChangeCoalescer {
                 None => break,
             }
         }
+        let mut entries = Vec::new();
+        while entries.len() < ENTRY_BATCH_SIZE {
+            match pending.entries.take_front() {
+                Some(entry) => entries.push(entry),
+                None => break,
+            }
+        }
         ChangeBatch {
             dirs,
             subtrees,
+            entries,
             overflow_roots: Vec::new(),
             overflow_all: false,
         }
@@ -934,17 +950,6 @@ fn is_under_root(root: &str, path: &str) -> bool {
         return false;
     };
     rest.is_empty() || rest.starts_with('\\')
-}
-
-fn parent_dir(absolute: &str) -> Option<String> {
-    let path = Path::new(absolute);
-    match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => {
-            Some(parent.to_string_lossy().into_owned())
-        }
-        _ if path.has_root() => Some(absolute.to_string()),
-        _ => None,
-    }
 }
 
 fn create_watch_event() -> Result<OwnedHandle, String> {
