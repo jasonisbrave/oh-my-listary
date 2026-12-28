@@ -147,11 +147,21 @@ fn throttle_defers_second_change_until_interval_expires() {
         wait_until(INDEX_WAIT, || { contains_name(&service, "hot-first.txt") }),
         "第一次变更应立即进入索引"
     );
+    assert!(
+        wait_until(INDEX_WAIT, || service.rescan_count_for_test() >= 1),
+        "第一次变更应完成一次重扫"
+    );
+    let after_first = service.rescan_count_for_test();
 
     // 紧接着在同一目录再建一个文件；期间不再产生其他变更通知。
     fs::write(dir.join("hot-second.txt"), "x").expect("写第二个文件");
     let observed = Instant::now();
     while observed.elapsed() < ABSENT_WINDOW {
+        assert_eq!(
+            service.rescan_count_for_test(),
+            after_first,
+            "间隔未到期时被延后的重扫不应执行"
+        );
         assert!(
             !contains_name(&service, "hot-second.txt"),
             "间隔未到期时第二次变更不应被重扫进索引"
@@ -161,6 +171,11 @@ fn throttle_defers_second_change_until_interval_expires() {
     assert!(
         wait_until(INDEX_WAIT, || { contains_name(&service, "hot-second.txt") }),
         "延后项到期后应自动补扫并可搜到"
+    );
+    assert_eq!(
+        service.rescan_count_for_test(),
+        after_first + 1,
+        "被延后的那次重扫在间隔到期后恰好执行一次"
     );
     assert_eq!(service.status().errors, 0);
     service.shutdown();
