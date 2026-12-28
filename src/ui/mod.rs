@@ -3,6 +3,7 @@
 use std::cell::Cell;
 use std::ffi::c_void;
 use std::mem::size_of;
+use std::sync::atomic::{AtomicI8, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -19,6 +20,9 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::Input::Ime::{
+    GCS_COMPSTR, ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, SetFocus, VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_NEXT, VK_PRIOR,
     VK_RETURN, VK_UP,
@@ -998,6 +1002,32 @@ enum EditKeyAction {
     Escape,
 }
 
+/// 测试辅助：强制组字状态（-1 未设置，0 非组字，1 组字中）。
+/// 不放进 `PaletteState`，避免在状态已被借用的重入路径上多计一次重入丢弃。
+static IME_COMPOSING_OVERRIDE: AtomicI8 = AtomicI8::new(-1);
+
+/// 输入框当前是否存在未提交的输入法组字串。
+///
+/// 组字期间 Enter 确认候选、方向键选候选、Esc 取消组字都属于输入法，
+/// 不能同时触发面板的跳转、选择或关闭动作。
+fn ime_composing(edit_hwnd: HWND) -> bool {
+    match IME_COMPOSING_OVERRIDE.load(Ordering::Relaxed) {
+        1 => return true,
+        0 => return false,
+        _ => {}
+    }
+    // SAFETY: `edit_hwnd` 是本线程输入框句柄；没有输入法上下文时返回空句柄。
+    let context = unsafe { ImmGetContext(edit_hwnd) };
+    if context.0.is_null() {
+        return false;
+    }
+    // SAFETY: `context` 有效且由 ImmGetContext 返回；传空缓冲区只查询组字串字节数。
+    let bytes = unsafe { ImmGetCompositionStringW(context, GCS_COMPSTR, None, 0) };
+    // SAFETY: 与成功的 ImmGetContext 成对释放。
+    let _ = unsafe { ImmReleaseContext(edit_hwnd, context) };
+    bytes > 0
+}
+
 fn handle_edit_subclass(
     cell: &StateCell<PaletteState>,
     hwnd: HWND,
@@ -1007,6 +1037,10 @@ fn handle_edit_subclass(
 ) -> isize {
     match msg {
         WM_KEYDOWN => {
+            if ime_composing(hwnd) {
+                // 组字期间的按键属于输入法，原样交回 EDIT，不触发面板动作。
+                return forward_def_subclass(hwnd, msg, wparam, lparam);
+            }
             let vk = wparam.0 as u16;
             let ctrl = if vk == VK_RETURN.0 {
                 // SAFETY: GetKeyState 只查询当前线程消息队列的按键状态。
@@ -1064,9 +1098,9 @@ fn handle_edit_subclass(
             if matches!(code, 13 | 10 | 27) {
                 return 0;
             }
-            // 数字键直选（1–9 → 第 1–9 项，0 → 第 10 项）：仅在查询为空
-            // 且存在对应结果时生效；其余情况原样交给 EDIT 作为普通输入。
-            if (b'0' as u32..=b'9' as u32).contains(&code) {
+            // 数字键直选（1–9 → 第 1–9 项，0 → 第 10 项）：仅在查询为空、
+            // 未在进行输入法组字且存在对应结果时生效；其余情况原样交给 EDIT 作为普通输入。
+            if (b'0' as u32..=b'9' as u32).contains(&code) && !ime_composing(hwnd) {
                 let ch = char::from_u32(code).unwrap_or('\0');
                 let selected = try_with_state(cell, |state| {
                     state.model.digit_select_applies() && state.model.select_by_digit(ch).is_some()
@@ -1767,6 +1801,27 @@ impl Palette {
         msg::state_cell::<PaletteState>(self.hwnd)
             .and_then(|cell| cell.try_with(|state| state.model.status.clone()))
             .unwrap_or_default()
+    }
+
+    /// 测试辅助：输入框当前是否处于输入法组字状态。
+    #[doc(hidden)]
+    pub fn debug_ime_composing(&self) -> bool {
+        let Some(cell) = msg::state_cell::<PaletteState>(self.hwnd) else {
+            return false;
+        };
+        let edit_hwnd = cell.try_with(|state| state.edit_hwnd).unwrap_or(0);
+        edit_hwnd != 0 && ime_composing(msg::hwnd(edit_hwnd))
+    }
+
+    /// 测试辅助：强制指定组字状态（`None` 恢复按真实输入法上下文判断）。
+    #[doc(hidden)]
+    pub fn debug_set_ime_composing(&self, composing: Option<bool>) {
+        let value = match composing {
+            Some(true) => 1,
+            Some(false) => 0,
+            None => -1,
+        };
+        IME_COMPOSING_OVERRIDE.store(value, Ordering::Relaxed);
     }
 
     /// 测试辅助：当前面板是否可见。

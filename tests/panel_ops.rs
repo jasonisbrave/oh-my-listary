@@ -15,7 +15,10 @@ use windows::Win32::Foundation::{HGLOBAL, LPARAM, WPARAM};
 use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
 use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
 use windows::Win32::System::Ole::CF_UNICODETEXT;
-use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_UP};
+use windows::Win32::UI::Input::Ime::{
+    ImmGetContext, ImmReleaseContext, ImmSetCompositionStringW, SCS_SETSTR,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_RETURN, VK_UP};
 use windows::Win32::UI::WindowsAndMessaging::{
     SendMessageW, SetWindowTextW, WM_CHAR, WM_KEYDOWN, WM_MOUSEMOVE, WM_RBUTTONUP,
 };
@@ -461,6 +464,112 @@ fn minimize_action_on_missing_window_sets_status_and_keeps_palette() {
         palette.debug_status()
     );
     assert!(!palette.debug_visible());
+    palette.destroy();
+}
+
+#[test]
+fn ime_composition_guard_blocks_selection_enter_and_digit_actions() {
+    let _guard = test_guard();
+    let palette = new_palette();
+    palette.debug_set_entries(vec![entry_window(0, "甲"), entry_window(0, "乙")]);
+    let edit = palette.debug_edit_hwnd();
+
+    // 本机可能没有可用的中文输入法，无法合成真实组字串；用组字状态开关驱动守卫路径。
+    palette.debug_set_ime_composing(Some(true));
+    assert!(palette.debug_ime_composing());
+
+    send_key(edit, VK_DOWN.0);
+    assert_eq!(palette.debug_selected(), 0, "组字期间方向键不移动选中");
+    send_key(edit, VK_UP.0);
+    assert_eq!(palette.debug_selected(), 0, "组字期间方向键不移动选中");
+    send_key(edit, VK_RETURN.0);
+    assert!(
+        !palette.debug_status().contains("无法切换到窗口"),
+        "组字期间 Enter 不打开选中项：{}",
+        palette.debug_status()
+    );
+
+    palette.debug_set_ime_composing(Some(false));
+    assert!(!palette.debug_ime_composing(), "关闭组字状态后守卫解除");
+    send_key(edit, VK_DOWN.0);
+    assert_eq!(palette.debug_selected(), 1, "非组字时方向键恢复");
+
+    palette.debug_set_ime_composing(Some(true));
+    send_char(edit, '1');
+    assert!(
+        !palette.debug_status().contains("无法切换到窗口"),
+        "组字期间数字键不直选：{}",
+        palette.debug_status()
+    );
+    assert_eq!(
+        palette.debug_query(),
+        "1",
+        "组字期间字符按普通输入交给输入框"
+    );
+
+    palette.debug_set_ime_composing(None);
+    palette.destroy();
+}
+
+fn set_composition(edit: isize, text: &str) -> bool {
+    // SAFETY: 查询本线程输入框的输入法上下文。
+    let himc = unsafe { ImmGetContext(msg::hwnd(edit)) };
+    if himc.0.is_null() {
+        return false;
+    }
+    // 确保输入法处于打开状态，否则组字串会被忽略。
+    // SAFETY: `himc` 有效。
+    let _ = unsafe { windows::Win32::UI::Input::Ime::ImmSetOpenStatus(himc, true) };
+    let units: Vec<u16> = text.encode_utf16().collect();
+    // SAFETY: `himc` 有效；设置组字串，不读写候选串；空串时传 None 清空组字。
+    let result = if units.is_empty() {
+        unsafe { ImmSetCompositionStringW(himc, SCS_SETSTR, None, 0, None, 0) }
+    } else {
+        unsafe {
+            ImmSetCompositionStringW(
+                himc,
+                SCS_SETSTR,
+                Some(units.as_ptr().cast()),
+                (units.len() * 2) as u32,
+                None,
+                0,
+            )
+        }
+    };
+    // SAFETY: 与 ImmGetContext 成对释放。
+    let _ = unsafe { ImmReleaseContext(msg::hwnd(edit), himc) };
+    result.as_bool()
+}
+
+#[test]
+#[ignore = "需要已安装并启用的中文输入法：无 IME 的机器无法合成组字串"]
+fn ime_composition_detected_from_real_input_context_manually() {
+    // 在装有中文输入法的机器上运行：cargo test --test panel_ops -- --ignored
+    let _guard = test_guard();
+    let palette = new_palette();
+    palette.debug_set_entries(vec![entry_window(0, "甲"), entry_window(0, "乙")]);
+    let edit = palette.debug_edit_hwnd();
+
+    if !set_composition(edit, "ni") {
+        eprintln!("跳过：当前环境无法设置输入法组字串");
+        palette.destroy();
+        return;
+    }
+    assert!(palette.debug_ime_composing(), "组字串非空应判定为组字中");
+
+    send_key(edit, VK_DOWN.0);
+    assert_eq!(palette.debug_selected(), 0, "组字期间方向键不移动选中");
+    send_key(edit, VK_RETURN.0);
+    assert!(
+        !palette.debug_status().contains("无法切换到窗口"),
+        "组字期间 Enter 不打开选中项：{}",
+        palette.debug_status()
+    );
+
+    assert!(set_composition(edit, ""));
+    assert!(!palette.debug_ime_composing(), "清空组字后守卫解除");
+    send_key(edit, VK_DOWN.0);
+    assert_eq!(palette.debug_selected(), 1, "清空组字后方向键恢复");
     palette.destroy();
 }
 
