@@ -6,11 +6,18 @@ use std::mem::size_of;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    COLORREF, GlobalFree, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
 use windows::Win32::Graphics::Gdi::{
     GetObjectW, HDC, HGDIOBJ, InvalidateRect, LOGBRUSH, SetBkColor, SetTextColor,
 };
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, SetFocus, VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_NEXT, VK_PRIOR,
@@ -18,15 +25,16 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, EN_CHANGE, ES_AUTOHSCROLL, ES_LEFT, GetClassNameW,
-    GetClientRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HMENU,
-    HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IsChild, KillTimer, LoadCursorW, MoveWindow, SW_HIDE,
-    SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetTimer,
-    SetWindowPos, SetWindowTextW, ShowWindow, WA_INACTIVE, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_ERASEBKGND, WM_KEYDOWN,
-    WM_KILLFOCUS, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT, WM_SETFONT,
-    WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
-    WS_VISIBLE,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DestroyWindow, EN_CHANGE, ES_AUTOHSCROLL,
+    ES_LEFT, GetClassNameW, GetClientRect, GetCursorPos, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, HMENU, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IsChild, KillTimer,
+    LoadCursorW, MF_STRING, MoveWindow, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetTimer, SetWindowPos, SetWindowTextW,
+    ShowWindow, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WA_INACTIVE,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NCDESTROY, WM_NULL, WM_PAINT, WM_RBUTTONUP, WM_SETFONT, WM_SIZE, WM_TIMER, WNDCLASSEXW,
+    WS_CHILD, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::PCWSTR;
 
@@ -35,6 +43,7 @@ use crate::filesearch::{Backend, FileResults, FileSearchWorker};
 use crate::launcher;
 use crate::logging;
 use crate::win::geom::Rect;
+use crate::win::handle::OwnedMenu;
 use crate::win::msg::{self, StateCell};
 use crate::win::{dpi, window};
 
@@ -66,7 +75,8 @@ const SHOW_FOCUS_GRACE_MS: u64 = 300;
 const IME_CLASS_NAMES: [&str; 2] = ["IME", "MSCTFIME UI"];
 
 /// 状态栏默认提示。
-const STATUS_HINT: &str = "输入筛选  |  ↑↓ 选择  |  Enter 跳转  |  Ctrl+Enter 定位  |  Esc 关闭";
+const STATUS_HINT: &str =
+    "输入筛选  |  ↑↓ 选择  |  Enter 跳转  |  1-9/0 直选  |  Ctrl+Enter 定位  |  Esc 关闭";
 
 /// 面板首次取得前台失败后的重试间隔（毫秒）。
 pub const FOCUS_RETRY_DELAYS_MS: [u32; 2] = [70, 180];
@@ -211,7 +221,50 @@ struct PaletteState {
     suppress_edit_change: bool,
     topmost: bool,
     index_activity_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// 鼠标当前悬停的条目下标（上次 `WM_MOUSEMOVE` 命中的行；离开列表时为 `None`）。
+    hovered: Option<usize>,
 }
+
+/// 面板右键菜单动作。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum MenuAction {
+    /// 切换到该窗口。
+    SwitchWindow,
+    /// 最小化该窗口。
+    MinimizeWindow,
+    /// 复制条目对应的路径。
+    CopyPath,
+    /// 打开文件。
+    OpenFile,
+    /// 在资源管理器中定位文件。
+    LocateFile,
+}
+
+/// 窗口项右键菜单（顺序固定；不提供「关闭窗口」）。
+#[doc(hidden)]
+pub const WINDOW_MENU_ACTIONS: [MenuAction; 3] = [
+    MenuAction::SwitchWindow,
+    MenuAction::MinimizeWindow,
+    MenuAction::CopyPath,
+];
+
+/// 文件项右键菜单（顺序固定）。
+#[doc(hidden)]
+pub const FILE_MENU_ACTIONS: [MenuAction; 3] = [
+    MenuAction::OpenFile,
+    MenuAction::CopyPath,
+    MenuAction::LocateFile,
+];
+
+/// 切换窗口失败的提示。
+const NOTICE_SWITCH_FAILED: &str = "无法切换到窗口";
+
+/// 最小化窗口失败的提示。
+const NOTICE_MINIMIZE_FAILED: &str = "无法最小化窗口";
+
+/// 复制路径失败的提示。
+const NOTICE_COPY_FAILED: &str = "复制路径失败";
 
 /// 面板窗口句柄包装。
 #[derive(Debug)]
@@ -555,6 +608,7 @@ fn handle_query_change(cell: &StateCell<PaletteState>) {
         state.model.file_backend = None;
         state.model.status = STATUS_HINT.to_string();
         state.model.set_query(&query, &windows);
+        state.hovered = None;
 
         state.seq = state.seq.wrapping_add(1);
         if state.visible && !query.trim().is_empty() {
@@ -588,10 +642,15 @@ fn set_focus_edit(cell: &StateCell<PaletteState>) {
     }
 }
 
+/// 执行当前选中条目：窗口切换到前台，文件按 `ctrl` 打开或定位。
 fn enter_cell(cell: &StateCell<PaletteState>, ctrl: bool) {
     let Some(entry) = cell.with(|state| state.model.current().cloned()) else {
         return;
     };
+    activate_entry(cell, &entry, ctrl);
+}
+
+fn activate_entry(cell: &StateCell<PaletteState>, entry: &Entry, ctrl: bool) {
     match entry {
         Entry::Window { item, .. } => {
             if window::force_foreground(item.hwnd) {
@@ -606,7 +665,7 @@ fn enter_cell(cell: &StateCell<PaletteState>, ctrl: bool) {
                     item.title, item.hwnd
                 ));
                 cell.with(|state| {
-                    state.model.status = format!("无法切换到窗口：{}", item.title);
+                    state.model.status = format!("{}：{}", NOTICE_SWITCH_FAILED, item.title);
                 });
                 invalidate_cell(cell);
             }
@@ -629,6 +688,214 @@ fn enter_cell(cell: &StateCell<PaletteState>, ctrl: bool) {
     }
 }
 
+/// 右键菜单项的动作文案。
+fn menu_label(action: MenuAction) -> &'static str {
+    match action {
+        MenuAction::SwitchWindow => "切换到该窗口",
+        MenuAction::MinimizeWindow => "最小化",
+        MenuAction::CopyPath => "复制路径",
+        MenuAction::OpenFile => "打开",
+        MenuAction::LocateFile => "在资源管理器中定位",
+    }
+}
+
+/// 由条目生成右键菜单项：窗口项与文件项各 3 项，顺序固定，不提供「关闭窗口」。
+#[doc(hidden)]
+pub fn row_menu_items(entry: &Entry) -> Vec<(MenuAction, &'static str)> {
+    let actions: &[MenuAction] = match entry {
+        Entry::Window { .. } => &WINDOW_MENU_ACTIONS,
+        Entry::File { .. } => &FILE_MENU_ACTIONS,
+    };
+    actions
+        .iter()
+        .map(|action| (*action, menu_label(*action)))
+        .collect()
+}
+
+/// 条目对应的完整路径：窗口为可执行文件路径，文件为父目录拼接文件名。
+fn entry_path(entry: &Entry) -> String {
+    match entry {
+        Entry::Window { item, .. } => item.exe_path.clone(),
+        Entry::File { scored } => launcher::full_path(&scored.hit),
+    }
+}
+
+/// 把文本写入 Win32 剪贴板（`CF_UNICODETEXT`）；失败返回中文错误。
+pub fn set_clipboard_text(text: &str) -> Result<(), String> {
+    let mut wide_text: Vec<u16> = text.encode_utf16().collect();
+    wide_text.push(0);
+    let bytes = wide_text.len() * size_of::<u16>();
+    // SAFETY: 分配可移动全局内存块，字节数按 UTF-16 长度计算且不为 0。
+    let hglobal = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes) }
+        .map_err(|err| format!("{}：{err}", NOTICE_COPY_FAILED))?;
+    // SAFETY: hglobal 由 GlobalAlloc 返回，所有权尚未转交。
+    let ptr = unsafe { GlobalLock(hglobal) };
+    if ptr.is_null() {
+        // SAFETY: 锁定失败时仍拥有内存块，释放它。
+        let _ = unsafe { GlobalFree(Some(hglobal)) };
+        return Err(format!("{}：锁定剪贴板内存失败", NOTICE_COPY_FAILED));
+    }
+    // SAFETY: ptr 指向 bytes 字节的可写区域，源切片长度与 bytes 一致且不重叠。
+    unsafe {
+        std::ptr::copy_nonoverlapping(wide_text.as_ptr(), ptr.cast::<u16>(), wide_text.len())
+    };
+    // SAFETY: 与 GlobalLock 成对解锁。
+    let _ = unsafe { GlobalUnlock(hglobal) };
+
+    // SAFETY: 传入空所有者窗口句柄，按线程打开剪贴板。
+    if let Err(err) = unsafe { OpenClipboard(None) } {
+        // SAFETY: 尚未写入剪贴板，内存块仍归本函数所有。
+        let _ = unsafe { GlobalFree(Some(hglobal)) };
+        return Err(format!("{}：无法打开剪贴板：{err}", NOTICE_COPY_FAILED));
+    }
+    let written = (|| -> Result<(), String> {
+        // SAFETY: 剪贴板已由本线程打开。
+        unsafe { EmptyClipboard() }
+            .map_err(|err| format!("{}：清空剪贴板失败：{err}", NOTICE_COPY_FAILED))?;
+        // SAFETY: 成功时系统接管内存块所有权；失败时所有权仍归本函数。
+        unsafe { SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(hglobal.0))) }
+            .map_err(|err| format!("{}：写入剪贴板失败：{err}", NOTICE_COPY_FAILED))?;
+        Ok(())
+    })();
+    if written.is_err() {
+        // SAFETY: 写入失败，内存块仍归本函数所有；成功后不能再释放。
+        let _ = unsafe { GlobalFree(Some(hglobal)) };
+    }
+    // SAFETY: 与 OpenClipboard 成对关闭。
+    let _ = unsafe { CloseClipboard() };
+    written
+}
+
+fn copy_entry_path(cell: &StateCell<PaletteState>, entry: &Entry) {
+    let path = entry_path(entry);
+    match set_clipboard_text(&path) {
+        Ok(()) => {
+            cell.with(|state| state.model.notice = Some(format!("已复制路径：{path}")));
+            invalidate_cell(cell);
+        }
+        Err(message) => {
+            logging::error(&message);
+            cell.with(|state| state.model.notice = Some(message));
+            invalidate_cell(cell);
+        }
+    }
+}
+
+fn minimize_entry(cell: &StateCell<PaletteState>, entry: &Entry) {
+    let Entry::Window { item, .. } = entry else {
+        return;
+    };
+    if launcher::minimize_window(item.hwnd) {
+        hide_cell(cell);
+        return;
+    }
+    logging::warn(&format!(
+        "无法最小化窗口：{} (hwnd={})",
+        item.title, item.hwnd
+    ));
+    cell.with(|state| {
+        state.model.status = format!("{}：{}", NOTICE_MINIMIZE_FAILED, item.title);
+    });
+    invalidate_cell(cell);
+}
+
+/// 按右键菜单动作处理条目；条目类型与动作不匹配时不动作（防御性）。
+fn run_menu_action(cell: &StateCell<PaletteState>, entry: &Entry, action: MenuAction) {
+    match (entry, action) {
+        (Entry::Window { .. }, MenuAction::SwitchWindow) => activate_entry(cell, entry, false),
+        (Entry::Window { .. }, MenuAction::MinimizeWindow) => minimize_entry(cell, entry),
+        (Entry::Window { .. } | Entry::File { .. }, MenuAction::CopyPath) => {
+            copy_entry_path(cell, entry)
+        }
+        (Entry::File { .. }, MenuAction::OpenFile) => activate_entry(cell, entry, false),
+        (Entry::File { .. }, MenuAction::LocateFile) => activate_entry(cell, entry, true),
+        _ => {}
+    }
+}
+
+/// 构造弹出菜单；项 ID 为下标 + 1，与分析结果按下标取动作对应。
+fn build_row_menu(items: &[(MenuAction, &'static str)]) -> Option<OwnedMenu> {
+    // SAFETY: CreatePopupMenu 无指针参数，只创建空弹出菜单。
+    let raw = unsafe { CreatePopupMenu() }.ok()?;
+    let menu = OwnedMenu::new(raw.0 as isize).ok()?;
+    let handle = HMENU(menu.raw() as *mut c_void);
+    for (index, (_, label)) in items.iter().enumerate() {
+        let wide = msg::wide(label);
+        // SAFETY: 菜单句柄有效；文案在调用期间以 NUL 结尾存活，ID 从 1 开始。
+        if unsafe { AppendMenuW(handle, MF_STRING, index + 1, PCWSTR(wide.as_ptr())) }.is_err() {
+            logging::warn("追加右键菜单项失败");
+            return None;
+        }
+    }
+    Some(menu)
+}
+
+/// 在鼠标位置弹出右键菜单并返回选中的动作。
+///
+/// 不借用面板状态：`TrackPopupMenu` 的模态循环会重入面板窗口过程，
+/// 调用方必须保证调用期间没有未释放的状态借用。
+fn pick_row_menu(target_hwnd: isize, items: &[(MenuAction, &'static str)]) -> Option<MenuAction> {
+    let menu = build_row_menu(items)?;
+    let target = msg::hwnd(target_hwnd);
+    let mut point = POINT::default();
+    // SAFETY: `point` 是有效可写变量；读取失败时退回 (0, 0)。
+    if unsafe { GetCursorPos(&mut point) }.is_err() {
+        point = POINT::default();
+    }
+    // SAFETY: `target` 是本线程面板窗口句柄；置前后菜单才能随点击正常关闭。
+    let _ = unsafe { SetForegroundWindow(target) };
+    // SAFETY: 菜单由 `OwnedMenu` 持有并存活到调用结束；`target` 是拥有者窗口，
+    // 未使用保留区与排除矩形参数。
+    let selected = unsafe {
+        TrackPopupMenu(
+            HMENU(menu.raw() as *mut c_void),
+            TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+            point.x,
+            point.y,
+            None,
+            target,
+            None,
+        )
+    }
+    .0;
+    let _ = msg::post_message(target_hwnd, WM_NULL, 0, 0);
+    let index = usize::try_from(selected).ok()?.checked_sub(1)?;
+    items.get(index).map(|(action, _)| *action)
+}
+
+/// 右键菜单命中结果：面板句柄、被右键的条目、可用的菜单项。
+type RowMenuHit = (isize, Entry, Vec<(MenuAction, &'static str)>);
+
+/// 右键命中某一行时选中该行并返回条目与菜单项；不在条目行上时返回 `None` 且不改选中。
+fn prepare_row_menu(cell: &StateCell<PaletteState>, x: i32, y: i32) -> Option<RowMenuHit> {
+    cell.with(|state| {
+        let index = layout::row_at(&state.layout, x, y)?;
+        state.model.select_index(index);
+        let entry = state.model.entries.get(index).cloned()?;
+        let items = row_menu_items(&entry);
+        Some((state.hwnd, entry, items))
+    })
+}
+
+fn handle_query_right_click(cell: &StateCell<PaletteState>, lparam: isize) {
+    let (x, y) = mouse_xy(lparam);
+    // 短借用：选中被右键的行并取好条目与菜单项。
+    let Some((hwnd, entry, items)) = prepare_row_menu(cell, x, y) else {
+        return;
+    };
+    invalidate_hwnd(hwnd);
+    // 无借用：TrackPopupMenu 模态循环可重入面板窗口过程。
+    let Some(action) = pick_row_menu(hwnd, &items) else {
+        return;
+    };
+    // 短借用：按动作处理条目。
+    run_menu_action(cell, &entry, action);
+    let visible = cell.with(|state| state.visible);
+    if visible {
+        set_focus_edit(cell);
+    }
+}
+
 fn mouse_xy(lparam: isize) -> (i32, i32) {
     let x = (lparam & 0xFFFF) as u16 as i16 as i32;
     let y = ((lparam >> 16) & 0xFFFF) as u16 as i16 as i32;
@@ -637,18 +904,27 @@ fn mouse_xy(lparam: isize) -> (i32, i32) {
 
 fn handle_query_mouse_move(cell: &StateCell<PaletteState>, lparam: isize) {
     let (x, y) = mouse_xy(lparam);
-    let changed = cell.with(|state| {
-        if let Some(index) = layout::row_at(&state.layout, x, y)
-            && index != state.model.selected
-        {
-            state.model.select_index(index);
-            true
-        } else {
-            false
+    let row = cell.with(|state| layout::row_at(&state.layout, x, y));
+    match row {
+        Some(index) => {
+            let changed = cell.with(|state| {
+                state.hovered = Some(index);
+                if index != state.model.selected {
+                    state.model.select_index(index);
+                    true
+                } else {
+                    false
+                }
+            });
+            if changed {
+                // 悬停只移动选中，不滚动列表、不抢焦点，因此不调用 reveal_and_layout。
+                invalidate_cell(cell);
+            }
         }
-    });
-    if changed {
-        reveal_and_layout(cell);
+        None => {
+            // 离开列表区域不改变选中，只记录悬停已离开。
+            cell.with(|state| state.hovered = None);
+        }
     }
 }
 
@@ -784,11 +1060,23 @@ fn handle_edit_subclass(
             }
         }
         WM_CHAR => {
-            let outcome = try_with_state(cell, |_| matches!(wparam.0 as u32, 13 | 10 | 27));
-            match outcome {
-                Some(true) => 0,
-                Some(false) | None => forward_def_subclass(hwnd, msg, wparam, lparam),
+            let code = wparam.0 as u32;
+            if matches!(code, 13 | 10 | 27) {
+                return 0;
             }
+            // 数字键直选（1–9 → 第 1–9 项，0 → 第 10 项）：仅在查询为空
+            // 且存在对应结果时生效；其余情况原样交给 EDIT 作为普通输入。
+            if (b'0' as u32..=b'9' as u32).contains(&code) {
+                let ch = char::from_u32(code).unwrap_or('\0');
+                let selected = try_with_state(cell, |state| {
+                    state.model.digit_select_applies() && state.model.select_by_digit(ch).is_some()
+                });
+                if selected == Some(true) {
+                    enter_cell(cell, false);
+                    return 0;
+                }
+            }
+            forward_def_subclass(hwnd, msg, wparam, lparam)
         }
         WM_KILLFOCUS => {
             let result = forward_def_subclass(hwnd, msg, wparam, lparam);
@@ -847,6 +1135,10 @@ fn handle_palette_message(
         }
         WM_LBUTTONDOWN => {
             handle_query_mouse_down(cell, lparam);
+            0
+        }
+        WM_RBUTTONUP => {
+            handle_query_right_click(cell, lparam);
             0
         }
         WM_ACTIVATE => {
@@ -1014,6 +1306,7 @@ impl Palette {
             suppress_edit_change: false,
             topmost: config.topmost,
             index_activity_hook: None,
+            hovered: None,
         };
         msg::install_state(raw, state);
         let Some(cell) = msg::state_cell::<PaletteState>(raw) else {
@@ -1111,6 +1404,7 @@ impl Palette {
             state.model.notice = None;
             state.model.file_pending = false;
             state.model.file_backend = None;
+            state.hovered = None;
             state.seq = state.seq.wrapping_add(1);
 
             let width = dpi::scale(config.width, dpi).max(1);
@@ -1355,5 +1649,129 @@ impl Palette {
         if let Some(cell) = msg::state_cell::<PaletteState>(self.hwnd) {
             cell.with(|_| f());
         }
+    }
+
+    /// 测试辅助：直接替换条目并重排（查询置空，选中与滚动归零）。
+    #[doc(hidden)]
+    pub fn debug_set_entries(&self, entries: Vec<Entry>) {
+        if let Some(cell) = msg::state_cell::<PaletteState>(self.hwnd) {
+            cell.with(|state| {
+                state.model.query.clear();
+                state.model.entries = entries;
+                state.model.selected = 0;
+                state.model.first_visible_row = 0;
+                state.hovered = None;
+            });
+            // 隐藏窗口不随条目数自适应高度；测试里把窗口高度调整到内容所需高度，
+            // 让全部条目行进入可见布局，同时保持窗口隐藏。
+            let (hwnd, width, height) = cell.with(|state| {
+                let (width, _) = client_size(state.hwnd);
+                let height =
+                    layout::preferred_height(width, &state.model, &state.theme, i32::MAX / 4)
+                        .max(1);
+                (state.hwnd, width, height)
+            });
+            // SAFETY: `hwnd` 是本线程隐藏的面板窗口；仅调整尺寸，不移动、不激活、不显示。
+            let _ = unsafe {
+                SetWindowPos(
+                    msg::hwnd(hwnd),
+                    None,
+                    0,
+                    0,
+                    width,
+                    height,
+                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                )
+            };
+            relayout(&cell);
+        }
+    }
+
+    /// 测试辅助：列表区域顶边的客户区 y 坐标。
+    #[doc(hidden)]
+    pub fn debug_list_top(&self) -> i32 {
+        msg::state_cell::<PaletteState>(self.hwnd)
+            .and_then(|cell| cell.try_with(|state| state.layout.list.top))
+            .unwrap_or(0)
+    }
+
+    /// 测试辅助：条目行中心点的客户区坐标。
+    #[doc(hidden)]
+    pub fn debug_row_center(&self, index: usize) -> Option<(i32, i32)> {
+        msg::state_cell::<PaletteState>(self.hwnd)
+            .and_then(|cell| {
+                cell.try_with(|state| {
+                    state.layout.rows.iter().find_map(|row| match row.kind {
+                        layout::RowKind::Entry { index: i } if i == index => Some((
+                            row.rect.left + row.rect.width() / 2,
+                            row.rect.top + row.rect.height() / 2,
+                        )),
+                        _ => None,
+                    })
+                })
+            })
+            .flatten()
+    }
+
+    /// 测试辅助：当前选中下标。
+    #[doc(hidden)]
+    pub fn debug_selected(&self) -> usize {
+        msg::state_cell::<PaletteState>(self.hwnd)
+            .and_then(|cell| cell.try_with(|state| state.model.selected))
+            .unwrap_or(0)
+    }
+
+    /// 测试辅助：当前列表首行下标。
+    #[doc(hidden)]
+    pub fn debug_first_visible_row(&self) -> usize {
+        msg::state_cell::<PaletteState>(self.hwnd)
+            .and_then(|cell| cell.try_with(|state| state.model.first_visible_row))
+            .unwrap_or(0)
+    }
+
+    /// 测试辅助：当前悬停的条目下标。
+    #[doc(hidden)]
+    pub fn debug_hovered(&self) -> Option<usize> {
+        msg::state_cell::<PaletteState>(self.hwnd)
+            .and_then(|cell| cell.try_with(|state| state.hovered))
+            .flatten()
+    }
+
+    /// 测试辅助：按客户区坐标执行右键命中（选中该行并返回菜单项，不弹菜单）。
+    #[doc(hidden)]
+    pub fn debug_prepare_row_menu(
+        &self,
+        x: i32,
+        y: i32,
+    ) -> Option<Vec<(MenuAction, &'static str)>> {
+        let cell = msg::state_cell::<PaletteState>(self.hwnd)?;
+        let result = prepare_row_menu(&cell, x, y);
+        if let Some((hwnd, _, _)) = &result {
+            invalidate_hwnd(*hwnd);
+        }
+        result.map(|(_, _, items)| items)
+    }
+
+    /// 测试辅助：对当前选中条目执行右键菜单动作，返回执行后的提示文本。
+    #[doc(hidden)]
+    pub fn debug_apply_menu_action(&self, action: MenuAction) -> Option<String> {
+        let cell = msg::state_cell::<PaletteState>(self.hwnd)?;
+        let entry = cell.try_with(|state| state.model.current().cloned())??;
+        run_menu_action(&cell, &entry, action);
+        cell.try_with(|state| state.model.notice.clone()).flatten()
+    }
+
+    /// 测试辅助：当前状态栏文本。
+    #[doc(hidden)]
+    pub fn debug_status(&self) -> String {
+        msg::state_cell::<PaletteState>(self.hwnd)
+            .and_then(|cell| cell.try_with(|state| state.model.status.clone()))
+            .unwrap_or_default()
+    }
+
+    /// 测试辅助：当前面板是否可见。
+    #[doc(hidden)]
+    pub fn debug_visible(&self) -> bool {
+        self.is_visible()
     }
 }

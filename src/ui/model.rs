@@ -110,6 +110,33 @@ impl PaletteModel {
         }
     }
 
+    /// 数字键直选的目标下标：`1`–`9` → 第 1–9 项，`0` → 第 10 项。
+    ///
+    /// 返回 `None` 表示这个字符不是直选键，调用方应让它作为普通输入
+    /// 交给输入框；返回 `Some(None)` 表示是直选键但当前没有对应结果，应忽略。
+    pub fn digit_to_index(ch: char) -> Option<Option<usize>> {
+        match ch {
+            '1'..='9' => Some(Some(ch as usize - '1' as usize)),
+            '0' => Some(Some(9)),
+            _ => None,
+        }
+    }
+
+    /// 查询为空（未筛选）时数字键才直选；查询非空时数字是正常输入。
+    pub fn digit_select_applies(&self) -> bool {
+        self.query.trim().is_empty()
+    }
+
+    /// 按数字键直选条目；没有对应结果时返回 `None` 且不改变选择。
+    pub fn select_by_digit(&mut self, ch: char) -> Option<usize> {
+        let index = Self::digit_to_index(ch)??;
+        if index >= self.entries.len() {
+            return None;
+        }
+        self.selected = index;
+        Some(index)
+    }
+
     /// 选中第一项。
     pub fn home(&mut self) {
         self.selected = 0;
