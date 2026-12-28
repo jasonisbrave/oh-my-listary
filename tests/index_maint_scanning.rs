@@ -15,7 +15,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use oml::indexer::{ENUM_HOOK, FileIndex, INDEX_FILENAME, IndexError, IndexTestHook, MaintOp};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 static TEST_LOCK: Mutex<()> = Mutex::new(());
 static TEMP_SEQ: AtomicUsize = AtomicUsize::new(0);
@@ -80,13 +80,41 @@ fn db_connection(data_dir: &Path) -> Connection {
 
 fn snapshot_paths(conn: &Connection) -> HashSet<String> {
     let mut statement = conn
-        .prepare("SELECT path FROM entries ORDER BY path")
+        .prepare(
+            "SELECT CASE WHEN substr(d.path, -1) = '\\' THEN d.path || e.name \
+             ELSE d.path || '\\' || e.name END AS path \
+             FROM entries e JOIN dirs d ON d.id = e.dir_id ORDER BY path",
+        )
         .expect("准备查询");
     statement
         .query_map([], |row| row.get::<_, String>(0))
         .expect("执行查询")
         .map(|row| row.expect("读取行"))
         .collect()
+}
+
+/// 取目录行的 id；不存在时以 `PENDING_MTIME` 占位建一行（测试直接改库用）。
+fn dir_id_for_test(conn: &Connection, path: &str) -> i64 {
+    if let Some(id) = conn
+        .query_row("SELECT id FROM dirs WHERE path = ?1", params![path], |row| {
+            row.get::<_, i64>(0)
+        })
+        .optional()
+        .expect("查询目录行")
+    {
+        return id;
+    }
+    let name = path
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(path)
+        .to_string();
+    conn.execute(
+        "INSERT INTO dirs (path, parent_id, name, mtime) VALUES (?1, NULL, ?2, -1)",
+        params![path, name],
+    )
+    .expect("插入目录行");
+    conn.last_insert_rowid()
 }
 
 fn db_totals(conn: &Connection) -> (i64, i64) {
@@ -226,10 +254,11 @@ fn extra_sibling_outcome(tag: &str, use_maintenance: bool) -> ExtraSiblingOutcom
     let extra = temp.path.join("r.txt");
     {
         let conn = db_connection(&data_dir);
+        let parent_id = dir_id_for_test(&conn, &path_string(&temp.path));
         conn.execute(
-            "INSERT INTO entries (path, name, parent, is_dir, bucket, name_cf, scan_id) \
-             VALUES (?1, 'r.txt', ?2, 0, 'r', 'r.txt', 1)",
-            params![path_string(&extra), path_string(&temp.path)],
+            "INSERT INTO entries (dir_id, name, is_dir, bucket, name_cf, scan_id) \
+             VALUES (?1, 'r.txt', 0, 'r', 'r.txt', 1)",
+            params![parent_id],
         )
         .expect("插入同前缀兄弟旧行");
     }
@@ -309,21 +338,28 @@ fn maintenance_tree_deletes_true_orphan_descendant() {
     drop(index);
     {
         let conn = db_connection(&data_dir);
+        let foo_id = dir_id_for_test(&conn, &path_string(&foo));
+        let orphan_id = dir_id_for_test(&conn, &path_string(&orphan));
         conn.execute(
-            "INSERT INTO entries (path, name, parent, is_dir, bucket, name_cf, scan_id) \
-             VALUES (?1, 'orphan', ?2, 1, 'o', 'orphan', 1)",
-            params![path_string(&orphan), path_string(&foo)],
+            "UPDATE dirs SET parent_id = ?1 WHERE id = ?2",
+            params![foo_id, orphan_id],
+        )
+        .expect("挂接孤儿目录行");
+        conn.execute(
+            "INSERT INTO entries (dir_id, name, is_dir, bucket, name_cf, scan_id) \
+             VALUES (?1, 'orphan', 1, 'o', 'orphan', 1)",
+            params![foo_id],
         )
         .expect("插入孤儿目录行");
         conn.execute(
-            "INSERT INTO entries (path, name, parent, is_dir, bucket, name_cf, scan_id) \
-             VALUES (?1, 'old.txt', ?2, 0, 'o', 'old.txt', 1)",
-            params![path_string(&orphan_file), path_string(&orphan)],
+            "INSERT INTO entries (dir_id, name, is_dir, bucket, name_cf, scan_id) \
+             VALUES (?1, 'old.txt', 0, 'o', 'old.txt', 1)",
+            params![orphan_id],
         )
         .expect("插入孤儿文件行");
         conn.execute(
-            "DELETE FROM entries WHERE path=?1",
-            params![path_string(&orphan)],
+            "DELETE FROM entries WHERE dir_id = ?1 AND name = 'orphan'",
+            params![foo_id],
         )
         .expect("删除孤儿目录行");
     }
@@ -345,9 +381,10 @@ fn maintenance_tree_deletes_true_orphan_descendant() {
         "父目录已不存在的孤儿行仍应被清理"
     );
     assert!(paths.contains(&path_string(&keep)));
-    assert_eq!(db_totals(&conn), (3, 2));
+    // v3：配置根只存在于 dirs 表，entries 里是 foo 目录行与 keep.txt 两个条目。
+    assert_eq!(db_totals(&conn), (2, 1));
     let stats = index.stats();
-    assert_eq!((stats.entries, stats.dirs, stats.files), (3, 2, 1));
+    assert_eq!((stats.entries, stats.dirs, stats.files), (2, 1, 1));
     assert_stats_match_db(&index, &conn);
 }
 

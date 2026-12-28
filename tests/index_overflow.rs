@@ -189,7 +189,10 @@ fn direct_children_in_db(data: &Path, parent: &str) -> Option<Vec<(String, bool)
     let conn = Connection::open(data.join(INDEX_FILENAME)).ok()?;
     conn.busy_timeout(Duration::from_millis(200)).ok()?;
     let mut statement = conn
-        .prepare("SELECT name, is_dir FROM entries WHERE parent = ?1")
+        .prepare(
+            "SELECT e.name, e.is_dir FROM entries e JOIN dirs d ON d.id = e.dir_id \
+             WHERE d.path = ?1 COLLATE NOCASE",
+        )
         .ok()?;
     let rows = statement
         .query_map([parent], |row| {
