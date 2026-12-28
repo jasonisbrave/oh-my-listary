@@ -1,4 +1,4 @@
-//! 面板操作补全回归测试（P1-14）：数字键直选、悬停选中、右键菜单、上下不绕回。
+//! 面板操作补全回归测试（P1-14）：Alt+数字直选、悬停选中、右键菜单、上下不绕回。
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -18,11 +18,12 @@ use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::UI::Input::Ime::{
     ImmGetContext, ImmReleaseContext, ImmSetCompositionStringW, SCS_SETSTR,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_RETURN, VK_UP};
-use windows::Win32::UI::WindowsAndMessaging::{
-    SendMessageW, SetWindowTextW, WM_CHAR, WM_KEYDOWN, WM_MOUSEMOVE, WM_RBUTTONUP,
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyboardState, SetKeyboardState, VK_DOWN, VK_MENU, VK_NUMPAD2, VK_RETURN, VK_UP,
 };
-use windows::core::w;
+use windows::Win32::UI::WindowsAndMessaging::{
+    SendMessageW, WM_CHAR, WM_KEYDOWN, WM_MOUSEMOVE, WM_RBUTTONUP, WM_SYSCHAR, WM_SYSKEYDOWN,
+};
 
 static TEST_LOCK: Mutex<()> = Mutex::new(());
 
@@ -106,6 +107,55 @@ fn send_char(edit: isize, ch: char) {
     };
 }
 
+/// 模拟按住 Alt：修改当前线程键盘状态表（`GetKeyState` 读取的就是它），离开作用域时恢复。
+struct AltHeld {
+    previous: [u8; 256],
+}
+
+fn hold_alt() -> AltHeld {
+    let mut previous = [0u8; 256];
+    // SAFETY: 读取当前线程 256 字节键盘状态表。
+    let _ = unsafe { GetKeyboardState(&mut previous) };
+    let mut next = previous;
+    next[VK_MENU.0 as usize] = 0x80;
+    // SAFETY: `next` 为 256 字节键盘状态表，与 GetKeyboardState 读取的格式一致。
+    let _ = unsafe { SetKeyboardState(&next) };
+    AltHeld { previous }
+}
+
+impl Drop for AltHeld {
+    fn drop(&mut self) {
+        // SAFETY: 恢复进入作用域前的线程键盘状态表。
+        let _ = unsafe { SetKeyboardState(&self.previous) };
+    }
+}
+
+fn send_sys_key(edit: isize, vk: u16) -> isize {
+    // SAFETY: 向本测试线程创建的输入框同步发送系统按键消息。
+    unsafe {
+        SendMessageW(
+            msg::hwnd(edit),
+            WM_SYSKEYDOWN,
+            Some(WPARAM(vk as usize)),
+            Some(LPARAM(0)),
+        )
+    }
+    .0
+}
+
+fn send_sys_char(edit: isize, ch: char) -> isize {
+    // SAFETY: 向本测试线程创建的输入框同步发送系统字符消息。
+    unsafe {
+        SendMessageW(
+            msg::hwnd(edit),
+            WM_SYSCHAR,
+            Some(WPARAM(ch as u32 as usize)),
+            Some(LPARAM(0)),
+        )
+    }
+    .0
+}
+
 fn send_palette(palette: &Palette, message: u32, wparam: usize, lparam: isize) {
     // SAFETY: 向本测试线程创建的面板窗口同步发送消息。
     let _ = unsafe {
@@ -153,12 +203,31 @@ fn read_clipboard_text() -> Option<String> {
 
 #[test]
 fn digit_to_index_maps_number_keys_to_slots() {
-    for (index, ch) in ('1'..='9').enumerate() {
-        assert_eq!(PaletteModel::digit_to_index(ch), Some(Some(index)));
+    for (index, vk) in (0x31u16..=0x39).enumerate() {
+        assert_eq!(PaletteModel::digit_to_index(vk), Some(index));
     }
-    assert_eq!(PaletteModel::digit_to_index('0'), Some(Some(9)));
-    assert_eq!(PaletteModel::digit_to_index('a'), None);
-    assert_eq!(PaletteModel::digit_to_index(' '), None);
+    assert_eq!(
+        PaletteModel::digit_to_index(0x30),
+        Some(9),
+        "0 对应第 10 项"
+    );
+    assert_eq!(PaletteModel::digit_to_index(0x41), None);
+    assert_eq!(PaletteModel::digit_to_index(0x20), None);
+}
+
+#[test]
+fn digit_to_index_maps_numpad_keys_to_slots() {
+    for (index, vk) in (0x60u16..=0x69).enumerate() {
+        let expected = if index == 0 { 9 } else { index - 1 };
+        assert_eq!(
+            PaletteModel::digit_to_index(vk),
+            Some(expected),
+            "VK_NUMPAD{} 应映射到第 {} 项",
+            index,
+            expected + 1
+        );
+    }
+    assert_eq!(PaletteModel::digit_to_index(VK_NUMPAD2.0), Some(1));
 }
 
 #[test]
@@ -166,25 +235,27 @@ fn select_by_digit_requires_existing_entry() {
     let windows = windows_titled(&["A", "B"]);
     let mut model = PaletteModel::new();
     model.set_query("", &windows);
-    assert_eq!(model.select_by_digit('2'), Some(1));
+    assert_eq!(model.select_by_digit(0x32), Some(1));
     assert_eq!(model.selected, 1);
-    assert_eq!(model.select_by_digit('3'), None);
+    assert_eq!(model.select_by_digit(0x33), None);
     assert_eq!(model.selected, 1, "没有第 3 项时不改变选中");
-    assert_eq!(model.select_by_digit('0'), None);
-    assert_eq!(model.select_by_digit('a'), None);
+    assert_eq!(model.select_by_digit(0x30), None);
+    assert_eq!(model.select_by_digit(0x41), None);
     assert_eq!(model.selected, 1);
 }
 
 #[test]
-fn digit_select_only_applies_when_query_is_empty() {
-    let windows = windows_titled(&["A"]);
+fn select_by_digit_works_with_nonempty_query() {
+    let windows = windows_titled(&["A", "B", "C"]);
     let mut model = PaletteModel::new();
-    model.set_query("", &windows);
-    assert!(model.digit_select_applies());
-    model.set_query("   ", &windows);
-    assert!(model.digit_select_applies());
     model.set_query("a", &windows);
-    assert!(!model.digit_select_applies());
+    assert!(!model.query.is_empty());
+    assert_eq!(
+        model.select_by_digit(0x32),
+        Some(1),
+        "带查询时 Alt+2 仍直选第 2 项"
+    );
+    assert_eq!(model.selected, 1);
 }
 
 #[test]
@@ -284,23 +355,24 @@ fn arrow_keys_stop_at_list_ends_in_palette_window() {
 }
 
 #[test]
-fn digit_key_opens_entry_when_query_empty_and_entry_exists() {
+fn alt_digit_opens_entry_when_matching_slot_exists() {
     let _guard = test_guard();
     let palette = new_palette();
     palette.debug_set_entries(vec![entry_window(0, "甲"), entry_window(0, "乙")]);
     let edit = palette.debug_edit_hwnd();
+    let _alt = hold_alt();
 
-    send_char(edit, '2');
-    assert_eq!(palette.debug_selected(), 1, "数字 2 选中并打开第 2 项");
+    send_sys_key(edit, 0x32);
+    assert_eq!(palette.debug_selected(), 1, "Alt+2 选中并打开第 2 项");
     assert!(
         palette.debug_status().contains("无法切换到窗口：乙"),
         "应触发第 2 项的切换动作：{}",
         palette.debug_status()
     );
-    assert_eq!(palette.debug_query(), "", "直选数字不进入查询文本");
+    assert_eq!(palette.debug_query(), "", "Alt+数字不进入查询文本");
 
-    send_char(edit, '1');
-    assert_eq!(palette.debug_selected(), 0, "数字 1 打开第 1 项");
+    send_sys_key(edit, 0x31);
+    assert_eq!(palette.debug_selected(), 0, "Alt+1 打开第 1 项");
     assert!(
         palette.debug_status().contains("无法切换到窗口：甲"),
         "应触发第 1 项的切换动作：{}",
@@ -311,37 +383,103 @@ fn digit_key_opens_entry_when_query_empty_and_entry_exists() {
 }
 
 #[test]
-fn digit_key_without_matching_entry_falls_through_to_input() {
+fn alt_digit_without_matching_entry_does_nothing() {
     let _guard = test_guard();
     let palette = new_palette();
     palette.debug_set_entries(vec![entry_window(0, "甲")]);
     let edit = palette.debug_edit_hwnd();
-    send_char(edit, '5');
-    assert_eq!(
-        palette.debug_query(),
-        "5",
-        "没有第 5 项时数字作为普通输入进入查询"
+    let _alt = hold_alt();
+    send_sys_key(edit, 0x35);
+    assert_eq!(palette.debug_selected(), 0, "没有第 5 项时不改变选中");
+    assert_eq!(palette.debug_query(), "", "Alt+数字不进入查询文本");
+    assert!(
+        !palette.debug_status().contains("无法切换到窗口"),
+        "没有对应项时不应触发打开动作：{}",
+        palette.debug_status()
     );
     palette.destroy();
 }
 
 #[test]
-fn digit_key_keeps_typing_when_query_not_empty() {
+fn alt_digit_selects_nth_entry_with_nonempty_query() {
     let _guard = test_guard();
     let palette = new_palette();
     palette.debug_set_entries(vec![entry_window(0, "甲"), entry_window(0, "乙")]);
     let edit = palette.debug_edit_hwnd();
-    // SAFETY: 向本线程输入框设置查询文本。
-    let _ = unsafe { SetWindowTextW(msg::hwnd(edit), w!("a")) };
+    palette.debug_set_query("a");
     assert_eq!(palette.debug_query(), "a");
+
+    let _alt = hold_alt();
+    send_sys_key(edit, 0x32);
+    assert_eq!(
+        palette.debug_selected(),
+        1,
+        "带查询时 Alt+2 直选当前列表第 2 项"
+    );
+    assert!(
+        palette.debug_status().contains("无法切换到窗口：乙"),
+        "带查询时 Alt+2 应触发第 2 项打开动作：{}",
+        palette.debug_status()
+    );
+    assert_eq!(palette.debug_query(), "a", "Alt+数字不改变查询文本");
+    palette.destroy();
+}
+
+#[test]
+fn numpad_alt_digit_opens_nth_entry() {
+    let _guard = test_guard();
+    let palette = new_palette();
+    palette.debug_set_entries(vec![entry_window(0, "甲"), entry_window(0, "乙")]);
+    let edit = palette.debug_edit_hwnd();
+    let _alt = hold_alt();
+    send_sys_key(edit, VK_NUMPAD2.0);
+    assert_eq!(palette.debug_selected(), 1, "Alt+小键盘 2 打开第 2 项");
+    assert!(
+        palette.debug_status().contains("无法切换到窗口：乙"),
+        "小键盘数字应同样触发打开动作：{}",
+        palette.debug_status()
+    );
+    palette.destroy();
+}
+
+#[test]
+fn digit_key_types_into_query_when_query_empty() {
+    let _guard = test_guard();
+    let palette = new_palette();
+    palette.debug_set_entries(vec![entry_window(0, "甲"), entry_window(0, "乙")]);
+    let edit = palette.debug_edit_hwnd();
 
     send_char(edit, '1');
     let query = palette.debug_query();
-    assert!(query.contains('1'), "查询非空时数字应作为普通输入：{query}");
+    assert!(
+        query.contains('1'),
+        "普通数字键在查询为空时应进入查询框：{query}"
+    );
+    assert_eq!(palette.debug_selected(), 0, "普通数字键不直选");
     assert!(
         !palette.debug_status().contains("无法切换到窗口"),
-        "查询非空时不应触发直选：{}",
+        "普通数字键不应触发打开动作：{}",
         palette.debug_status()
+    );
+
+    // 不按 Alt 的 WM_KEYDOWN 数字键同样不直选。
+    send_key(edit, 0x32);
+    assert_eq!(palette.debug_selected(), 0, "未按 Alt 的数字键不直选");
+    assert!(!palette.debug_status().contains("无法切换到窗口"));
+    palette.destroy();
+}
+
+#[test]
+fn alt_digit_swallows_syschar_when_entry_exists() {
+    let _guard = test_guard();
+    let palette = new_palette();
+    palette.debug_set_entries(vec![entry_window(0, "甲"), entry_window(0, "乙")]);
+    let edit = palette.debug_edit_hwnd();
+    let _alt = hold_alt();
+    assert_eq!(
+        send_sys_char(edit, '2'),
+        0,
+        "命中项时吞掉 WM_SYSCHAR，避免 EDIT 蜂鸣"
     );
     palette.destroy();
 }
@@ -496,17 +634,15 @@ fn ime_composition_guard_blocks_selection_enter_and_digit_actions() {
     assert_eq!(palette.debug_selected(), 1, "非组字时方向键恢复");
 
     palette.debug_set_ime_composing(Some(true));
-    send_char(edit, '1');
+    let _alt = hold_alt();
+    send_sys_key(edit, 0x31);
     assert!(
         !palette.debug_status().contains("无法切换到窗口"),
-        "组字期间数字键不直选：{}",
+        "组字期间 Alt+数字不直选：{}",
         palette.debug_status()
     );
-    assert_eq!(
-        palette.debug_query(),
-        "1",
-        "组字期间字符按普通输入交给输入框"
-    );
+    assert_eq!(palette.debug_query(), "", "组字期间 Alt+数字不进入查询文本");
+    drop(_alt);
 
     palette.debug_set_ime_composing(None);
     palette.destroy();

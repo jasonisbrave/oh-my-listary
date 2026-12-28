@@ -833,3 +833,35 @@ impl Drop for HotkeyThread {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn double_alt_tap_triggers_without_other_keys() {
+        let mut detector = DoubleCtrlDetector::for_modifier(350, DoubleModifier::Alt);
+        assert!(!detector.feed(VK_LMENU, true, 0));
+        assert!(!detector.feed(VK_LMENU, false, 30));
+        assert!(!detector.feed(VK_LMENU, true, 100));
+        assert!(
+            detector.feed(VK_LMENU, false, 130),
+            "两次干净的 Alt 点按应触发"
+        );
+    }
+
+    #[test]
+    fn double_alt_tap_is_cancelled_by_digit_pressed_while_alt_held() {
+        // Alt+数字直选：Alt 按住期间按下数字属于"中间出现其他键"，双击检测应作废。
+        let mut detector = DoubleCtrlDetector::for_modifier(350, DoubleModifier::Alt);
+        assert!(!detector.feed(VK_LMENU, true, 0));
+        assert!(!detector.feed(0x31, true, 10));
+        assert!(!detector.feed(0x31, false, 20));
+        assert!(!detector.feed(VK_LMENU, false, 30));
+        assert!(!detector.feed(VK_LMENU, true, 100));
+        assert!(
+            !detector.feed(VK_LMENU, false, 130),
+            "Alt 按下→数字按下→Alt 松开后，紧接着的 Alt 点按不应触发双击"
+        );
+    }
+}
