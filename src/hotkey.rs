@@ -5,8 +5,8 @@
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::fmt;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -346,16 +346,86 @@ impl Drop for ReadyGuard {
     }
 }
 
+/// 热键线程的停止协调状态：主线程置停止标记（并在 tid 已发布时投递 `WM_QUIT`），
+/// 工作线程在创建队列、安装钩子、注册热键、进入消息循环前后都检查标记并退出。
+#[doc(hidden)]
+pub struct StopSignal {
+    stop_requested: AtomicBool,
+    tid: AtomicU32,
+    exited: (Mutex<bool>, Condvar),
+}
+
+impl StopSignal {
+    fn with_exited(exited: bool) -> Self {
+        Self {
+            stop_requested: AtomicBool::new(false),
+            tid: AtomicU32::new(0),
+            exited: (Mutex::new(exited), Condvar::new()),
+        }
+    }
+
+    /// 新建（线程尚未退出）的停止信号。
+    pub fn new() -> Self {
+        Self::with_exited(false)
+    }
+
+    /// 由工作线程在创建消息队列后发布线程 id，供 `PostThreadMessageW(WM_QUIT)` 使用。
+    pub fn publish_tid(&self, tid: u32) {
+        self.tid.store(tid, Ordering::SeqCst);
+    }
+
+    /// 置停止标记；返回应投递 `WM_QUIT` 的线程 id（尚未发布时为 0）。
+    pub fn request_stop(&self) -> u32 {
+        self.stop_requested.store(true, Ordering::SeqCst);
+        self.tid.load(Ordering::SeqCst)
+    }
+
+    /// 工作线程是否已被要求退出。
+    pub fn should_exit(&self) -> bool {
+        self.stop_requested.load(Ordering::SeqCst)
+    }
+
+    /// 标记工作线程已退出并唤醒等待者（由退出守卫调用）。
+    pub fn mark_exited(&self) {
+        let (lock, condvar) = &self.exited;
+        let mut exited = lock.lock().unwrap_or_else(|err| err.into_inner());
+        *exited = true;
+        condvar.notify_all();
+    }
+
+    /// 工作线程是否已退出。
+    pub fn is_exited(&self) -> bool {
+        let (lock, _) = &self.exited;
+        *lock.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    /// 等待工作线程退出最多 `timeout`。
+    pub fn wait_exited(&self, timeout: Duration) -> bool {
+        let (lock, condvar) = &self.exited;
+        let guard = lock.lock().unwrap_or_else(|err| err.into_inner());
+        if *guard {
+            return true;
+        }
+        let (guard, _) = condvar
+            .wait_timeout(guard, timeout)
+            .unwrap_or_else(|err| err.into_inner());
+        *guard
+    }
+}
+
+impl Default for StopSignal {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 struct ExitGuard {
-    inner: Arc<(Mutex<bool>, Condvar)>,
+    signal: Arc<StopSignal>,
 }
 
 impl Drop for ExitGuard {
     fn drop(&mut self) {
-        let (lock, condvar) = &*self.inner;
-        let mut exited = lock.lock().unwrap_or_else(|err| err.into_inner());
-        *exited = true;
-        condvar.notify_all();
+        self.signal.mark_exited();
     }
 }
 
@@ -363,13 +433,21 @@ fn worker_main(
     options: HotkeyOptions,
     notify_hwnd: isize,
     ready_tx: Sender<Result<(), HotkeyError>>,
-    tid: Arc<AtomicU32>,
-    exited: Arc<(Mutex<bool>, Condvar)>,
+    signal: Arc<StopSignal>,
+    gate: Option<Receiver<()>>,
 ) {
     let exit_guard = ExitGuard {
-        inner: Arc::clone(&exited),
+        signal: Arc::clone(&signal),
     };
     let ready = ReadyGuard { tx: Some(ready_tx) };
+
+    // 测试接缝：等待放行信号（或发送端被丢弃）后再开始创建消息队列。
+    if let Some(gate) = gate {
+        let _ = gate.recv();
+    }
+    if signal.should_exit() {
+        return;
+    }
 
     // SAFETY: GetCurrentThreadId 无参数且对任意线程安全。
     let current_tid = unsafe { GetCurrentThreadId() };
@@ -377,7 +455,11 @@ fn worker_main(
     let mut peek_msg = MSG::default();
     // SAFETY: peek_msg 是有效可写 MSG，PM_NOREMOVE 不取走消息。
     let _ = unsafe { PeekMessageW(&mut peek_msg, None, 0, 0, PM_NOREMOVE) };
-    tid.store(current_tid, Ordering::SeqCst);
+    signal.publish_tid(current_tid);
+    // 发布 tid 之前已收到停止请求：直接退出，不安装钩子也不注册热键。
+    if signal.should_exit() {
+        return;
+    }
 
     if options.double_ctrl {
         HOOK_STATE.with(|cell| {
@@ -406,6 +488,11 @@ fn worker_main(
             }
         }
     }
+    if signal.should_exit() {
+        cleanup_hook(&mut hook, false);
+        clear_hook_state();
+        return;
+    }
 
     let mut registered = false;
     if let Some((mods, vk)) = options.hotkey {
@@ -433,11 +520,19 @@ fn worker_main(
             }
         }
     }
+    if signal.should_exit() {
+        cleanup_hook(&mut hook, registered);
+        clear_hook_state();
+        return;
+    }
 
     ready.send(Ok(()));
 
     let mut msg = MSG::default();
     loop {
+        if signal.should_exit() {
+            break;
+        }
         // SAFETY: msg 是有效可写 MSG；GetMessageW 返回值 0 为 WM_QUIT，-1 为错误。
         let result = unsafe { GetMessageW(&mut msg, None, 0, 0) };
         if result.0 <= 0 {
@@ -470,8 +565,7 @@ struct ReadyWait {
 /// 热键线程句柄。
 pub struct HotkeyThread {
     ready: Mutex<ReadyWait>,
-    tid: Arc<AtomicU32>,
-    exited: Arc<(Mutex<bool>, Condvar)>,
+    signal: Arc<StopSignal>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -491,8 +585,7 @@ impl Default for HotkeyThread {
                 rx,
                 cached: Some(Err(HotkeyError::Stopped)),
             }),
-            tid: Arc::new(AtomicU32::new(0)),
-            exited: Arc::new((Mutex::new(true), Condvar::new())),
+            signal: Arc::new(StopSignal::with_exited(true)),
             thread: None,
         }
     }
@@ -501,24 +594,39 @@ impl Default for HotkeyThread {
 impl HotkeyThread {
     /// 启动热键线程；就绪或失败经 `wait_ready` 获取。
     pub fn start(options: HotkeyOptions, notify_hwnd: isize) -> Self {
+        Self::spawn_inner(options, notify_hwnd, None)
+    }
+
+    /// 测试接缝：启动热键线程，并在创建消息队列前等待 `gate` 收到信号（或发送端被丢弃）。
+    #[doc(hidden)]
+    pub fn start_with_gate(
+        options: HotkeyOptions,
+        notify_hwnd: isize,
+        gate: mpsc::Receiver<()>,
+    ) -> Self {
+        Self::spawn_inner(options, notify_hwnd, Some(gate))
+    }
+
+    fn spawn_inner(
+        options: HotkeyOptions,
+        notify_hwnd: isize,
+        gate: Option<mpsc::Receiver<()>>,
+    ) -> Self {
         let (tx, rx) = mpsc::channel();
-        let tid = Arc::new(AtomicU32::new(0));
-        let exited = Arc::new((Mutex::new(false), Condvar::new()));
+        let signal = Arc::new(StopSignal::new());
 
         let worker_tx = tx.clone();
-        let worker_tid = Arc::clone(&tid);
-        let worker_exited = Arc::clone(&exited);
+        let worker_signal = Arc::clone(&signal);
         let spawned = thread::Builder::new()
             .name("oml-hotkey".to_string())
-            .spawn(move || worker_main(options, notify_hwnd, worker_tx, worker_tid, worker_exited));
+            .spawn(move || worker_main(options, notify_hwnd, worker_tx, worker_signal, gate));
 
         match spawned {
             Ok(handle) => {
                 drop(tx);
                 Self {
                     ready: Mutex::new(ReadyWait { rx, cached: None }),
-                    tid,
-                    exited,
+                    signal,
                     thread: Some(handle),
                 }
             }
@@ -526,12 +634,10 @@ impl HotkeyThread {
                 let _ = tx.send(Err(HotkeyError::RegistrationFailed(format!(
                     "无法创建热键线程：{err}"
                 ))));
-                let (lock, _) = &*exited;
-                *lock.lock().unwrap_or_else(|err| err.into_inner()) = true;
+                signal.mark_exited();
                 Self {
                     ready: Mutex::new(ReadyWait { rx, cached: None }),
-                    tid,
-                    exited,
+                    signal,
                     thread: None,
                 }
             }
@@ -558,57 +664,30 @@ impl HotkeyThread {
         }
     }
 
-    fn is_exited(&self) -> bool {
-        let (lock, _) = &*self.exited;
-        *lock.lock().unwrap_or_else(|err| err.into_inner())
-    }
-
-    fn wait_exited(&self, timeout: Duration) -> bool {
-        let (lock, condvar) = &*self.exited;
-        let guard = lock.lock().unwrap_or_else(|err| err.into_inner());
-        if *guard {
-            return true;
-        }
-        let (guard, _) = condvar
-            .wait_timeout(guard, timeout)
-            .unwrap_or_else(|err| err.into_inner());
-        *guard
-    }
-
     /// 请求线程退出并等待最多 `timeout`；`true` 表示线程已退出并完成 join。
     ///
-    /// 超时记一条 `logging::error` 并保留线程句柄，不 join、返回 `false`。
+    /// 无论 tid 是否已发布都会先置停止标记：工作线程在创建队列、安装钩子、注册热键与
+    /// 进入消息循环前都会检查该标记，已发布 tid 时再补投 `WM_QUIT` 唤醒消息循环。
+    /// 超时只记一条 `logging::error` 并保留线程句柄返回 `false`；线程已被要求退出，
+    /// 后续 `stop_timeout` 或 `Drop` 会继续 join，不会留下仍持有钩子的游离线程。
     pub fn stop_timeout(&mut self, timeout: Duration) -> bool {
         let Some(thread) = self.thread.take() else {
             return true;
         };
-        let deadline = Instant::now() + timeout;
-        let mut tid = self.tid.load(Ordering::SeqCst);
-        while tid == 0 && !self.is_exited() {
-            let now = Instant::now();
-            if now >= deadline {
-                crate::logging::error("停止热键线程超时：线程尚未就绪");
-                self.thread = Some(thread);
-                return false;
-            }
-            thread::sleep(
-                deadline
-                    .saturating_duration_since(now)
-                    .min(Duration::from_millis(1)),
-            );
-            tid = self.tid.load(Ordering::SeqCst);
-        }
-        if tid != 0 && !self.is_exited() {
-            // SAFETY: tid 由工作线程在创建消息队列后发布，close 仍存活时 PostThreadMessageW 有效。
-            if let Err(err) = unsafe { PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0)) } {
+        let tid = self.signal.request_stop();
+        if tid != 0 && !self.signal.is_exited() {
+            // SAFETY: tid 由工作线程在创建消息队列后发布，线程仍存活时 PostThreadMessageW 有效；
+            // 线程已退出时调用失败，忽略。
+            if let Err(err) = unsafe { PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0)) }
+                && !self.signal.is_exited()
+            {
                 crate::logging::warn(&format!(
                     "向热键线程投递 WM_QUIT 失败：{}",
                     WinError::from_core(&err)
                 ));
             }
         }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if self.wait_exited(remaining) {
+        if self.signal.wait_exited(timeout) {
             if thread.join().is_err() {
                 crate::logging::error("热键线程退出时发生 panic");
             }
@@ -628,6 +707,16 @@ impl HotkeyThread {
 
 impl Drop for HotkeyThread {
     fn drop(&mut self) {
-        self.stop();
+        if self.stop_timeout(Duration::from_secs(3)) {
+            return;
+        }
+        // 停止标记与 WM_QUIT 已发出，工作线程不会再安装/保留钩子或停留在消息循环；
+        // 阻塞 join 防止留下仍持有键盘钩子的游离线程。
+        if let Some(thread) = self.thread.take() {
+            crate::logging::error("热键线程停止超时，Drop 阻塞等待其退出");
+            if thread.join().is_err() {
+                crate::logging::error("热键线程退出时发生 panic");
+            }
+        }
     }
 }

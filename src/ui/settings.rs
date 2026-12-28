@@ -419,6 +419,14 @@ impl SettingsDialog {
         let _ = unsafe { SetFocus(Some(hwnd)) };
     }
 
+    /// 重新调用 `index_status` 钩子刷新索引状态行；窗口未打开时无操作。
+    pub fn refresh_index_status(&self) {
+        if !self.is_open() {
+            return;
+        }
+        refresh_status(HWND(self.hwnd.get() as *mut c_void));
+    }
+
     pub fn close(&self) {
         let raw = self.hwnd.get();
         if raw == 0 {

@@ -62,7 +62,7 @@ impl Drop for EnvGuard {
 }
 
 #[test]
-fn run_returns_zero_when_instance_lock_already_held() {
+fn run_returns_duplicate_exit_code_when_instance_lock_already_held() {
     let _env_lock = lock_env();
     let env = EnvGuard::new();
 
@@ -73,7 +73,7 @@ fn run_returns_zero_when_instance_lock_already_held() {
     let code = thread::spawn(oml::app::run)
         .join()
         .expect("run() 线程不应 panic");
-    assert_eq!(code, 0, "重复实例应返回退出码 0");
+    assert_eq!(code, 3, "重复实例应返回退出码 3");
     assert!(
         started.elapsed() < Duration::from_secs(5),
         "重复实例应立即退出，实际耗时 {:?}",

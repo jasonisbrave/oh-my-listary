@@ -13,7 +13,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 use windows::core::PCWSTR;
 
-use crate::search::normalize_text;
+use crate::search::{normalize_text, normalized_char_indices};
 use crate::ui::layout::{Layout, RowKind, layout};
 use crate::ui::model::{Entry, PaletteModel};
 use crate::ui::theme::Theme;
@@ -343,24 +343,31 @@ fn draw_entry(
     } else {
         theme.hit_text_color()
     };
-    let (primary, secondary, primary_hits, secondary_hits) = match entry {
-        Entry::Window { item, scored } => (
-            item.title.as_str(),
-            if show_process {
-                item.exe_name.as_str()
-            } else {
-                ""
-            },
-            scored.title_hits.as_slice(),
-            scored.exe_hits.as_slice(),
-        ),
-        Entry::File { scored } => (
-            scored.hit.name.as_str(),
-            scored.hit.parent.as_str(),
-            scored.name_hits.as_slice(),
-            &[][..],
-        ),
-    };
+    let (primary, secondary, primary_hits, secondary_hits): (&str, &str, Vec<usize>, Vec<usize>) =
+        match entry {
+            // 窗口命中是原始标题/进程名 UTF-16 码元下标，换算为规范化文本的字符下标再绘制。
+            Entry::Window { item, scored } => (
+                item.title.as_str(),
+                if show_process {
+                    item.exe_name.as_str()
+                } else {
+                    ""
+                },
+                normalized_char_indices(&item.title, &scored.title_hits),
+                if show_process {
+                    normalized_char_indices(&item.exe_name, &scored.exe_hits)
+                } else {
+                    Vec::new()
+                },
+            ),
+            // 文件 `name_hits` 已是规范化名字文本中的字符下标。
+            Entry::File { scored } => (
+                scored.hit.name.as_str(),
+                scored.hit.parent.as_str(),
+                scored.name_hits.clone(),
+                Vec::new(),
+            ),
+        };
     let content = Rect {
         left: rect.left + theme.text_padding(),
         top: rect.top,
@@ -389,7 +396,7 @@ fn draw_entry(
         hdc,
         primary_rect,
         primary,
-        primary_hits,
+        &primary_hits,
         theme.list_font(),
         base_color,
         hit_color,
@@ -413,7 +420,7 @@ fn draw_entry(
                 hdc,
                 secondary_rect,
                 secondary,
-                secondary_hits,
+                &secondary_hits,
                 theme.list_font(),
                 secondary_color,
                 hit_color,

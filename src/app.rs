@@ -3,9 +3,9 @@
 //! 负责 DPI 感知、单实例互斥量、配置加载、托盘/热键/文件搜索线程的启动与协作。
 //!
 //! 退出码约定：
-//! - `0`：正常退出（含已有实例运行时本实例直接退出）
+//! - `0`：正常退出
 //! - `2`：启动失败（控制窗口、热键线程、面板创建失败或热键线程启动失败）
-//! - `3`：单实例互斥量获取失败（非重复实例错误）
+//! - `3`：已有实例在运行（已向它发送唤出面板请求后退出），或单实例互斥量获取失败
 //! - `4`：清理阶段热键线程未能在时限内退出
 
 use std::mem::size_of;
@@ -28,10 +28,11 @@ use crate::config::{self, Config, InstanceIdentity};
 use crate::everything::EverythingClient;
 use crate::filesearch::{FileResults, FileSearchWorker};
 use crate::hotkey::{HotkeyError, HotkeyOptions, HotkeyThread, parse_hotkey};
-use crate::index_service::{IndexService, ServiceStatus};
+use crate::index_service::{IndexService, ScanSummary, ServiceStatus};
 use crate::logging;
 use crate::messages::{
-    ControlAction, WM_APP_FILE_RESULT, WM_APP_HOTKEY, WM_APP_PROBE_RESULT, WM_APP_TRAY, WM_CONTROL,
+    ControlAction, WM_APP_FILE_RESULT, WM_APP_HOTKEY, WM_APP_PROBE_RESULT, WM_APP_SCAN_FINISHED,
+    WM_APP_TRAY, WM_CONTROL,
 };
 use crate::single_instance::InstanceLock;
 use crate::tray::{Tray, TrayCommand, TrayMenuItem};
@@ -207,17 +208,87 @@ pub fn tray_tip_text(paused: bool, index_status: Option<&str>) -> String {
     }
 }
 
+/// 目录监听降级提示（设置窗口状态行与托盘提示共用）。
+pub const WATCH_DEGRADED_TEXT: &str = "目录监听已暂停，重启应用后恢复";
+
 /// 根据索引服务状态生成托盘提示（对应 Python `_tray_tip`）。
+///
+/// 目录监听降级时在索引行后追加 [`WATCH_DEGRADED_TEXT`]；没有索引行时单独显示该提示。
 pub fn tray_tip_for_status(paused: bool, status: Option<&ServiceStatus>) -> String {
-    let line = status.filter(|s| s.scanning || s.active).map(|s| {
-        let count = format_count(s.entries.max(0));
-        if s.scanning {
-            format!("文件索引：扫描中 {count} 项")
+    let line = status.and_then(|s| {
+        let index_line = if s.scanning || s.active {
+            let count = format_count(s.entries.max(0));
+            Some(if s.scanning {
+                format!("文件索引：扫描中 {count} 项")
+            } else {
+                format!("文件索引：{count} 项")
+            })
         } else {
-            format!("文件索引：{count} 项")
+            None
+        };
+        match (index_line, s.watch_degraded) {
+            (Some(line), true) => Some(format!("{line}；{WATCH_DEGRADED_TEXT}")),
+            (Some(line), false) => Some(line),
+            (None, true) => Some(WATCH_DEGRADED_TEXT.to_string()),
+            (None, false) => None,
         }
     });
     tray_tip_text(paused, line.as_deref())
+}
+
+/// 重建结果文案：成功显示条目数（有错误时附错误数），失败显示最近错误或「未知错误」。
+pub fn rebuild_result_text(summary: &ScanSummary, entries: i64) -> String {
+    if summary.ok {
+        let count = format_count(entries.max(0));
+        if summary.errors > 0 {
+            format!("重建完成（{count} 个条目，{} 个错误）", summary.errors)
+        } else {
+            format!("重建完成（{count} 个条目）")
+        }
+    } else {
+        let reason = summary
+            .last_error
+            .as_deref()
+            .map(str::trim)
+            .filter(|reason| !reason.is_empty())
+            .unwrap_or("未知错误");
+        if summary.errors > 0 {
+            format!("重建中断或失败：{reason}（{} 个错误）", summary.errors)
+        } else {
+            format!("重建中断或失败：{reason}")
+        }
+    }
+}
+
+/// 索引状态附加提示：监听降级、监听根启动失败、重建结果；无附加项时为空。
+pub fn status_notices(status: Option<&ServiceStatus>) -> Vec<String> {
+    let Some(status) = status else {
+        return Vec::new();
+    };
+    let mut notices = Vec::new();
+    if status.watch_degraded {
+        notices.push(WATCH_DEGRADED_TEXT.to_string());
+    }
+    if !status.watcher_failed_roots.is_empty() {
+        notices.push(format!(
+            "{} 个目录监听启动失败",
+            status.watcher_failed_roots.len()
+        ));
+    }
+    if let Some(summary) = status.last_scan.as_ref().filter(|summary| summary.rebuild) {
+        notices.push(rebuild_result_text(summary, status.entries));
+    }
+    notices
+}
+
+/// 把附加提示用「；」拼到基础状态文案后。
+fn append_status_notices(base: String, status: Option<&ServiceStatus>) -> String {
+    let notices = status_notices(status);
+    if notices.is_empty() {
+        base
+    } else {
+        format!("{base}；{}", notices.join("；"))
+    }
 }
 
 /// 设置窗口文件搜索区显示的索引状态文本（对应 Python `_index_status_text`）。
@@ -239,6 +310,8 @@ pub fn index_status_text(status: Option<&ServiceStatus>) -> String {
 
 /// 按模式、配置与 Everything 可用性区分的索引状态文字（供设置窗口与 CLI 使用）。
 /// `status` 为 `None` 时按模式与 Everything 可用性推断（CLI 无法直接读取运行中服务的状态）。
+///
+/// 运行中服务有附加提示（监听降级、监听根启动失败、重建结果）时用「；」追加在基础文案后。
 pub fn index_status_text_for(
     mode: &str,
     configured: bool,
@@ -253,16 +326,16 @@ pub fn index_status_text_for(
         Some(status) => status.active || status.scanning,
         None => mode != "everything" && (mode == "builtin" || !everything_available),
     };
-    if active {
-        return "自建索引启用中".to_string();
-    }
-    if mode == "everything" {
-        return "自建索引已停用（仅使用 Everything）".to_string();
-    }
-    if everything_available {
-        return "自建索引已停用（Everything 可用）".to_string();
-    }
-    "自建索引未启用".to_string()
+    let base = if active {
+        "自建索引启用中".to_string()
+    } else if mode == "everything" {
+        "自建索引已停用（仅使用 Everything）".to_string()
+    } else if everything_available {
+        "自建索引已停用（Everything 可用）".to_string()
+    } else {
+        "自建索引未启用".to_string()
+    };
+    append_status_notices(base, status)
 }
 
 /// 自建索引能否运行：配置了根目录，或者没配置时能落到默认根（本地固定盘）。
@@ -440,6 +513,8 @@ struct ControlState {
     control_hwnd: isize,
     shutting_down: bool,
     last_index_scanning: bool,
+    /// 上一次观察到的 `watch_degraded`，用于只在 false→true 时记一次日志。
+    last_watch_degraded: bool,
 }
 
 /// 短暂把面板从窗口状态中取出，调用期间不持有 [`msg::StateCell`] 借用。
@@ -564,19 +639,57 @@ pub fn run() -> i32 {
 
     let lock = match InstanceLock::acquire(&identity) {
         Ok(lock) => lock,
-        Err(err) => {
-            if err.is_win32(ERROR_ALREADY_EXISTS.0) {
-                logging::info("已有 oh-my-listary 实例在运行，本实例退出");
-                return 0;
+        Err(err) => match instance_lock_outcome(Some(&err)) {
+            InstanceLockOutcome::ToggleExisting => {
+                // 与 Python 版 `omlw.pyw` / `oml run` 一致：已有实例时向控制窗口发 Toggle 唤出面板，
+                // 再以退出码 3 退出（投递失败也只记日志，不启动第二个实例）。
+                let action = duplicate_instance_action();
+                if !crate::cli::post_control_action(action) {
+                    logging::warn("已有 oh-my-listary 实例在运行，但唤出面板的消息投递失败");
+                } else {
+                    logging::info("已有 oh-my-listary 实例在运行，已请求唤出面板，本实例退出");
+                }
+                return DUPLICATE_INSTANCE_EXIT_CODE;
             }
-            logging::error(&format!("获取单实例互斥量失败：{err}"));
-            return 3;
-        }
+            InstanceLockOutcome::Failed => {
+                logging::error(&format!("获取单实例互斥量失败：{err}"));
+                return DUPLICATE_INSTANCE_EXIT_CODE;
+            }
+            InstanceLockOutcome::Start => unreachable!("错误分支不会返回 Start"),
+        },
     };
 
     let code = run_instance(&identity, &config);
     drop(lock);
     code
+}
+
+/// 已有实例运行时，本实例向它发送的控制动作（与 Python `ACTION_TOGGLE` 一致）。
+pub const fn duplicate_instance_action() -> ControlAction {
+    ControlAction::Toggle
+}
+
+/// 已有实例运行或互斥量获取失败时的退出码（与 Python `omlw.pyw` / `oml run` 一致）。
+pub const DUPLICATE_INSTANCE_EXIT_CODE: i32 = 3;
+
+/// 单实例启动决策。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstanceLockOutcome {
+    /// 本实例拿到互斥量：正常启动。
+    Start,
+    /// 已有实例在运行：发送 [`duplicate_instance_action`] 后退出。
+    ToggleExisting,
+    /// 其他互斥量错误：记录错误后退出。
+    Failed,
+}
+
+/// 根据 `InstanceLock::acquire` 的错误决定下一步（纯函数，便于测试）。
+pub fn instance_lock_outcome(error: Option<&WinError>) -> InstanceLockOutcome {
+    match error {
+        None => InstanceLockOutcome::Start,
+        Some(err) if err.is_win32(ERROR_ALREADY_EXISTS.0) => InstanceLockOutcome::ToggleExisting,
+        Some(_) => InstanceLockOutcome::Failed,
+    }
 }
 
 /// 从配置解析热键选项（纯函数，不注册热键、不记日志）。
@@ -645,6 +758,11 @@ fn run_instance(identity: &InstanceIdentity, config: &Config) -> i32 {
     let service = Arc::new(IndexService::new(&config.file_search.builtin, &data_dir));
     runtime.index_service = Some(Arc::clone(&service));
     worker.set_index_service(Some(Arc::clone(&service)));
+    // 扫描完成回调运行在扫描线程：只投递消息，不阻塞、不直接碰窗口。
+    let hook_hwnd = control_hwnd;
+    service.set_scan_finished_hook(Some(Arc::new(move |_summary: ScanSummary| {
+        let _ = msg::post_message(hook_hwnd, WM_APP_SCAN_FINISHED, 0, 0);
+    })));
     if let Err(err) = service.start() {
         runtime
             .backend
@@ -696,6 +814,7 @@ fn run_instance(identity: &InstanceIdentity, config: &Config) -> i32 {
             control_hwnd,
             shutting_down: false,
             last_index_scanning: false,
+            last_watch_degraded: false,
         },
     );
 
@@ -1189,8 +1308,19 @@ fn apply_tray_tip(
     tray: Option<&Tray>,
 ) {
     let status = tray_status(service);
-    let scanning = status.as_ref().is_some_and(|s| s.scanning);
-    let tip = tray_tip_for_status(paused, status.as_ref());
+    apply_tray_tip_for_status(control_hwnd, paused, status.as_ref(), has_tray, tray);
+}
+
+/// 用已读取的索引状态刷新托盘提示与扫描定时器。
+fn apply_tray_tip_for_status(
+    control_hwnd: isize,
+    paused: bool,
+    status: Option<&ServiceStatus>,
+    has_tray: bool,
+    tray: Option<&Tray>,
+) {
+    let scanning = status.is_some_and(|s| s.scanning);
+    let tip = tray_tip_for_status(paused, status);
     if let Some(tray) = tray
         && !tray.set_tooltip(&tip)
     {
@@ -1213,6 +1343,23 @@ fn apply_tray_tip(
     }
 }
 
+/// 监听降级日志去重：只在 false→true 时返回 `true`。
+pub fn watch_degraded_transition(previous: bool, current: bool) -> bool {
+    !previous && current
+}
+
+/// 观察到新的 `watch_degraded` 状态；只在 false→true 时记一次日志。
+fn note_watch_degraded(cell: &msg::StateCell<ControlState>, degraded: bool) {
+    let should_log = cell.with(|state| {
+        let should_log = watch_degraded_transition(state.last_watch_degraded, degraded);
+        state.last_watch_degraded = degraded;
+        should_log
+    });
+    if should_log {
+        logging::warn(&format!("目录监听已降级：{WATCH_DEGRADED_TEXT}"));
+    }
+}
+
 /// 刷新托盘提示；扫描进行中时启动每秒定时器，扫描结束后停止。
 fn refresh_tray_tip(cell: &msg::StateCell<ControlState>) {
     let (control_hwnd, paused, service, has_tray) = cell.with(|state| {
@@ -1224,10 +1371,14 @@ fn refresh_tray_tip(cell: &msg::StateCell<ControlState>) {
         )
     });
     let lease = TrayLease::take(cell);
-    apply_tray_tip(
+    let status = tray_status(service.as_ref());
+    if let Some(status) = status.as_ref() {
+        note_watch_degraded(cell, status.watch_degraded);
+    }
+    apply_tray_tip_for_status(
         control_hwnd,
         paused,
-        service.as_ref(),
+        status.as_ref(),
         has_tray,
         lease.as_ref().map(TrayLease::tray),
     );
@@ -1503,6 +1654,23 @@ fn open_settings(cell: &msg::StateCell<ControlState>) {
     }
 }
 
+/// 设置窗口打开时刷新其索引状态行（扫描完成后由 `WM_APP_SCAN_FINISHED` 触发）。
+fn refresh_settings_status(cell: &msg::StateCell<ControlState>) {
+    let dialog = cell.with(|state| state.runtime.settings.take());
+    let Some(dialog) = dialog else {
+        return;
+    };
+    if dialog.is_open() {
+        dialog.refresh_index_status();
+    }
+    if cell
+        .try_with(|state| state.runtime.settings = Some(dialog))
+        .is_none()
+    {
+        logging::warn("恢复设置窗口状态失败：控制窗口状态不可用");
+    }
+}
+
 fn rebuild_index(cell: &msg::StateCell<ControlState>) -> Result<(), String> {
     let service = cell.with(|state| state.runtime.index_service.clone());
     let Some(service) = service else {
@@ -1642,6 +1810,12 @@ fn handle_control_message(
         }
         WM_APP_INDEX_SWITCHED => {
             refresh_tray_tip(cell);
+            0
+        }
+        WM_APP_SCAN_FINISHED => {
+            // 扫描线程只投递消息；这里刷新托盘提示与设置窗口索引状态行（含重建结果文案）。
+            refresh_tray_tip(cell);
+            refresh_settings_status(cell);
             0
         }
         WM_APP_PROBE_RESULT => {
@@ -1947,6 +2121,7 @@ pub mod testing {
                 control_hwnd: 0,
                 shutting_down: false,
                 last_index_scanning: false,
+                last_watch_degraded: false,
             });
             Self {
                 cell,
@@ -2020,6 +2195,7 @@ pub mod testing {
                     control_hwnd,
                     shutting_down: false,
                     last_index_scanning: false,
+                    last_watch_degraded: false,
                 },
             );
             Ok(Self {
