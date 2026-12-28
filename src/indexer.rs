@@ -15,8 +15,8 @@ use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, GetDriveTypeW, GetFileInformationByHandle,
-    GetLogicalDriveStringsW, OPEN_EXISTING,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, GetDiskFreeSpaceExW, GetDriveTypeW,
+    GetFileInformationByHandle, GetLogicalDriveStringsW, OPEN_EXISTING,
 };
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::core::PCWSTR;
@@ -97,6 +97,8 @@ const WAL_AUTOCHECKPOINT_DEFAULT: i64 = 1000;
 const META_COUNT_ENTRIES: &str = "count_entries";
 const META_COUNT_DIRS: &str = "count_dirs";
 const META_COUNT_FILES: &str = "count_files";
+/// 迁移/打开时需要补做 VACUUM 的持久化标记；成功回收空间后删除。
+const META_VACUUM_PENDING: &str = "vacuum_pending";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IndexError {
@@ -708,6 +710,22 @@ pub type IndexConnTestHook = Arc<dyn Fn(&Connection) + Send + Sync>;
 #[doc(hidden)]
 pub static DELETE_BEFORE_STATEMENT_HOOK: Mutex<Option<IndexConnTestHook>> = Mutex::new(None);
 
+/// 迁移阶段测试钩子：拿到连接并返回 `Err` 时中止当前步骤（提交前失败会回滚）。
+#[doc(hidden)]
+pub type MigrationConnHook = Arc<dyn Fn(&Connection) -> Result<(), String> + Send + Sync>;
+
+/// `FileIndex::open_with_test_hooks` 的实例级迁移钩子（仅测试使用，默认全部 `None`）。
+#[doc(hidden)]
+#[derive(Clone, Default)]
+pub struct MigrationTestHooks {
+    /// 迁移建表并写入标记之后、事务提交之前调用；返回 `Err` 触发回滚。
+    pub before_commit: Option<MigrationConnHook>,
+    /// 覆盖 VACUUM 步骤；返回 `Err` 模拟 VACUUM 失败（`None` 时执行真实 `VACUUM`）。
+    pub vacuum: Option<MigrationConnHook>,
+    /// 覆盖磁盘可用空间预检读数（字节）。
+    pub available_bytes: Option<u64>,
+}
+
 fn run_conn_test_hook(hook: &Mutex<Option<IndexConnTestHook>>, conn: &Connection) {
     let callback = hook
         .lock()
@@ -734,6 +752,34 @@ impl FileIndex {
         roots: Option<&[String]>,
         exclude_names: &[String],
         exclude_paths: &[String],
+    ) -> Result<FileIndex, IndexError> {
+        Self::open_inner(
+            data_dir,
+            roots,
+            exclude_names,
+            exclude_paths,
+            &MigrationTestHooks::default(),
+        )
+    }
+
+    /// 测试入口：与 [`FileIndex::open`] 相同，但可注入迁移/VACUUM/空间预检钩子。
+    #[doc(hidden)]
+    pub fn open_with_test_hooks(
+        data_dir: &Path,
+        roots: Option<&[String]>,
+        exclude_names: &[String],
+        exclude_paths: &[String],
+        hooks: MigrationTestHooks,
+    ) -> Result<FileIndex, IndexError> {
+        Self::open_inner(data_dir, roots, exclude_names, exclude_paths, &hooks)
+    }
+
+    fn open_inner(
+        data_dir: &Path,
+        roots: Option<&[String]>,
+        exclude_names: &[String],
+        exclude_paths: &[String],
+        migration_hooks: &MigrationTestHooks,
     ) -> Result<FileIndex, IndexError> {
         run_test_hook(&OPEN_HOOK);
         let resolved_roots: Vec<String> = match roots {
@@ -788,7 +834,7 @@ impl FileIndex {
             Connection::open(&db_path).map_err(|error| IndexError::Open(error.to_string()))?;
         conn.busy_timeout(Duration::from_secs(30))
             .map_err(sqlite_error)?;
-        initialize_schema(&conn).map_err(sqlite_error)?;
+        initialize_schema(&conn, &db_path, migration_hooks)?;
 
         let errors = read_meta(&conn, "last_errors")
             .map_err(sqlite_error)?
@@ -2431,23 +2477,99 @@ fn search_path_contains(
     rows.collect()
 }
 
-fn initialize_schema(conn: &Connection) -> rusqlite::Result<()> {
-    conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
-    let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+fn initialize_schema(
+    conn: &Connection,
+    db_path: &Path,
+    hooks: &MigrationTestHooks,
+) -> Result<(), IndexError> {
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(sqlite_error)?;
+    let migrating_legacy = version != i64::from(SCHEMA_VERSION) && version != 0;
+    if migrating_legacy {
+        let db_size = fs::metadata(db_path).map(|meta| meta.len()).unwrap_or(0);
+        let required = db_size / 10;
+        let available = match hooks.available_bytes {
+            Some(bytes) => bytes,
+            None => disk_available_bytes(db_path).unwrap_or(u64::MAX),
+        };
+        if available < required {
+            return Err(IndexError::Open(format!(
+                "磁盘空间不足，无法升级索引库：至少需要 {required} 字节可用空间，当前仅 {available} 字节"
+            )));
+        }
+    }
+    conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")
+        .map_err(sqlite_error)?;
     if version != i64::from(SCHEMA_VERSION) {
-        conn.execute_batch(
+        let legacy = version != 0;
+        // 丢弃旧表、建 v3 表、写 user_version 与待 VACUUM 标记放在同一事务：
+        // 提交前任一步失败都回滚为完整旧库，下次打开重试迁移。
+        let tx = conn.unchecked_transaction().map_err(sqlite_error)?;
+        tx.execute_batch(
             "DROP TABLE IF EXISTS entries; DROP TABLE IF EXISTS dirs; DROP TABLE IF EXISTS meta;",
-        )?;
-        create_schema(conn)?;
-        conn.execute_batch(&format!("PRAGMA user_version={SCHEMA_VERSION}"))?;
-        // v2 → v3 沿用丢弃重建；旧库可能有 1 GB 以上旧页，重建后 VACUUM 回收空间。
-        if version != 0 {
-            conn.execute_batch("VACUUM")?;
+        )
+        .map_err(sqlite_error)?;
+        create_schema(&tx).map_err(sqlite_error)?;
+        tx.execute_batch(&format!("PRAGMA user_version={SCHEMA_VERSION}"))
+            .map_err(sqlite_error)?;
+        if legacy {
+            write_meta(&tx, META_VACUUM_PENDING, "1").map_err(sqlite_error)?;
+        }
+        if let Some(hook) = &hooks.before_commit
+            && let Err(message) = hook(&tx)
+        {
+            return Err(IndexError::Sqlite(format!(
+                "索引库迁移提交前失败：{message}"
+            )));
+        }
+        tx.commit().map_err(sqlite_error)?;
+        if legacy {
+            try_vacuum_index(conn, hooks, "升级");
         }
     } else {
-        create_schema(conn)?;
+        create_schema(conn).map_err(sqlite_error)?;
+        let pending = read_meta(conn, META_VACUUM_PENDING).map_err(sqlite_error)?;
+        if pending.as_deref() == Some("1") {
+            try_vacuum_index(conn, hooks, "补做");
+        }
     }
     Ok(())
+}
+
+/// 执行或注入 VACUUM：成功清除待回收标记，失败只记 warn 并保留标记供下次打开重试。
+fn try_vacuum_index(conn: &Connection, hooks: &MigrationTestHooks, phase: &str) {
+    let result = match &hooks.vacuum {
+        Some(hook) => hook(conn),
+        None => conn
+            .execute_batch("VACUUM")
+            .map_err(|error| error.to_string()),
+    };
+    match result {
+        Ok(()) => {
+            if let Err(error) = conn.execute(
+                "DELETE FROM meta WHERE key=?1",
+                params![META_VACUUM_PENDING],
+            ) {
+                crate::logging::warn(&format!(
+                    "索引库{phase} VACUUM 成功但清除待回收标记失败：{error}"
+                ));
+            }
+        }
+        Err(error) => crate::logging::warn(&format!(
+            "索引库{phase} VACUUM 失败，将在下次打开时重试：{error}"
+        )),
+    }
+}
+
+/// 查询数据库文件所在卷的可用空间（字节）；查询失败返回 `None`。
+fn disk_available_bytes(path: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut available: u64 = 0;
+    unsafe { GetDiskFreeSpaceExW(PCWSTR(wide.as_ptr()), Some(&mut available), None, None) }
+        .ok()
+        .map(|()| available)
 }
 
 fn create_schema(conn: &Connection) -> rusqlite::Result<()> {
