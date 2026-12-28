@@ -8,7 +8,7 @@ use oml::search::Scored;
 use oml::ui::model::{Entry, PaletteModel};
 use oml::ui::{
     FILE_MENU_ACTIONS, MenuAction, Palette, WINDOW_MENU_ACTIONS, debug_alt_digit_swallowed,
-    row_menu_items, set_clipboard_text,
+    debug_alt_syschar_forwarded, row_menu_items, set_clipboard_text,
 };
 use oml::win::msg;
 use oml::win::window::WindowItem;
@@ -449,18 +449,49 @@ fn alt_digit_selects_nth_entry_with_nonempty_query() {
     palette.destroy();
 }
 
+fn ten_windows() -> Vec<Entry> {
+    (0..10)
+        .map(|index| entry_window(index as isize + 1, &format!("窗口{index}")))
+        .collect()
+}
+
 #[test]
 fn alt_numpad_digit_sequence_does_not_select_and_is_not_swallowed() {
     let _guard = test_guard();
     let palette = new_palette();
-    palette.debug_set_entries(vec![entry_window(0, "甲"), entry_window(0, "乙")]);
+    palette.debug_set_entries(ten_windows());
     let edit = palette.debug_edit_hwnd();
     let _alt = hold_alt();
 
-    // Windows Alt 码输入：Alt+0169 逐个小键盘数字按下，不能被直选吞掉。
+    // Windows Alt 码输入：Alt+0169 逐个小键盘数字按下（WM_SYSKEYDOWN + WM_SYSCHAR），
+    // 真实消息里小键盘数字的 WM_SYSCHAR lParam 不带扩展位（bit 24 = 0），不能被直选吞掉。
     let before = debug_alt_digit_swallowed();
-    for vk in [VK_NUMPAD0.0, VK_NUMPAD1.0, VK_NUMPAD6.0, VK_NUMPAD9.0] {
+    let forwarded_before = debug_alt_syschar_forwarded();
+    for (index, (vk, ch)) in [
+        (VK_NUMPAD0.0, '0'),
+        (VK_NUMPAD1.0, '1'),
+        (VK_NUMPAD6.0, '6'),
+        (VK_NUMPAD9.0, '9'),
+    ]
+    .into_iter()
+    .enumerate()
+    {
         send_sys_key(edit, vk);
+        assert_eq!(
+            send_sys_char_with_lparam(edit, ch, 0),
+            0,
+            "小键盘 WM_SYSCHAR（bit 24 = 0）放行交回 EDIT"
+        );
+        assert_eq!(
+            debug_alt_syschar_forwarded(),
+            forwarded_before + index as u64 + 1,
+            "小键盘 WM_SYSCHAR（bit 24 = 0）应原样交回 EDIT，不被面板吞掉"
+        );
+        assert_eq!(
+            debug_alt_digit_swallowed(),
+            before,
+            "小键盘数字 {vk:#x} 的 SYSKEYDOWN/SYSCHAR 不被面板吞掉"
+        );
         send_key(edit, vk);
     }
     assert_eq!(
@@ -469,14 +500,13 @@ fn alt_numpad_digit_sequence_does_not_select_and_is_not_swallowed() {
         "Alt+小键盘数字消息应原样交回 EDIT，不被面板吞掉"
     );
     assert_eq!(palette.debug_selected(), 0, "小键盘数字不移动选中项");
-    assert_eq!(palette.debug_query(), "", "小键盘数字不进入查询文本");
     assert!(
         !palette.debug_status().contains("无法切换到窗口"),
         "小键盘数字不触发打开动作：{}",
         palette.debug_status()
     );
 
-    // 小键盘数字对应的 WM_SYSCHAR 带扩展键位（bit 24），同样放行。
+    // 小键盘数字对应的 WM_SYSCHAR 带扩展键位（bit 24 = 1）时同样放行。
     let extended = 1isize << 24;
     send_sys_char_with_lparam(edit, '2', extended);
     assert_eq!(
@@ -485,7 +515,19 @@ fn alt_numpad_digit_sequence_does_not_select_and_is_not_swallowed() {
         "带扩展键位的 WM_SYSCHAR（小键盘）不被吞掉"
     );
 
+    // Alt 码字符最终由 EDIT 收到进入查询框。
+    for ch in ['0', '1', '6', '9'] {
+        send_char(edit, ch);
+    }
+    assert_eq!(
+        palette.debug_query(),
+        "0169",
+        "小键盘 Alt 码字符应进入查询文本（EDIT 收到），而不是被面板拦截"
+    );
+
     // 对照：主键盘 Alt+2 命中并吞掉消息。
+    palette.debug_set_query("");
+    palette.debug_set_entries(ten_windows());
     send_sys_key(edit, 0x32);
     assert_eq!(palette.debug_selected(), 1, "主键盘 Alt+2 仍直选第 2 项");
     assert_eq!(
@@ -527,24 +569,80 @@ fn digit_key_types_into_query_when_query_empty() {
 fn alt_digit_swallows_syschar_when_entry_exists() {
     let _guard = test_guard();
     let palette = new_palette();
-    palette.debug_set_entries(vec![entry_window(0, "甲"), entry_window(0, "乙")]);
+    palette.debug_set_entries(ten_windows());
     let edit = palette.debug_edit_hwnd();
     let _alt = hold_alt();
+    let before = debug_alt_digit_swallowed();
+
+    // 主键盘 Alt+2 命中后，只吞对应的下一次 WM_SYSCHAR（bit 24 = 0，真实消息形态）。
+    send_sys_key(edit, 0x32);
+    assert_eq!(
+        debug_alt_digit_swallowed(),
+        before + 1,
+        "主键盘 Alt+2 命中并吞掉 SYSKEYDOWN"
+    );
     assert_eq!(
         send_sys_char(edit, '2'),
         0,
-        "命中项时吞掉 WM_SYSCHAR，避免 EDIT 蜂鸣"
-    );
-    let before = debug_alt_digit_swallowed();
-    assert_eq!(
-        send_sys_char_with_lparam(edit, '2', 1isize << 24),
-        0,
-        "小键盘 WM_SYSCHAR 放行交回 EDIT（DefSubclassProc 返回 0）"
+        "命中项时吞掉随后的 WM_SYSCHAR，避免 EDIT 蜂鸣"
     );
     assert_eq!(
         debug_alt_digit_swallowed(),
-        before,
-        "小键盘 WM_SYSCHAR 不被面板吞掉"
+        before + 2,
+        "命中的主键盘 Alt+数字吞掉其对应的 WM_SYSCHAR"
+    );
+    // 只吞一次：再来一个同字符 WM_SYSCHAR 不再被吞。
+    send_sys_char(edit, '2');
+    assert_eq!(
+        debug_alt_digit_swallowed(),
+        before + 2,
+        "WM_SYSCHAR 只吞一次，后续同字符放行"
+    );
+    // 没有前置命中时，带扩展位（bit 24 = 1）的 WM_SYSCHAR 放行。
+    let extended = 1isize << 24;
+    send_sys_char_with_lparam(edit, '2', extended);
+    assert_eq!(
+        debug_alt_digit_swallowed(),
+        before + 2,
+        "带扩展键位的 WM_SYSCHAR（bit 24 = 1）不被面板吞掉"
+    );
+    // 没有前置命中时，小键盘 WM_SYSCHAR（bit 24 = 0）同样放行。
+    send_sys_char(edit, '9');
+    assert_eq!(
+        debug_alt_digit_swallowed(),
+        before + 2,
+        "无前置命中的 WM_SYSCHAR（bit 24 = 0）不被面板吞掉"
+    );
+    palette.destroy();
+}
+
+#[test]
+fn alt_digit_via_wm_keydown_fallback_does_not_swallow_later_syschar() {
+    let _guard = test_guard();
+    let palette = new_palette();
+    palette.debug_set_entries(ten_windows());
+    let edit = palette.debug_edit_hwnd();
+    let _alt = hold_alt();
+    let before = debug_alt_digit_swallowed();
+
+    // 个别环境 Alt+数字只发 WM_KEYDOWN：仍直选，但不会产生 WM_SYSCHAR，
+    // 因此不得把后续无关的 WM_SYSCHAR 误吞。
+    send_key(edit, 0x32);
+    assert_eq!(
+        palette.debug_selected(),
+        1,
+        "WM_KEYDOWN 路径的 Alt+2 仍直选第 2 项"
+    );
+    assert_eq!(
+        debug_alt_digit_swallowed(),
+        before + 1,
+        "WM_KEYDOWN 路径命中时吞掉该按键"
+    );
+    send_sys_char(edit, '2');
+    assert_eq!(
+        debug_alt_digit_swallowed(),
+        before + 1,
+        "WM_KEYDOWN 命中不留下待吞的 WM_SYSCHAR"
     );
     palette.destroy();
 }

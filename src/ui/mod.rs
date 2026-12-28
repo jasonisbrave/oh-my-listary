@@ -1078,6 +1078,8 @@ fn alt_down() -> bool {
 ///
 /// 返回 `true` 表示已命中并打开第 N 项，调用方应吞掉消息；没有对应项、
 /// Alt 未按住、不是主键盘数字或输入法正在组字时返回 `false`，消息交回 EDIT。
+/// 注意：`WM_SYSKEYDOWN` 的命中由 `try_alt_digit_select` 判定，随后的 `WM_SYSCHAR`
+/// 是否吞掉由 `PENDING_ALT_SYSCHAR` 记录（见下），不能凭 `WM_SYSCHAR` 的扩展位推断来源。
 fn try_alt_digit_select(cell: &StateCell<PaletteState>, hwnd: HWND, vk: u16) -> bool {
     if !alt_down() || ime_composing(hwnd) || !(0x30..=0x39).contains(&vk) {
         return false;
@@ -1099,6 +1101,29 @@ pub fn debug_alt_digit_swallowed() -> u64 {
 }
 
 static ALT_DIGIT_SWALLOWED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static ALT_SYSCHAR_FORWARDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 测试辅助：放行交回 EDIT 的 `WM_SYSCHAR` 计数（验证小键盘 Alt 码的 `WM_SYSCHAR` 确实交给 EDIT）。
+#[doc(hidden)]
+pub fn debug_alt_syschar_forwarded() -> u64 {
+    ALT_SYSCHAR_FORWARDED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+thread_local! {
+    /// `WM_SYSKEYDOWN` 命中主键盘 Alt+数字直选时记下该键的字符码，只吞它对应的下一次
+    /// `WM_SYSCHAR`。不能凭 `WM_SYSCHAR.lParam` 的扩展位（bit 24）推断来源：微软文档列出的
+    /// 扩展键不含小键盘 0–9，真实消息里小键盘数字的 `WM_SYSCHAR` 通常 bit 24 = 0。
+    /// 用线程局部状态与 `GetKeyState` 一样按 UI 线程隔离。
+    static PENDING_ALT_SYSCHAR: Cell<u32> = const { Cell::new(0) };
+}
+
+fn take_pending_alt_syschar() -> u32 {
+    PENDING_ALT_SYSCHAR.with(|pending| pending.replace(0))
+}
+
+fn set_pending_alt_syschar(code: u32) {
+    PENDING_ALT_SYSCHAR.with(|pending| pending.set(code));
+}
 
 fn handle_edit_subclass(
     cell: &StateCell<PaletteState>,
@@ -1118,8 +1143,11 @@ fn handle_edit_subclass(
             // 这里用 GetKeyState(VK_MENU) 复核后再覆盖一次，普通数字键不受影响。
             // 小键盘数字在 Alt 按住时原样放行（留给 Alt 码输入）。
             if try_alt_digit_select(cell, hwnd, vk) {
+                // WM_KEYDOWN 不会由 TranslateMessage 产生 WM_SYSCHAR，不留下待吞状态。
+                set_pending_alt_syschar(0);
                 return 0;
             }
+            set_pending_alt_syschar(0);
             let ctrl = if vk == VK_RETURN.0 {
                 // SAFETY: GetKeyState 只查询当前线程消息队列的按键状态。
                 (unsafe { GetKeyState(i32::from(VK_CONTROL.0)) } as u16 & 0x8000) != 0
@@ -1177,30 +1205,27 @@ fn handle_edit_subclass(
             // Alt 码输入）交回 EDIT。
             let vk = wparam.0 as u16;
             if try_alt_digit_select(cell, hwnd, vk) {
+                // 记下命中的主键盘数字，只吞随后的那一个 WM_SYSCHAR。
+                set_pending_alt_syschar(u32::from(vk));
                 0
             } else {
+                // 小键盘数字、Alt 码输入或未命中：清除待吞状态，WM_SYSCHAR 一律放行。
+                set_pending_alt_syschar(0);
                 forward_def_subclass(hwnd, msg, wparam, lparam)
             }
         }
         WM_SYSCHAR => {
             // TranslateMessage 会在 WM_SYSKEYDOWN 之后生成 WM_SYSCHAR，返回值无法阻止；
-            // 主键盘 Alt+数字已命中对应项时吞掉它，避免 EDIT 蜂鸣或当成助记键。
-            // 小键盘数字的 lParam 带扩展键位（bit 24），属于 Alt 码输入，一律放行。
+            // 只有前面 WM_SYSKEYDOWN 命中主键盘 Alt+数字时记下的那个字符才吞掉（一次），
+            // 避免 EDIT 蜂鸣或当成助记键；其余 WM_SYSCHAR（含小键盘 Alt 码输入）一律放行。
             let code = wparam.0 as u32;
-            let extended = (lparam.0 & (1 << 24)) != 0;
-            let digit = (b'0' as u32..=b'9' as u32).contains(&code);
-            let handled = digit
-                && !extended
-                && alt_down()
-                && !ime_composing(hwnd)
-                && try_with_state(cell, |state| {
-                    PaletteModel::digit_to_index(code as u16)
-                        .is_some_and(|index| index < state.model.entries.len())
-                }) == Some(true);
+            let pending = take_pending_alt_syschar();
+            let handled = pending != 0 && pending == code && alt_down() && !ime_composing(hwnd);
             if handled {
                 ALT_DIGIT_SWALLOWED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 0
             } else {
+                ALT_SYSCHAR_FORWARDED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 forward_def_subclass(hwnd, msg, wparam, lparam)
             }
         }
