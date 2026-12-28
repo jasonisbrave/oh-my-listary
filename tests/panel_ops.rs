@@ -12,8 +12,10 @@ use oml::ui::{
 };
 use oml::win::msg;
 use oml::win::window::WindowItem;
-use windows::Win32::Foundation::{HGLOBAL, LPARAM, WPARAM};
-use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
+use windows::Win32::Foundation::{HGLOBAL, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard,
+};
 use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
 use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::UI::Input::Ime::{
@@ -24,8 +26,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_NUMPAD6, VK_NUMPAD9, VK_RETURN, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    SendMessageW, WM_CHAR, WM_KEYDOWN, WM_MOUSEMOVE, WM_RBUTTONUP, WM_SYSCHAR, WM_SYSKEYDOWN,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows, FindWindowW,
+    GetClassNameW, IsIconic, MSG, PM_REMOVE, PeekMessageW, PostMessageW, SendMessageW,
+    TranslateMessage, WINDOW_EX_STYLE, WM_CHAR, WM_KEYDOWN, WM_MOUSEMOVE, WM_RBUTTONUP, WM_SYSCHAR,
+    WM_SYSKEYDOWN, WNDCLASSEXW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
+use windows::core::{BOOL, PCWSTR, w};
 
 static TEST_LOCK: Mutex<()> = Mutex::new(());
 
@@ -784,18 +790,257 @@ fn ime_composition_detected_from_real_input_context_manually() {
     palette.destroy();
 }
 
+fn clear_clipboard() {
+    // SAFETY: 按线程打开剪贴板并清空；失败时静默返回（测试结束清理用）。
+    unsafe {
+        if OpenClipboard(None).is_ok() {
+            let _ = EmptyClipboard();
+            let _ = CloseClipboard();
+        }
+    }
+}
+
+/// 空消息泵：把本线程消息队列里的消息派发出去，`TrackPopupMenu` 模态循环需要它。
+fn pump_messages() {
+    let mut message = MSG::default();
+    // SAFETY: `message` 是可写局部变量，由 PeekMessageW 填充后立即派发。
+    while unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE) }.as_bool() {
+        // SAFETY: `message` 刚由 PeekMessageW 填充。
+        unsafe {
+            let _ = TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+    }
+}
+
+/// 在后台线程等待右键菜单窗口（`#32768`）弹出，用键盘下移 `item_index + 1` 次后回车选中第 `item_index` 项。
+fn drive_popup_menu(item_index: usize) -> std::thread::JoinHandle<Result<(), String>> {
+    std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let menu = loop {
+            // SAFETY: 查询系统菜单窗口类，不转移任何句柄所有权。
+            let found = unsafe { FindWindowW(w!("#32768"), None) };
+            if let Ok(hwnd) = found
+                && !hwnd.0.is_null()
+            {
+                break hwnd;
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err("右键菜单未在 5 秒内弹出".to_string());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        for _ in 0..=item_index {
+            // SAFETY: 向系统菜单窗口投递方向键，由菜单的模态消息循环处理。
+            let _ = unsafe {
+                PostMessageW(
+                    Some(menu),
+                    WM_KEYDOWN,
+                    WPARAM(VK_DOWN.0 as usize),
+                    LPARAM(0),
+                )
+            };
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        // SAFETY: 同上，回车确认当前选中项。
+        let _ = unsafe {
+            PostMessageW(
+                Some(menu),
+                WM_KEYDOWN,
+                WPARAM(VK_RETURN.0 as usize),
+                LPARAM(0),
+            )
+        };
+        Ok(())
+    })
+}
+
+/// 向面板投递真实右键抬起消息，并在主线程泵消息直到后台线程完成菜单选择。
+fn right_click_and_choose(palette: &Palette, x: i32, y: i32, item_index: usize) {
+    let hwnd = msg::hwnd(palette.debug_hwnd());
+    // SAFETY: 向本测试线程创建的面板窗口投递右键消息；派发时窗口过程会进入 TrackPopupMenu 模态循环。
+    let _ = unsafe { PostMessageW(Some(hwnd), WM_RBUTTONUP, WPARAM(0), LPARAM(lparam_xy(x, y))) };
+    let driver = drive_popup_menu(item_index);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    while !driver.is_finished() && std::time::Instant::now() < deadline {
+        pump_messages();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let result = driver.join().expect("菜单驱动线程不应 panic");
+    if let Err(message) = result {
+        panic!("右键菜单自动化失败：{message}");
+    }
+    pump_messages();
+}
+
+/// 真实右键弹出菜单：文件行 →「复制路径」，读回剪贴板校验被右键那一行。
 #[test]
-#[ignore = "需要交互桌面与真实鼠标：右键弹出菜单后由人点击菜单项"]
-fn right_click_popup_menu_opens_and_applies_clicked_action_manually() {
-    // 手工验证步骤：
-    // 1. 真实显示面板，把鼠标移到任一条目行上右键；
-    // 2. 确认弹出菜单文案与条目类型一致（窗口：切换到该窗口 / 最小化 / 复制路径；
-    //    文件：打开 / 复制路径 / 在资源管理器中定位），且没有「关闭窗口」；
-    // 3. 点击「复制路径」，确认状态栏提示「已复制路径：…」且剪贴板内容一致。
+fn right_click_popup_copy_path_writes_clicked_row_to_clipboard() {
     let _guard = test_guard();
+    // 测试会清空剪贴板：非文本格式（图片/文件列表）无法恢复，文本内容在结束时写回。
+    let previous = read_clipboard_text();
     let palette = new_palette();
-    palette.debug_set_entries(vec![entry_window(0, "示例窗口")]);
-    let (x, y) = palette.debug_row_center(0).expect("窗口行");
-    assert!(palette.debug_prepare_row_menu(x, y).is_some());
+    palette.debug_set_entries(vec![
+        entry_file(r"C:\tmp\测试", "a.txt"),
+        entry_file(r"C:\tmp\测试", "b.txt"),
+    ]);
+    let (x, y) = palette.debug_row_center(1).expect("第二个文件行");
+    // 文件菜单顺序：打开(0) / 复制路径(1) / 在资源管理器中定位(2)。
+    right_click_and_choose(&palette, x, y, 1);
+    assert_eq!(palette.debug_selected(), 1, "右键菜单先选中被右键的那一行");
+    assert_eq!(
+        read_clipboard_text().as_deref(),
+        Some(r"C:\tmp\测试\b.txt"),
+        "菜单「复制路径」应把被右键行的路径写入剪贴板"
+    );
     palette.destroy();
+    match previous {
+        Some(text) => {
+            let _ = set_clipboard_text(&text);
+        }
+        None => clear_clipboard(),
+    }
+}
+
+unsafe extern "system" fn plain_window_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    // SAFETY: 默认窗口过程处理所有消息。
+    unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+}
+
+/// 创建测试自用的可见顶层窗口（最小化菜单动作的目标）。
+fn create_test_window(title: &str) -> HWND {
+    let class_name = msg::wide(&format!("oml-panel-ops-fixture-{}", std::process::id()));
+    let class = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        lpfnWndProc: Some(plain_window_proc),
+        lpszClassName: PCWSTR(class_name.as_ptr()),
+        ..Default::default()
+    };
+    msg::register_class(&class).expect("注册测试窗口类");
+    let title_wide = msg::wide(title);
+    // SAFETY: 类名与标题在调用期间存活；创建可见顶层窗口。
+    unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            PCWSTR(class_name.as_ptr()),
+            PCWSTR(title_wide.as_ptr()),
+            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+            0,
+            0,
+            200,
+            100,
+            None,
+            None,
+            None,
+            None,
+        )
+    }
+    .expect("创建测试窗口")
+}
+
+/// 真实右键弹出菜单：窗口行 →「最小化」，目标窗口进入最小化状态。
+#[test]
+fn right_click_popup_minimize_iconicizes_clicked_window() {
+    let _guard = test_guard();
+    let target = create_test_window("oml-panel-ops-minimize");
+    let palette = new_palette();
+    palette.debug_set_entries(vec![
+        entry_window(0, "占位"),
+        entry_window(target.0 as isize, "oml-panel-ops-minimize"),
+    ]);
+    let (x, y) = palette.debug_row_center(1).expect("第二个窗口行");
+    // 窗口菜单顺序：切换到该窗口(0) / 最小化(1) / 复制路径(2)。
+    right_click_and_choose(&palette, x, y, 1);
+    assert_eq!(palette.debug_selected(), 1, "右键菜单先选中被右键的那一行");
+    // SAFETY: `target` 由本测试创建，仍有效。
+    assert!(
+        unsafe { IsIconic(target) }.as_bool(),
+        "菜单「最小化」应使目标窗口进入最小化状态"
+    );
+    // SAFETY: `target` 由本测试创建。
+    let _ = unsafe { DestroyWindow(target) };
+    palette.destroy();
+}
+
+unsafe extern "system" fn collect_explorer_windows(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let mut class = [0u16; 64];
+    // SAFETY: `hwnd` 由系统枚举提供，`class` 是可写缓冲区。
+    let len = unsafe { GetClassNameW(hwnd, &mut class) };
+    let name = String::from_utf16_lossy(&class[..len.max(0) as usize]);
+    if name == "CabinetWClass" {
+        // SAFETY: `lparam` 是 `explorer_windows` 传入的 `&mut Vec<isize>`。
+        let list = unsafe { &mut *(lparam.0 as *mut Vec<isize>) };
+        list.push(hwnd.0 as isize);
+    }
+    // SAFETY: 返回非零继续枚举。
+    BOOL(1)
+}
+
+fn explorer_windows() -> Vec<isize> {
+    let mut found: Vec<isize> = Vec::new();
+    // SAFETY: 枚举顶层窗口，回调只向捕获的 Vec 追加句柄。
+    unsafe {
+        let _ = EnumWindows(
+            Some(collect_explorer_windows),
+            LPARAM((&mut found as *mut Vec<isize>) as isize),
+        );
+    }
+    found
+}
+
+/// 人工验证：真实右键文件行 →「在资源管理器中定位」，由人点击，自动化只检测新打开的资源管理器窗口。
+///
+/// 人工步骤：
+/// 1. 运行 `cargo test --test panel_ops -- --ignored --nocapture right_click_explorer_action_manually_explorer`；
+/// 2. 60 秒内右键面板里的临时文件行，点击「在资源管理器中定位」；
+/// 3. 资源管理器打开并选中该文件后用例检测到新的 `CabinetWClass` 窗口而通过。
+#[test]
+#[ignore = "人工验证用例：需交互桌面，由人点击右键菜单「在资源管理器中定位」后自动检测资源管理器窗口"]
+fn right_click_explorer_action_manually_explorer() {
+    let _guard = test_guard();
+    let config = Config::default();
+    let file_path = std::env::temp_dir().join(format!("oml-explorer-{}.txt", std::process::id()));
+    std::fs::write(&file_path, b"x").expect("创建临时文件");
+    let parent = file_path
+        .parent()
+        .expect("临时目录有父目录")
+        .to_string_lossy()
+        .to_string();
+    let name = file_path
+        .file_name()
+        .expect("临时文件有文件名")
+        .to_string_lossy()
+        .to_string();
+    let mut palette = new_palette();
+    palette.debug_set_entries(vec![entry_file(&parent, &name)]);
+    palette.show(&config);
+    if !palette.debug_visible() {
+        let _ = std::fs::remove_file(&file_path);
+        palette.destroy();
+        panic!(
+            "面板无法显示，需人工验证：请在有交互桌面的机器上右键文件行并点击「在资源管理器中定位」"
+        );
+    }
+    let before = explorer_windows();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let mut opened = false;
+    while std::time::Instant::now() < deadline {
+        pump_messages();
+        if explorer_windows().iter().any(|hwnd| !before.contains(hwnd)) {
+            opened = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let _ = std::fs::remove_file(&file_path);
+    palette.destroy();
+    assert!(
+        opened,
+        "未检测到新打开的资源管理器窗口，需人工验证：右键文件行并点击「在资源管理器中定位」"
+    );
 }
