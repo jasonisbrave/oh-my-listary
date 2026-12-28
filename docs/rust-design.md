@@ -56,7 +56,7 @@
 | 钩子线程 | `WH_KEYBOARD_LL` 钩子、`RegisterHotKey(hwnd=NULL)`；自带消息循环 | **回调里只做双击判定和入队** `PostMessageW(控制窗口, WM_APP_HOTKEY, source, 0)`，不做任何可能阻塞的事。就绪 / 失败原因经 `mpsc` 回传，不依赖主线程的消息循环；停止 = `PostThreadMessageW(tid, WM_QUIT)` + join。 |
 | 文件搜索线程 | 防抖、查询序号、`FileSearch::search`、Everything 查询窗口与消息泵 | 结果 `Box::into_raw` 后 `PostMessageW(控制窗口, WM_APP_FILE_RESULT, 0, ptr)` 回传；所有权规则见下。 |
 | 索引线程（Pass 2） | 扫描线程（`FileIndex` 内）、每个根目录一个 watcher 线程（overlapped `ReadDirectoryChangesW`）、维护线程（`IndexService` 内，1 秒一轮） | 三者只通过 `Arc<Mutex<..>>` 与闭包回调通信，不持有 HWND；扫描进度回调在扫描线程上执行，不得阻塞；watcher 变更经合并队列交维护线程处理。 |
-| 前台事件钩子（Pass 3） | 独立跟踪线程：`SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, WINEVENT_OUTOFCONTEXT)` 并自带消息循环；`RecencyTable`（`Arc<Mutex<..>>`）存内存记录 | 回调只取前台窗口 pid 并查 exe 路径（pid → exe 缓存上限 512），更新 `RecencyTable`；写回 `state.json` 由维护/跟踪线程按 `WRITE_INTERVAL`（5 秒）节流，只在脏时写；`set_enabled(false)` 停用跟踪并清空当前表（不删磁盘记录）。 |
+| 前台事件钩子（Pass 3） | 独立跟踪线程：`SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, WINEVENT_OUTOFCONTEXT)` 并自带消息循环；`RecencyTable`（`Arc<Mutex<..>>`）存内存记录与待写回增量 | 回调只取前台窗口 pid 并查 exe 名（pid → exe 缓存上限 `PID_CACHE_LIMIT` = 256、有效期 `PID_CACHE_TTL` = 1 小时，超限淘汰最早解析项），更新 `RecencyTable`；写回 `state.json` 按 `WRITE_INTERVAL`（5 秒）节流，在跨进程锁 `state.json.lock` 内重读磁盘、把待写回增量合并进磁盘记录（`save_recency`）；`set_enabled(false)` 停用跟踪并清空当前表（不删磁盘记录）。 |
 
 约定：
 - 所有 `extern "system"` 回调（WndProc、钩子、定时器）统一经过 `win::msg` 的分发包装：内部 `std::panic::catch_unwind`，记日志后返回安全默认值，**绝不让 panic 穿过 FFI**（Rust 会直接 abort）。这对应 P0 复核的阻塞 1。
@@ -430,12 +430,18 @@ impl Painter { pub fn set_show_process(&mut self, show: bool); }
 ```rust
 // src/recency.rs
 pub const WRITE_INTERVAL: Duration = Duration::from_secs(5);
-pub const PID_CACHE_LIMIT: usize = 512;
-pub struct RecencyTable;  // new(entries), record(exe, now_ms) -> bool, snapshot(), is_dirty(), is_due(now, interval), mark_written(now), take_dirty_snapshot() -> Option<HashMap<String, RecencyEntry>>
+pub const PID_CACHE_LIMIT: usize = 256;
+pub const PID_CACHE_TTL: Duration = Duration::from_secs(60 * 60);
+pub struct RecencyTable;  // new(entries), record(exe, now_ms) -> bool, snapshot(), pending_snapshot(), is_dirty(), is_due(now, interval), mark_written(now), take_pending_batch(now) -> Option<HashMap<String, RecencyEntry>>, restore_pending_batch(batch), take_dirty_snapshot()（旧接口）
 pub fn tracker() -> Option<Arc<Mutex<RecencyTable>>>;
 pub fn current() -> HashMap<String, RecencyEntry>;
-pub fn set_enabled(enabled: bool);
-pub struct ForegroundTracker;  // start() -> Self, stop(&mut self)；Drop 时 set_enabled(false)
+pub fn record_use(exe: &str) -> std::io::Result<()>;
+pub fn flush_now() -> std::io::Result<()>;
+pub fn set_enabled(enabled: bool) -> Result<(), String>;
+pub struct RecencyTracker;  // start() -> Result<Self, String>, stop(&mut self) -> std::io::Result<()>；Drop 时 stop()
+// src/config.rs
+pub fn save_recency(pending: &HashMap<String, RecencyEntry>) -> std::io::Result<()>;
+pub fn record_app_use(exe: &str) -> std::io::Result<()>;  // 跟踪器未运行时走磁盘读—改—写
 // src/win/icon.rs
 pub const ICON_LOGICAL_SIZE: i32 = 16;
 pub const MAX_ICONS: usize = 256;
@@ -449,12 +455,15 @@ pub struct IconCache; // new(dpi), with_extractor(dpi, extractor), size_px(), ge
 // remember_recent: bool（默认 true）
 pub const MAX_RECENCY_ENTRIES: usize = 256;
 pub struct RecencyEntry { pub count: u32, pub last: u64 }
-pub fn normalize_recency_key(key: &str) -> Option<String>;
+pub fn normalize_recency_key(key: &str) -> Option<String>;  // 小写 exe 文件名（去路径与标题），空键返回 None
 ```
 
-- **`recency`**（SYS）：独立跟踪线程装 `SetWinEventHook(EVENT_SYSTEM_FOREGROUND, WINEVENT_OUTOFCONTEXT)` 并自带消息循环；回调只做 pid → exe 路径查询（缓存上限 512）并更新 `RecencyTable`（`count` 饱和加一、`last` 为毫秒时间戳、超出 256 条按「最近时间最旧」淘汰按 `(last, count, key)` 最小的条目。写回按 `WRITE_INTERVAL`（5 秒）节流、只在 `dirty` 时原子写 `state.json`，保留未知键。`set_enabled(false)` 停用钩子并清空内存表（`current()` 变空），不删磁盘记录；`set_enabled(true)` 幂等，重复启用不重复挂钩子。配置保存时 `remember_recent` 变化会运行中启停跟踪线程（`src/app.rs`，失败回滚旧配置并提示），无需重启 GUI。排序：`rank_windows_with_recency` 只在空查询时使用 recency（30 天内使用过的应用，`last` 降序、`count` 降序、名称小写升序），非空查询不参与排序。
-- **`win::icon`**（VISUAL）：缓存键见上；`SHGetFileInfoW` 提取（窗口按 exe 路径不带 `USEFILEATTRIBUTES`，目录 / 文件按 `SHGFI_USEFILEATTRIBUTES` 与 `SHGFI_SMALLICON`），失败记负缓存（`Some(None)`）。目标尺寸 = `dpi::scale(16, dpi)`；DPI 变化或 `clear()` 整表清空并递增 `generation`。新键超出 `MAX_ICONS`（256）时清空整表再插入。后台 `prewarm` 线程按当前 `generation` 提取，完成后仅当代次与序号仍匹配时 `PostMessageW(WM_PAINT)` 通知面板重绘；绘制用 `with_cached` 在锁内取句柄，防止并发淘汰释放。UWP 窗口的 `exe_path` 来自真实进程（`src/win/window.rs` 的 `resolve_uwp_host`），取不到应用图标时显示宿主 / 通用图标（见 `known-issues.md` 第 25 条）。
-- **热键与输入**（INPUT / PALETTE）：`double_modifier` 取 `ctrl` / `alt` / `shift` 之一，`DoubleCtrlDetector` 改为可配修饰键；热键解析放宽（`parse_hotkey` 支持更多键名与修饰键组合，详见 `src/hotkey.rs` 与其单测）。面板输入：拼音首字母搜索（`src/ui/model.rs` 内置常用应用名表）、Alt+数字直选（主键盘与小键盘，`0` = 第 10 项，带查询时同样生效）、输入法组字期间屏蔽面板动作、两行条目与图标、悬停选中、右键菜单（最小化 / 复制路径 / 定位，文件另有打开）。
+- **`recency`**（SYS）：独立跟踪线程装 `SetWinEventHook(EVENT_SYSTEM_FOREGROUND, WINEVENT_OUTOFCONTEXT)` 并自带消息循环；回调只做 pid → exe 名查询（缓存上限 256、有效期 1 小时，超限淘汰最早解析项）并更新 `RecencyTable`：`record` 按小写 exe 文件名归一化（`normalize_recency_key`），同时更新累计表 `entries` 与待写回增量 `pending`（`count` 饱和加一、`last` 为毫秒时间戳），累计表超出 256 条按 `(last, count, key)` 最小淘汰，`pending` 随之裁掉被淘汰的键。
+- **写回语义**：`take_pending_batch(now)` 取出增量并清除脏标记、记录节流时间；`save_recency(pending)` 在跨进程锁 `state.json.lock`（`StateFileLock`，`LockFileEx`，与进程内锁合计 2 秒超时，超时返回 `io::ErrorKind::TimedOut`）内重读磁盘 `state.json`，对每个键 `disk.count = disk.count.saturating_add(pending.count)`、`last` 取较大值，保留未知键，再原子写入；因此面板与 CLI 等进程期间写入的同键计数会累加而不会被覆盖。保存失败（含锁超时）时 `restore_pending_batch` 把旧批次合并回 `pending`（不覆盖保存期间新产生的记录）并重新标脏，下次节流写回或 `flush_now` 重试；`remember_recent = false` 时不写也不删。
+- **生命周期**：`set_enabled(enabled) -> Result<(), String>` 幂等；启用时若未运行则 `RecencyTracker::start() -> Result<Self, String>`（钩子安装且线程消息循环就绪才算成功，失败保持未启用、可重试），停用时 `stop()` 停止线程并最终写回、随后清空内存表（`current()` 变空），不删磁盘记录；`stop()` 最终写回失败时恢复批次并返回 `Err`。工作线程意外退出时 `finalize_worker` 清空活动表与生命周期状态（`enabled = false`），下次 `set_enabled(true)` 可重建。跟踪器未运行时 `record_use` 走磁盘读—改—写（`config::record_app_use`）。
+- **单一写者**：面板（`src/ui/mod.rs`）与 CLI（`src/cli.rs`）都调用 `recency::record_use(exe_name)`，不再各自直写 `state.json`；跟踪器运行时只更新活动表，由跟踪器统一节流写回。CLI `jump` / `locate` 记录失败只向 stderr 写「记录最近使用失败：…」，退出码保持 0（`src/cli.rs` 的「退出码与 Python 版一致」契约不变，`4798f8b`）。配置保存时 `remember_recent` 变化会运行中启停跟踪线程（`src/app.rs`，失败回滚旧配置并提示），无需重启 GUI。排序：`rank_windows_with_recency` 只在空查询时使用 recency（30 天内使用过的应用，`last` 降序、`count` 降序、名称小写升序），非空查询不参与排序。
+- **`win::icon`**（VISUAL）：缓存键见上；`size_px > 16` 的 `exe:` 键用 `PrivateExtractIconsW` 按目标尺寸提取源图标（`extract_icon_at_size`），失败回退 `SHGetFileInfoW` 的 Shell 小图标（窗口按 exe 路径不带 `USEFILEATTRIBUTES`，目录 / 文件按 `SHGFI_USEFILEATTRIBUTES` 与 `SHGFI_SMALLICON`），失败记负缓存（`Some(None)`）。目标尺寸 = `dpi::scale(16, dpi)`；DPI 变化或 `clear()` 整表清空并递增 `generation`。新键超出 `MAX_ICONS`（256）时清空整表再插入。后台 `prewarm` 线程按当前 `generation` 提取，完成后仅当代次与序号仍匹配时 `PostMessageW(WM_PAINT)` 通知面板重绘；绘制用 `with_cached` 在锁内取句柄，防止并发淘汰释放。UWP 窗口的 `exe_path` 来自真实进程（`src/win/window.rs` 的 `resolve_uwp_host`），取不到应用图标时显示宿主 / 通用图标（见 `known-issues.md` 第 25 条）。
+- **热键与输入**（INPUT / PALETTE）：`double_modifier` 取 `ctrl` / `alt` / `shift` 之一，`DoubleCtrlDetector` 改为可配修饰键；热键解析放宽（`parse_hotkey` 支持更多键名与修饰键组合，详见 `src/hotkey.rs` 与其单测）。面板输入：拼音首字母搜索（`src/ui/model.rs` 内置常用应用名表）、Alt+数字直选（主键盘数字，小键盘留给 Alt 码输入，`0` = 第 10 项，带查询时同样生效）、输入法组字期间屏蔽面板动作、两行条目与图标、悬停选中、右键菜单（最小化 / 复制路径 / 定位，文件另有打开）。
 
 ## 6. 不变量（全部继承自 P0 复核，任何 pass 不得回退）
 
@@ -478,7 +487,7 @@ pub fn normalize_recency_key(key: &str) -> Option<String>;
 18. `reconfigure` / `deactivate` / `shutdown` 必须使在途的 `ensure_open` / `ensure_ready` 失效，旧句柄不得在它们返回后被安装（以单调递增的 `generation` 校验，打开后的句柄仅在代际未变且未处于 stopping 时安装，否则在锁外关闭并返回错误）。
 19. `auto` 模式下 Everything 恢复后，自建索引必须自动停用：不能让用户看不见的维护开销（监听、重扫、写入）在 Everything 可用时继续跑。
 20. 输入法组字期间（`ImmGetContext` / `GCS_COMPSTR`）屏蔽面板动作（方向键、回车、数字选择等不触发行选择 / 打开），组字结束后恢复（Pass 3）。
-21. `remember_recent = false` 时不记录、不写回 `state.json`，也不删除已有记录；`recency` 键归一化（小写 exe 路径）且上限 256 条。
+21. `remember_recent = false` 时不记录、不写回 `state.json`，也不删除已有记录；`recency` 键归一化为小写 exe 文件名（去路径与标题，`normalize_recency_key`），旧 `u32` / `exe|title` 键加载时聚合，上限 256 条；多进程写回在 `state.json.lock` 内重读磁盘后按增量合并，不覆盖其他进程的记录。
 22. `win::icon` 图标句柄只在持有缓存锁期间用于绘制（`with_cached`），淘汰 / 失效释放的句柄不会被正在进行的绘制使用。
 
 ## 7. 隔离与冒烟
@@ -495,7 +504,7 @@ pub fn normalize_recency_key(key: &str) -> Option<String>;
 - 纯逻辑：把 Python `tests/` 里对应用例逐条移植为 Rust 单测，用例名保留原名（`py_` 前缀）。重点：`test_search*`、`test_hotkey*`、`test_config*`、`test_filesearch*`、`test_everything*`、`test_indexer*`、`test_watcher*`、`test_settings_form*`、`test_ui*` 中不依赖 Tk 的部分。
 - 需要替换系统调用的逻辑（前台切换重试、钩子线程状态机）通过注入闭包或小 trait 做单测。
 - 真机冒烟移植 `smoke_hotkey.py`、`smoke_tray.py`、`smoke_everything.py`、`smoke_index.py`、`smoke_index_watch.py` 的检查项。
-- Pass 3 新增的 `#[ignore]` 真机用例：`tests/recency_hook.rs`（真实前台切换记录）、`tests/panel_ops.rs`（真实输入法组字、右键菜单人工点击）、`tests/visual_snap.rs` / `tests/visual_layout.rs`（真机 BitBlt 截图与几何；无交互桌面下截图全黑，离屏渲染快照可用），清单见 `docs/known-issues.md` 第 29、30 条。
+- Pass 3 新增的 `#[ignore]` 真机用例（完整清单与人工验证要点见 `docs/known-issues.md` 第 29、30 条）：`tests/recency_hook.rs`（真实前台切换记录）、`tests/panel_ops.rs`（真实输入法组字、右键菜单复制路径与最小化——空闲的已解锁桌面、`right_click_explorer_action_manually_explorer`——人工点击）、`tests/sys_window.rs` 的 `uwp_probe`（桌面上有打开的 UWP 窗口）、`tests/visual_snap.rs` / `tests/visual_layout.rs`（真机 BitBlt 截图与几何；无交互桌面下截图全黑，离屏渲染快照可用）。
 - 每个 lane 交付前：`cargo test`、`cargo clippy --all-targets -- -D warnings`、`cargo fmt --check`（只对自己的文件）。
 - 性能基准：`tests/index_search_bench.rs` 的 `bench_search_latency_and_recall`（`#[ignore]`）在合成百万行库上测自建索引检索的 p50 / p95 / 最大时延与 recall@50；运行 `cargo test --release --test index_search_bench -- --ignored --nocapture`（`OML_BENCH_ROWS`、`OML_BENCH_ITERS`、`OML_BENCH_DB`、`OML_BENCH_OUT` 可调）。2026-12-21 基线（release，100 万行，候选上限 1000）：`name_cf LIKE '%词%'` 用不上索引，需要扫全表的查询 p50 约 200 ms；命中数超过候选上限时 recall@50 只有 0–0.22（`report` 146472 命中 → 0，`合同` 9808 命中 → 0.10，`budget` 3909 命中 → 0.22），因为候选是按表顺序截取的任意 1000 行，真实 top-50 大多不在其中。
 - 写入量（Pass 2h）：门槛测试 `tests/index_scan_delta.rs`、`tests/index_scan_group_commit.rs`（空库第一次建索引按组提交 < 2 MB；内容不变再扫只写 meta）、`tests/index_batch_commit.rs`（400 条操作一次调用 WAL < 1 MB，逐条 > 4 MB）、`tests/index_batch_service.rs`、`tests/index_overflow.rs`、`tests/app_auto_mode.rs`、`tests/index_oracle_fixes.rs`（缓冲代次、取消时级联删除、排除根清理、清理候选复核）、`tests/index_maint_scanning.rs`（扫描期间维护不写库、扫描结束后补上）；真实库副本上的量测 `tests/index_write_bench.rs`（`bench_scan_rescan_writes_on_real_db_copy`，`#[ignore]`）与 `tests/index_rescan_bench.rs`。整机对照用隔离实例量进程 I/O：真实库副本强制全量扫描，旧构建（24578f4）写 36.5 GB、340 秒，新构建写 1.7 GB（对应真实变更）约 70 秒；内容不变时再启动不触发全量扫描，每分钟写约 0.2 MB。空库第一次建索引（31,800 条）10 秒、写入约 30 MB（旧构建约 529 MB）。缩小根目录范围后的第一次全量扫描要删掉范围外的旧行：224 万行约 70 秒、写 9.2 GB（一次性，见 `known-issues.md` 第 19 条）。
@@ -507,7 +516,7 @@ pub fn normalize_recency_key(key: &str) -> Option<String>;
 | R0 | 可编译的骨架：工程、全部模块桩、契约类型、冻结文件 | `cargo build`、`cargo test`、`cargo clippy` 全绿 |
 | 1 Sketch | Rust 版能完成核心动作：托盘常驻、两种热键唤出面板、窗口实时筛选与切换、Everything 文件结果打开/定位；读 Python 版同一份配置 | 隔离实例真机走通 9 条冒烟；`cargo test` 全绿 |
 | 2 Structure | 行为对等 P0：自建索引与监听、设置窗口、自启、全部 CLI、日志、启动失败可见、restart 竞态；`font_size`、`show_process` 生效；`autostart::RUN_VALUE` 统一为 `"oh-my-listary"`（与 `oml/autostart.py:11` 一致）。已知待解：CLI 请求确认；`locate → record_use` 与常驻实例之间的丢失更新（文件锁或交由主实例写入） | Python 版冒烟的 Rust 移植全部通过 |
-| 3 Detail | P1 体验（图标、两行、高亮、最近使用排序、UWP 名称、窗口过滤、IME 组字、右键菜单）与 P2/P3 质量；双击触发前用 `GetAsyncKeyState` 复核修饰键 | Oracle 门禁 + 用户试用（已完成，`rust` = `b4813fc`，待终审与切换） |
+| 3 Detail | P1 体验（图标、两行、高亮、最近使用排序、UWP 名称、窗口过滤、IME 组字、右键菜单）与 P2/P3 质量；双击触发前用 `GetAsyncKeyState` 复核修饰键 | Oracle 门禁 + 用户试用；Oracle 终审两轮（第一轮不放行：1 阻塞 + 4 应修 + 4 建议；第二轮 1 应修）已全部修复合入，`rust` = `fe4cb00`，696 通过 / 0 失败 / 28 ignored，待切换 |
 | 切换 | 合并 `rust` → `main`，本机直接覆盖安装 Rust 版（exe 放在现部署目录 `D:\Code\Projects\oh-my-listary`，Run 键改指 `omlw.exe`），Python 版一并归档，README 重写 | 用户确认 |
 
 已知问题（改造前就有的、Python 版也有同类做法的）单独记在 `docs/known-issues.md`，留给后续阶段一并修复；Pass 3 开工前先过一遍。
