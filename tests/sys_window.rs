@@ -328,6 +328,47 @@ mod uwp_tests {
         if fresh.is_empty() {
             println!("未观察到新的 ApplicationFrameWindow");
         }
+        // 断言（真机 UWP 窗口）：条目带 AUMID，标题非空，宿主进程为 ApplicationFrameHost.exe，
+        // 条目 exe_name 为真实应用名（取不到真实 exe 时回退为 AUMID）。
+        let uwp: Vec<_> = collect_windows(&[])
+            .into_iter()
+            .filter(|item| item.aumid.is_some())
+            .collect();
+        assert!(
+            !uwp.is_empty(),
+            "未找到 UWP 窗口，请先打开设置/计算器等 UWP 应用再跑"
+        );
+        for item in &uwp {
+            assert!(
+                !item.title.trim().is_empty(),
+                "UWP 条目标题不应为空：hwnd=0x{:X}",
+                item.hwnd as usize
+            );
+            let aumid = item.aumid.as_deref().unwrap_or_default();
+            assert!(
+                aumid.contains('!'),
+                "UWP 条目 aumid 应含 '!'：{aumid:?}（title={:?}）",
+                item.title
+            );
+            let host_exe = probe_exe(probe_pid(item.hwnd));
+            let host_name = host_exe
+                .rsplit(['\\', '/'])
+                .next()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            assert_eq!(
+                host_name, "applicationframehost.exe",
+                "UWP 宿主进程应为 ApplicationFrameHost.exe：{host_exe:?}（title={:?}）",
+                item.title
+            );
+            let real_exe = probe_exe(item.pid);
+            let real_name = real_exe.rsplit(['\\', '/']).next().unwrap_or_default();
+            assert!(
+                item.exe_name.eq_ignore_ascii_case(real_name) || item.exe_name == aumid,
+                "UWP 条目 exe_name 应为真实应用名或 AUMID 回退：exe_name={:?} real={real_name:?} aumid={aumid:?}",
+                item.exe_name
+            );
+        }
         fresh.sort_by_key(|i| i.hwnd);
         for item in &fresh {
             let real_pid = probe_core(item.hwnd).map(probe_pid).unwrap_or(0);
