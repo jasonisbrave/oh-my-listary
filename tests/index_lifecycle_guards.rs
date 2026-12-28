@@ -792,6 +792,15 @@ fn install_slow_deactivate_hook(service: &IndexService) -> (mpsc::Receiver<()>, 
     (entered_rx, release_tx)
 }
 
+/// 启用入口钩子：`activate` 获取生命周期锁之前发出信号，测试据此确认启用线程已到达。
+fn install_activate_entered_hook(service: &IndexService) -> mpsc::Receiver<()> {
+    let (entered_tx, entered_rx) = mpsc::channel::<()>();
+    service.set_activate_entered_hook_for_test(Some(Arc::new(move || {
+        let _ = entered_tx.send(());
+    })));
+    entered_rx
+}
+
 #[test]
 fn activate_during_slow_deactivate_ends_enabled() {
     let _lock = lock_tests();
@@ -809,6 +818,7 @@ fn activate_during_slow_deactivate_ends_enabled() {
         "首次全量扫描应完成"
     );
     let (entered_rx, release_tx) = install_slow_deactivate_hook(&service);
+    let activate_entered_rx = install_activate_entered_hook(&service);
 
     let deactivator = {
         let service = Arc::clone(&service);
@@ -821,7 +831,13 @@ fn activate_during_slow_deactivate_ends_enabled() {
         let service = Arc::clone(&service);
         thread::spawn(move || service.activate())
     };
-    thread::sleep(Duration::from_millis(200));
+    activate_entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("启用线程应到达生命周期锁之前");
+    assert!(
+        !activator.is_finished(),
+        "停用尚未完成时启用线程应阻塞在生命周期锁上"
+    );
     release_tx.send(()).expect("放行停用");
     deactivator.join().expect("停用线程不应 panic");
     let activated = activator.join().expect("启用线程不应 panic");
@@ -837,6 +853,7 @@ fn activate_during_slow_deactivate_ends_enabled() {
         "启用后查询应能拿到结果"
     );
 
+    service.set_activate_entered_hook_for_test(None);
     service.set_deactivate_hook_for_test(None);
     service.shutdown();
 }
@@ -858,6 +875,7 @@ fn deactivate_if_unchanged_racing_activate_keeps_activated() {
         "首次全量扫描应完成"
     );
     let (entered_rx, release_tx) = install_slow_deactivate_hook(&service);
+    let activate_entered_rx = install_activate_entered_hook(&service);
     let epoch = service.lifecycle_epoch();
 
     let deactivator = {
@@ -871,7 +889,13 @@ fn deactivate_if_unchanged_racing_activate_keeps_activated() {
         let service = Arc::clone(&service);
         thread::spawn(move || service.activate())
     };
-    thread::sleep(Duration::from_millis(200));
+    activate_entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("启用线程应到达生命周期锁之前");
+    assert!(
+        !activator.is_finished(),
+        "停用尚未完成时启用线程应阻塞在生命周期锁上"
+    );
     release_tx.send(()).expect("放行停用");
     assert!(
         deactivator.join().expect("停用线程不应 panic"),
@@ -890,6 +914,7 @@ fn deactivate_if_unchanged_racing_activate_keeps_activated() {
         "启用后查询应能拿到结果"
     );
 
+    service.set_activate_entered_hook_for_test(None);
     service.set_deactivate_hook_for_test(None);
     service.shutdown();
 }
@@ -922,10 +947,24 @@ fn scan_start_retry_backoff_elapses_and_rescans() {
         "被取消 / 出错的扫描不应推进完成扫描号"
     );
     assert!(service.force_full_scan(), "扫描失败后补扫标志必须保留");
+    let starts_before = service.scan_start_count();
 
     // 释放被取代的旧扫描并撤掉失败注入：之后的重试应当成功。
     release_tx.send(()).expect("释放旧扫描");
     clear_enum_hook();
+
+    // 退避期内维护轮次会尝试重试但被退避拦下，不得启动新扫描。
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            service.scan_backoff_blocked() > 0
+        }),
+        "退避期内维护轮次应尝试重试并被退避拦下"
+    );
+    assert_eq!(
+        service.scan_start_count(),
+        starts_before,
+        "退避期内不得启动新的扫描"
+    );
 
     // 退避 200 毫秒到期后，维护轮次应自动开始并成功完成一次新的全量扫描，随后清掉标志。
     assert!(
@@ -933,6 +972,11 @@ fn scan_start_retry_backoff_elapses_and_rescans() {
             service.completed_scan_id() > 0 && !service.status().scanning
         }),
         "退避到期后应自动重试并成功完成全量扫描"
+    );
+    assert_eq!(
+        service.scan_start_count(),
+        starts_before + 1,
+        "退避到期后恰好启动一次新的扫描"
     );
     assert!(
         wait_until(Duration::from_secs(10), || !service.force_full_scan()),

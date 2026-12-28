@@ -4,7 +4,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -13,7 +15,7 @@ use windows::Win32::System::SystemInformation::GetLocalTime;
 
 use crate::config::BuiltinConfig;
 use crate::filesearch::FileHit;
-use crate::indexer::{FileIndex, MaintOp, default_roots};
+use crate::indexer::{FileIndex, MaintOp, ScanProgress, ScanProgressCallback, default_roots};
 use crate::watcher::{
     ChangeBatch, ChangeCallback, ChangeCoalescer, DirectoryWatcher, ErrorCallback,
     MAX_ABANDONED_RESOURCES, OverflowCallback, PathPredicate, abandoned_count, reclaim_abandoned,
@@ -48,6 +50,12 @@ const SCAN_START_FAILURE_LOG_EVERY: u32 = 6;
 const SCAN_RETRY_BACKOFF_MAX: Duration = Duration::from_secs(600);
 const SCAN_WAIT_TIMEOUT: Duration = Duration::from_secs(1);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
+/// `watcher_failed_roots` 列表上限。
+const MAX_WATCHER_FAILED_ROOTS: usize = 32;
+/// 停止（停用 / 重配 / 关闭）时冲刷合并队列的预算。
+const STOP_FLUSH_BUDGET: Duration = Duration::from_secs(1);
+/// 状态文件的最小写入间隔：维护线程用脏标记合并写入，至多每秒一次。
+const STATUS_WRITE_MIN_INTERVAL: Duration = Duration::from_secs(1);
 /// 在途打开被停止/重配操作作废时返回的错误。
 const OPEN_INVALIDATED: &str = "配置已变化，本次打开作废";
 
@@ -294,13 +302,33 @@ struct State {
     root_retry_requeues: u64,
     watch_restart_times: HashMap<String, Instant>,
     watchers: Vec<WatcherEntry>,
+    /// 当前启动失败的监听根目录（按首次失败时间排序，最多 [`MAX_WATCHER_FAILED_ROOTS`] 条）。
+    watcher_failed_roots: Vec<String>,
+    /// 已为哪次连续失败写过日志的根目录键（恢复成功后移除，同一路径连续失败只记一次日志）。
+    watcher_fail_logged: HashSet<String>,
+    /// 监听重启退避时长；默认 [`WATCH_RESTART_BACKOFF`]，测试可注入。
+    watch_restart_backoff: Duration,
+    /// 状态文件脏标记：状态有意义变化后由维护线程合并写入。
+    status_dirty: bool,
+    /// 上次写入状态文件的时间，把写入频率限制在至多每秒一次。
+    last_status_write: Option<Instant>,
+    /// 服务层成功启动完整扫描的次数（仅供测试统计退避期内是否重试）。
+    scan_start_count: u64,
+    /// 因退避未到期而跳过扫描启动的次数（仅供测试确认退避确实拦下过尝试）。
+    scan_backoff_blocked: u64,
+    /// 维护路径成功执行的目录重扫次数（仅供测试精确断言延后重扫是否执行）。
+    rescan_count: u64,
     coalescer: Option<Arc<ChangeCoalescer>>,
     maintenance_thread: Option<JoinHandle<()>>,
     maintenance_stop: Option<Arc<MaintenanceToken>>,
     /// 测试接缝：停用标记完成之后、真正停止运行时调用，用于把一次停用拉长。
     deactivate_test_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// 测试接缝：`activate` 进入时、获取生命周期锁之前调用，用于确认启用线程已到达并等待锁。
+    activate_entered_test_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     /// 完整扫描结束回调（应用层据此通知设置窗口刷新），由 [`IndexService::set_scan_finished_hook`] 设置。
     scan_finished_hook: Option<ScanFinishedHook>,
+    /// 测试注入：全量扫描最大年龄；`None` 使用 [`FULL_SCAN_MAX_AGE`]。
+    full_scan_max_age_for_test: Option<Duration>,
 }
 
 struct Inner {
@@ -484,20 +512,33 @@ fn deactivate_locked(state: &mut State) {
     state.generation = state.generation.wrapping_add(1);
     state.stopping = true;
     state.active = false;
-    // 停用期间监听已停止，此间的变化无人记录：下次启用时必须全量扫描。
-    state.force_full_scan = true;
+    // 停用期间监听停止，此间的变化无人记录：在索引里持久化「需要补扫」标记（失败只记日志），
+    // 下次启用打开索引时做一次剪枝扫描补上，不再强制全量扫描。
+    state.force_full_scan = false;
+    mark_scan_requested_locked(state);
     state.retry_full_scan_after_discard = false;
     state.full_scan_request = None;
     state.scan_start_retry_at = None;
     state.scan_start_failures = 0;
     state.scan_retry_streak = 0;
-    // 重新启用时会强制全量扫描，限频、重试与延后状态不再需要。
+    // 停用后监听降级状态复位；重新启用时按当时的被弃资源数重新判定。
+    state.watch_degraded = false;
+    // 重新启用时会做剪枝补扫，限频、重试与延后状态不再需要。
     state.retry_counts.clear();
     state.root_retry_counts.clear();
     state.last_rescan_success.clear();
     state.deferred_rescans.clear();
     state.pending_post_scan_rescans.clear();
     state.consecutive_batch_failures = 0;
+}
+
+/// 在索引里持久化「需要补扫」标记；失败只记日志。调用方可持有状态锁。
+fn mark_scan_requested_locked(state: &State) {
+    if let Some(handle) = &state.index
+        && let Err(err) = handle.index.set_scan_requested(true)
+    {
+        crate::logging::warn(&format!("写入待补扫标记失败：{err}"));
+    }
 }
 
 impl IndexService {
@@ -540,11 +581,21 @@ impl IndexService {
             root_retry_requeues: 0,
             watch_restart_times: HashMap::new(),
             watchers: Vec::new(),
+            watcher_failed_roots: Vec::new(),
+            watcher_fail_logged: HashSet::new(),
+            watch_restart_backoff: WATCH_RESTART_BACKOFF,
+            status_dirty: false,
+            last_status_write: None,
+            scan_start_count: 0,
+            scan_backoff_blocked: 0,
+            rescan_count: 0,
             coalescer: None,
             maintenance_thread: None,
             maintenance_stop: None,
             deactivate_test_hook: None,
+            activate_entered_test_hook: None,
             scan_finished_hook: None,
+            full_scan_max_age_for_test: None,
         };
         IndexService {
             inner: Arc::new(Inner {
@@ -592,6 +643,37 @@ impl IndexService {
     #[doc(hidden)]
     pub fn maintenance_batches(&self) -> u64 {
         self.inner.lock_state().maintenance_batches
+    }
+
+    /// 仅供测试统计维护路径成功执行的目录重扫次数。
+    #[doc(hidden)]
+    pub fn rescan_count_for_test(&self) -> u64 {
+        self.inner.lock_state().rescan_count
+    }
+
+    /// 仅供测试读取当前索引句柄的待补扫标记（无索引时为 `false`）。
+    #[doc(hidden)]
+    pub fn scan_requested_for_test(&self) -> bool {
+        let handle = self.inner.lock_state().index.clone();
+        handle.is_some_and(|handle| handle.index.scan_requested())
+    }
+
+    /// 仅供测试统计服务层成功启动完整扫描的次数。
+    #[doc(hidden)]
+    pub fn scan_start_count(&self) -> u64 {
+        self.inner.lock_state().scan_start_count
+    }
+
+    /// 仅供测试统计因退避未到期而跳过扫描启动的次数。
+    #[doc(hidden)]
+    pub fn scan_backoff_blocked(&self) -> u64 {
+        self.inner.lock_state().scan_backoff_blocked
+    }
+
+    /// 测试注入：监听重启退避时长（默认 `WATCH_RESTART_BACKOFF`）。
+    #[doc(hidden)]
+    pub fn set_watch_restart_backoff_for_test(&self, backoff: Duration) {
+        self.inner.lock_state().watch_restart_backoff = backoff;
     }
 
     /// 仅供测试统计当前已武装的监听数量。
@@ -733,11 +815,23 @@ impl IndexService {
         self.inner.lock_state().deactivate_test_hook = hook;
     }
 
+    /// 测试注入：`activate` 获取生命周期锁之前调用的钩子，用于确认启用线程已到达。
+    #[doc(hidden)]
+    pub fn set_activate_entered_hook_for_test(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        self.inner.lock_state().activate_entered_test_hook = hook;
+    }
+
     /// 设置完整扫描（全量 / 重建 / 强制补偿）结束回调；传 `None` 取消。
     ///
     /// 回调在扫描线程上调用，不得阻塞；停用、重配导致索引关闭时不会回调。
     pub fn set_scan_finished_hook(&self, hook: Option<ScanFinishedHook>) {
         self.inner.lock_state().scan_finished_hook = hook;
+    }
+
+    /// 测试注入：全量扫描最大年龄；`None` 恢复默认 [`FULL_SCAN_MAX_AGE`]。
+    #[doc(hidden)]
+    pub fn set_full_scan_max_age_for_test(&self, max_age: Option<Duration>) {
+        self.inner.lock_state().full_scan_max_age_for_test = max_age;
     }
 
     /// 仅供测试：当前代次合并器里尚未取走的待处理路径数。
@@ -768,14 +862,20 @@ impl IndexService {
             deactivate_locked(&mut state);
         }
         self.run_deactivate_hook();
-        self.stop_runtime(false);
+        self.stop_runtime(false, true);
         let mut state = self.inner.lock_state();
         state.stopping = false;
         crate::logging::info("自建索引已停用（Everything 已连续可用）");
+        drop(state);
+        write_status_file_now(&self.inner);
         true
     }
 
     pub fn activate(&self) -> Result<(), String> {
+        let hook = self.inner.lock_state().activate_entered_test_hook.clone();
+        if let Some(hook) = hook {
+            hook();
+        }
         let _lifecycle = lock_mutex(&self.inner.lifecycle_op);
         self.activate_impl()
     }
@@ -786,8 +886,11 @@ impl IndexService {
             state.active = true;
             state.lifecycle_epoch = state.lifecycle_epoch.wrapping_add(1);
         }
-        self.ensure_ready_impl()
-            .inspect(|_| crate::logging::info("自建索引已启用"))
+        let result = self
+            .ensure_ready_impl()
+            .inspect(|_| crate::logging::info("自建索引已启用"));
+        write_status_file_now(&self.inner);
+        result
     }
 
     pub fn deactivate(&self) {
@@ -801,10 +904,12 @@ impl IndexService {
             deactivate_locked(&mut state);
         }
         self.run_deactivate_hook();
-        self.stop_runtime(false);
+        self.stop_runtime(false, true);
         let mut state = self.inner.lock_state();
         state.stopping = false;
         crate::logging::info("自建索引已停用");
+        drop(state);
+        write_status_file_now(&self.inner);
     }
 
     fn run_deactivate_hook(&self) {
@@ -920,10 +1025,23 @@ impl IndexService {
             // `completed_scan_id()` 不会超过已分配的最大扫描号，所以本次启动的扫描（或取代它
             // 的更新扫描）成功完成后必然越过该基准；被取消 / 被取代 / 出错的扫描不推进它。
             let before = handle.index.completed_scan_id();
+            let scan_id = handle.index.latest_scan_id() + 1;
+            let progress = make_scan_progress_callback(
+                Arc::clone(&self.inner),
+                Arc::clone(&handle),
+                generation,
+                true,
+                scan_id,
+            );
             handle
                 .index
-                .start_scan(true, None)
+                .start_scan(true, Some(progress))
                 .map_err(|err| err.to_string())?;
+            {
+                let mut state = self.inner.lock_state();
+                state.scan_start_count = state.scan_start_count.saturating_add(1);
+                state.status_dirty = true;
+            }
             before
         };
         let mut state = self.inner.lock_state();
@@ -976,10 +1094,9 @@ impl IndexService {
         if !was_started && !was_active {
             return Ok(());
         }
-        self.stop_runtime(true);
+        self.stop_runtime(true, true);
         {
             let mut state = self.inner.lock_state();
-            state.force_full_scan = true;
             state.retry_full_scan_after_discard = false;
             state.full_scan_request = None;
             state.scan_start_retry_at = None;
@@ -988,6 +1105,10 @@ impl IndexService {
             state.started = false;
             state.index = None;
             state.stopping = false;
+            state.watch_degraded = false;
+            state.watcher_failed_roots.clear();
+            state.watcher_fail_logged.clear();
+            state.status_dirty = true;
             state.retry_counts.clear();
             state.root_retry_counts.clear();
             state.last_rescan_success.clear();
@@ -1041,43 +1162,7 @@ impl IndexService {
     }
 
     pub fn status(&self) -> ServiceStatus {
-        let (index, watching, active, base_errors, watch_degraded, last_scan) = {
-            let state = self.inner.lock_state();
-            let watching = state.watchers.iter().any(|entry| entry.watcher.is_armed());
-            let errors = state.watch_errors.saturating_add(state.maintenance_errors);
-            (
-                state.index.clone(),
-                watching,
-                state.active,
-                errors,
-                state.watch_degraded,
-                state.last_scan.clone(),
-            )
-        };
-        let Some(handle) = index else {
-            return ServiceStatus {
-                active,
-                watching: false,
-                errors: base_errors,
-                watch_degraded,
-                last_scan,
-                ..Default::default()
-            };
-        };
-        let stats = handle.index.stats();
-        ServiceStatus {
-            entries: stats.entries,
-            dirs: stats.dirs,
-            files: stats.files,
-            scanning: stats.scanning,
-            watching,
-            active,
-            last_scan_iso: stats.last_scan_iso,
-            errors: stats.errors.saturating_add(base_errors),
-            watch_degraded,
-            watcher_failed_roots: Vec::new(),
-            last_scan,
-        }
+        current_status(&self.inner)
     }
 
     pub fn shutdown(&self) {
@@ -1102,12 +1187,17 @@ impl IndexService {
             state.pending_post_scan_rescans.clear();
             state.consecutive_batch_failures = 0;
         }
-        self.stop_runtime(true);
+        self.stop_runtime(true, false);
         {
             let mut state = self.inner.lock_state();
             state.index = None;
             state.watch_errors = 0;
             state.maintenance_errors = 0;
+            state.watch_degraded = false;
+            state.watcher_failed_roots.clear();
+            state.watcher_fail_logged.clear();
+            state.status_dirty = false;
+            state.last_status_write = None;
             state.retry_counts.clear();
             state.root_retry_counts.clear();
             state.last_rescan_success.clear();
@@ -1115,6 +1205,12 @@ impl IndexService {
             state.pending_post_scan_rescans.clear();
             state.watch_restart_times.clear();
             state.stopping = false;
+        }
+        let status_path = ServiceStatus::status_file_path(&self.inner.data_dir);
+        if let Err(err) = fs::remove_file(&status_path)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            crate::logging::warn(&format!("删除索引状态文件失败：{err}"));
         }
     }
 
@@ -1215,8 +1311,8 @@ impl IndexService {
         }
     }
 
-    fn stop_runtime(&self, close_index: bool) {
-        // 先停维护线程，再停监听，最后取消扫描并关闭索引（与 Python 顺序一致）。
+    fn stop_runtime(&self, close_index: bool, mark_scan_requested: bool) {
+        // 先停维护线程，再停监听并冲刷待处理变更，最后取消扫描并关闭索引。
         let (maintenance, token, index) = {
             let mut state = self.inner.lock_state();
             state.stopping = true;
@@ -1253,15 +1349,32 @@ impl IndexService {
             }
         }
 
-        let _op = lock_mutex(&self.inner.watchers_op);
-        let watchers = {
-            let mut state = self.inner.lock_state();
-            state.watch_restart_times.clear();
-            state.coalescer = None;
-            std::mem::take(&mut state.watchers)
+        let coalescer = {
+            let _op = lock_mutex(&self.inner.watchers_op);
+            let (watchers, coalescer) = {
+                let mut state = self.inner.lock_state();
+                state.watch_restart_times.clear();
+                (std::mem::take(&mut state.watchers), state.coalescer.take())
+            };
+            for entry in watchers {
+                entry.watcher.stop(WATCHER_STOP_TIMEOUT);
+            }
+            coalescer
         };
-        for entry in watchers {
-            entry.watcher.stop(WATCHER_STOP_TIMEOUT);
+        if let Some(handle) = &index {
+            // 停止时把合并队列里待处理的变更在预算内沿维护路径冲刷进索引；
+            // 冲刷不完的（超预算、失败、扫描进行中、有溢出）写待补扫标记，下次启动补一次剪枝扫描。
+            let flushed = match &coalescer {
+                Some(coalescer) => {
+                    flush_pending_changes(&self.inner, handle, coalescer, STOP_FLUSH_BUDGET)
+                }
+                None => true,
+            };
+            if (mark_scan_requested || !flushed)
+                && let Err(err) = handle.index.set_scan_requested(true)
+            {
+                crate::logging::warn(&format!("写入待补扫标记失败：{err}"));
+            }
         }
         if let Some(handle) = index {
             handle.index.cancel_scan();
@@ -1280,6 +1393,7 @@ impl Drop for IndexService {
 }
 
 fn maintenance_loop(inner: Arc<Inner>, token: Arc<MaintenanceToken>) {
+    let mut last_status_json: Option<String> = None;
     while !token.wait_interval(MAINTENANCE_INTERVAL) {
         if token.is_stopped() {
             break;
@@ -1291,12 +1405,18 @@ fn maintenance_loop(inner: Arc<Inner>, token: Arc<MaintenanceToken>) {
         if result.is_err() {
             crate::logging::error("索引维护轮次异常");
         }
+        let status_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            maybe_write_status_file(&inner, &mut last_status_json);
+        }));
+        if status_result.is_err() {
+            crate::logging::error("写入索引状态文件时异常");
+        }
     }
 }
 
 fn ensure_initial_scan_for(inner: &Arc<Inner>, handle: &Arc<IndexHandle>, generation: u64) {
     let _scan = lock_mutex(&inner.scan_op);
-    let force = {
+    let (force, max_age) = {
         let state = inner.lock_state();
         if state.generation != generation
             || state.stopping
@@ -1313,12 +1433,24 @@ fn ensure_initial_scan_for(inner: &Arc<Inner>, handle: &Arc<IndexHandle>, genera
             .is_some_and(|retry_at| Instant::now() < retry_at)
         {
             // 上次启动失败后的退避期未到，本轮不再尝试。
+            drop(state);
+            let mut state = inner.lock_state();
+            if state.generation == generation && !state.stopping {
+                state.scan_backoff_blocked = state.scan_backoff_blocked.saturating_add(1);
+            }
             return;
         }
-        state.force_full_scan
+        (state.force_full_scan, state.full_scan_max_age_for_test)
     };
     let stats = handle.index.stats();
-    let need_scan = force || scan_too_old(stats.last_scan_iso.as_deref());
+    let scan_requested = handle.index.scan_requested();
+    let too_old = scan_too_old(
+        stats.last_scan_iso.as_deref(),
+        max_age.unwrap_or(FULL_SCAN_MAX_AGE),
+    );
+    // 重建 / 强制补偿 / 24 小时刷新做全量枚举；停用期间留下的待补扫标记只做剪枝扫描。
+    let rebuild = force || too_old;
+    let need_scan = rebuild || scan_requested;
     if !need_scan || stats.scanning {
         // 正在跑的扫描足够新，不排队重扫；需要重扫时等下一轮判断。
         return;
@@ -1331,16 +1463,28 @@ fn ensure_initial_scan_for(inner: &Arc<Inner>, handle: &Arc<IndexHandle>, genera
     // `completed_scan_id()` 不会超过已分配的最大扫描号，因此本次启动的扫描（或取代它的
     // 更新扫描）成功完成后必然越过该基准；被取消 / 被取代 / 出错的扫描不推进它。
     let before = handle.index.completed_scan_id();
-    match handle.index.start_scan(false, None) {
+    let scan_id = handle.index.latest_scan_id() + 1;
+    let progress = make_scan_progress_callback(
+        Arc::clone(inner),
+        Arc::clone(handle),
+        generation,
+        rebuild,
+        scan_id,
+    );
+    match handle.index.start_scan(rebuild, Some(progress)) {
         Ok(()) => {
             let reason = if force {
                 "需要补齐：配置变更、重新启用或上一批维护失败"
-            } else {
+            } else if too_old {
                 "上次全量扫描已超过 24 小时"
+            } else {
+                "存在待补扫标记"
             };
             crate::logging::info(&format!("自建索引开始全量扫描（{reason}）"));
             let mut state = inner.lock_state();
             if state.generation == generation && !state.stopping {
+                state.scan_start_count = state.scan_start_count.saturating_add(1);
+                state.status_dirty = true;
                 // 强制 / 补偿标志保留到扫描真正完成（`completed_scan_id` 越过基准）后再清。
                 let seq = next_scan_request_seq(&mut state);
                 state.full_scan_request = Some(ScanRequest {
@@ -1585,6 +1729,113 @@ fn reconcile_full_scan_request(inner: &Arc<Inner>, handle: &Arc<IndexHandle>, ge
     state.force_full_scan = false;
     state.retry_full_scan_after_discard = false;
     state.full_scan_request = None;
+}
+
+fn current_status(inner: &Arc<Inner>) -> ServiceStatus {
+    let (index, watching, active, base_errors, watch_degraded, last_scan, failed_roots) = {
+        let state = inner.lock_state();
+        let watching = state.watchers.iter().any(|entry| entry.watcher.is_armed());
+        let errors = state.watch_errors.saturating_add(state.maintenance_errors);
+        (
+            state.index.clone(),
+            watching,
+            state.active,
+            errors,
+            state.watch_degraded,
+            state.last_scan.clone(),
+            state.watcher_failed_roots.clone(),
+        )
+    };
+    let Some(handle) = index else {
+        return ServiceStatus {
+            active,
+            watching: false,
+            errors: base_errors,
+            watch_degraded,
+            watcher_failed_roots: failed_roots,
+            last_scan,
+            ..Default::default()
+        };
+    };
+    let stats = handle.index.stats();
+    ServiceStatus {
+        entries: stats.entries,
+        dirs: stats.dirs,
+        files: stats.files,
+        scanning: stats.scanning,
+        watching,
+        active,
+        last_scan_iso: stats.last_scan_iso,
+        errors: stats.errors.saturating_add(base_errors),
+        watch_degraded,
+        watcher_failed_roots: failed_roots,
+        last_scan,
+    }
+}
+
+/// 原子写入状态文件：先写同目录临时文件，再重命名覆盖；并发读者只会看到完整的旧文件或新文件。
+fn write_status_file_atomic(path: &Path, json: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    fs::write(&tmp, json.as_bytes())?;
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// 立即写入当前状态文件（激活 / 停用等没有维护线程在跑的时刻使用），忽略最小写入间隔。
+fn write_status_file_now(inner: &Arc<Inner>) {
+    let json = current_status(inner).to_json();
+    let path = ServiceStatus::status_file_path(&inner.data_dir);
+    match write_status_file_atomic(&path, &json) {
+        Ok(()) => {
+            let mut state = inner.lock_state();
+            state.status_dirty = false;
+            state.last_status_write = Some(Instant::now());
+        }
+        Err(err) => {
+            crate::logging::warn(&format!("写入索引状态文件失败：{err}"));
+        }
+    }
+}
+
+/// 维护线程合并写状态文件：有脏标记或内容变化、且距上次写入至少 1 秒时才写。
+fn maybe_write_status_file(inner: &Arc<Inner>, last_json: &mut Option<String>) {
+    let (dirty, due) = {
+        let state = inner.lock_state();
+        let due = state
+            .last_status_write
+            .is_none_or(|at| at.elapsed() >= STATUS_WRITE_MIN_INTERVAL);
+        (state.status_dirty, due)
+    };
+    let json = current_status(inner).to_json();
+    let changed = last_json.as_deref() != Some(json.as_str());
+    if !dirty && !changed {
+        return;
+    }
+    if !due {
+        return;
+    }
+    let path = ServiceStatus::status_file_path(&inner.data_dir);
+    match write_status_file_atomic(&path, &json) {
+        Ok(()) => {
+            *last_json = Some(json);
+            let mut state = inner.lock_state();
+            state.status_dirty = false;
+            state.last_status_write = Some(Instant::now());
+        }
+        Err(err) => {
+            crate::logging::warn(&format!("写入索引状态文件失败：{err}"));
+            let mut state = inner.lock_state();
+            state.last_status_write = Some(Instant::now());
+        }
+    }
 }
 
 fn process_changes(inner: &Arc<Inner>) {
@@ -1908,6 +2159,172 @@ pub fn requeue_failed_batch(coalescer: &ChangeCoalescer, batch: &ChangeBatch) {
     }
 }
 
+/// 停止时在预算内把合并队列里待处理的变更沿维护路径冲刷进索引；全部处理完返回 `true`。
+/// 超预算、扫描进行中、批处理失败、批里有溢出或未完成项都返回 `false`
+/// （调用方据此在索引里写待补扫标记）。
+fn flush_pending_changes(
+    inner: &Arc<Inner>,
+    handle: &Arc<IndexHandle>,
+    coalescer: &Arc<ChangeCoalescer>,
+    budget: Duration,
+) -> bool {
+    let deadline = Instant::now() + budget;
+    loop {
+        if handle.index.stats().scanning {
+            return false;
+        }
+        // 不能只看 `pending_count()`：溢出标记不计入其中，只取一批才能发现待处理的溢出。
+        let batch = coalescer.take_batch(MAINTENANCE_BATCH);
+        let overflow = batch.overflow_all || !batch.overflow_roots.is_empty();
+        let has_paths = !batch.dirs.is_empty() || !batch.subtrees.is_empty();
+        if !has_paths && !overflow {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            requeue_failed_batch(coalescer, &batch);
+            return false;
+        }
+        let injected_failure = {
+            let mut state = inner.lock_state();
+            if state.batch_maintenance_failures > 0 {
+                state.batch_maintenance_failures -= 1;
+                true
+            } else {
+                false
+            }
+        };
+        if injected_failure {
+            requeue_failed_batch(coalescer, &batch);
+            return false;
+        }
+        let mut ops: Vec<MaintOp> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for path in &batch.subtrees {
+            if handle.index.is_path_excluded(path) || !seen.insert(retry_key(path)) {
+                continue;
+            }
+            let op = if Path::new(path).is_dir() {
+                MaintOp::RescanTree(path.clone())
+            } else {
+                MaintOp::RemoveSubtree(path.clone())
+            };
+            ops.push(op);
+        }
+        for path in &batch.dirs {
+            if handle.index.is_path_excluded(path) || !seen.insert(retry_key(path)) {
+                continue;
+            }
+            let op = if Path::new(path).is_dir() {
+                MaintOp::RescanDir(path.clone())
+            } else {
+                MaintOp::RemoveSubtree(path.clone())
+            };
+            ops.push(op);
+        }
+        if !ops.is_empty() {
+            match handle.index.run_maintenance(&ops) {
+                Ok(outcome) => {
+                    if !outcome.failed.is_empty() || !outcome.deferred.is_empty() {
+                        return false;
+                    }
+                }
+                Err(err) => {
+                    crate::logging::warn(&format!("停止前冲刷待处理变更失败：{err}"));
+                    requeue_failed_batch(coalescer, &batch);
+                    return false;
+                }
+            }
+        }
+        if overflow {
+            return false;
+        }
+    }
+}
+
+/// 构造完整扫描的进度回调：扫描线程正常结束时（`completed_scan_id` 推进到本次扫描号）
+/// 清除待补扫标记、记录 `last_scan` 并调用 `scan_finished_hook`。
+/// 被取消、被取代或因索引关闭中止的扫描不会调用最终回调，也就不会触发 hook。
+fn make_scan_progress_callback(
+    inner: Arc<Inner>,
+    handle: Arc<IndexHandle>,
+    _generation: u64,
+    rebuild: bool,
+    scan_id: i64,
+) -> ScanProgressCallback {
+    let reported = Arc::new(AtomicBool::new(false));
+    Arc::new(move |_progress: ScanProgress| {
+        if handle.index.completed_scan_id() < scan_id {
+            return;
+        }
+        if reported.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        if let Err(err) = handle.index.set_scan_requested(false) {
+            crate::logging::warn(&format!("清除待补扫标记失败：{err}"));
+        }
+        let errors = handle.index.stats().last_scan_errors;
+        let summary = ScanSummary {
+            finished_iso: local_iso_now(),
+            rebuild,
+            ok: true,
+            errors,
+            last_error: if errors > 0 {
+                Some(format!("{errors} 个目录无法读取"))
+            } else {
+                None
+            },
+        };
+        let hook = {
+            let mut state = inner.lock_state();
+            state.last_scan = Some(summary.clone());
+            state.status_dirty = true;
+            state.scan_finished_hook.clone()
+        };
+        if let Some(hook) = hook {
+            hook(summary);
+        }
+    })
+}
+
+/// 记录一次监听根目录启动失败：同一路径连续失败只写一条日志；列表按首次失败时间排序、上限 32 条。
+/// 调用时不得持有状态锁。
+fn record_watcher_failure(inner: &Arc<Inner>, root: &str, message: &str) {
+    let key = path_key(root);
+    let first = {
+        let mut state = inner.lock_state();
+        let first = state.watcher_fail_logged.insert(key.clone());
+        if !state
+            .watcher_failed_roots
+            .iter()
+            .any(|existing| path_key(existing) == key)
+        {
+            if state.watcher_failed_roots.len() >= MAX_WATCHER_FAILED_ROOTS {
+                state.watcher_failed_roots.remove(0);
+            }
+            state.watcher_failed_roots.push(root.to_string());
+            state.status_dirty = true;
+        }
+        first
+    };
+    if first {
+        crate::logging::error(message);
+    }
+}
+
+/// 某个监听根目录启动成功后从失败列表中移除，并允许下次失败重新记日志。
+fn clear_watcher_failure(inner: &Arc<Inner>, root: &str) {
+    let key = path_key(root);
+    let mut state = inner.lock_state();
+    state.watcher_fail_logged.remove(&key);
+    let before = state.watcher_failed_roots.len();
+    state
+        .watcher_failed_roots
+        .retain(|existing| path_key(existing) != key);
+    if state.watcher_failed_roots.len() != before {
+        state.status_dirty = true;
+    }
+}
+
 /// 把一个目录类操作加入本 tick 的批量维护列表（经排除与限频判断、按路径去重）。
 /// 按代次生效的状态只在 `Round::is_live` 复核通过的同一把状态锁内修改。
 fn queue_directory_op(
@@ -2001,6 +2418,7 @@ fn record_rescan_success_for_round(inner: &Arc<Inner>, round: &Round, path: &str
     state.retry_counts.remove(&key);
     state.deferred_rescans.remove(&key);
     state.last_rescan_success.insert(key, now);
+    state.rescan_count = state.rescan_count.saturating_add(1);
     if state.last_rescan_success.len() > MAX_TRACKED_RESCAN_DIRS {
         let interval = state.min_rescan_interval;
         state
@@ -2224,7 +2642,10 @@ fn handle_root_maintenance_failure_for_generation(
 fn watcher_capacity_available(inner: &Arc<Inner>) -> bool {
     if abandoned_count() < MAX_ABANDONED_RESOURCES {
         let mut state = inner.lock_state();
-        state.watch_degraded = false;
+        if state.watch_degraded {
+            state.watch_degraded = false;
+            state.status_dirty = true;
+        }
         return true;
     }
     let should_log = {
@@ -2233,6 +2654,7 @@ fn watcher_capacity_available(inner: &Arc<Inner>) -> bool {
             false
         } else {
             state.watch_degraded = true;
+            state.status_dirty = true;
             true
         }
     };
@@ -2353,10 +2775,11 @@ fn ensure_watchers(
                 slots[index] = Some(entry);
                 continue;
             }
+            let backoff = state.watch_restart_backoff;
             let blocked = state
                 .watch_restart_times
                 .get(&key)
-                .is_some_and(|last| now.duration_since(*last) < WATCH_RESTART_BACKOFF);
+                .is_some_and(|last| now.duration_since(*last) < backoff);
             if blocked {
                 continue;
             }
@@ -2378,6 +2801,7 @@ fn ensure_watchers(
         match make_watcher(inner, handle, root, &coalescer) {
             Ok(watcher) => match watcher.start() {
                 Ok(()) => {
+                    clear_watcher_failure(inner, root);
                     created.push(WatcherEntry {
                         root: root.clone(),
                         watcher,
@@ -2386,12 +2810,16 @@ fn ensure_watchers(
                     restart_roots.push(root.clone());
                 }
                 Err(err) => {
-                    crate::logging::error(&format!("启动目录监听失败：{root}（{err}）"));
+                    record_watcher_failure(
+                        inner,
+                        root,
+                        &format!("启动目录监听失败：{root}（{err}）"),
+                    );
                     watcher.stop(WATCHER_STOP_TIMEOUT);
                 }
             },
             Err(err) => {
-                crate::logging::error(&format!("创建目录监听失败：{root}（{err}）"));
+                record_watcher_failure(inner, root, &format!("创建目录监听失败：{root}（{err}）"));
             }
         }
     }
@@ -2488,18 +2916,25 @@ fn start_watchers_full(inner: &Arc<Inner>, handle: &Arc<IndexHandle>, generation
     for root in &handle.roots {
         match make_watcher(inner, handle, root, &coalescer) {
             Ok(watcher) => match watcher.start() {
-                Ok(()) => created.push(WatcherEntry {
-                    root: root.clone(),
-                    watcher,
-                    started_at: Instant::now(),
-                }),
+                Ok(()) => {
+                    clear_watcher_failure(inner, root);
+                    created.push(WatcherEntry {
+                        root: root.clone(),
+                        watcher,
+                        started_at: Instant::now(),
+                    });
+                }
                 Err(err) => {
-                    crate::logging::error(&format!("启动目录监听失败：{root}（{err}）"));
+                    record_watcher_failure(
+                        inner,
+                        root,
+                        &format!("启动目录监听失败：{root}（{err}）"),
+                    );
                     watcher.stop(WATCHER_STOP_TIMEOUT);
                 }
             },
             Err(err) => {
-                crate::logging::error(&format!("创建目录监听失败：{root}（{err}）"));
+                record_watcher_failure(inner, root, &format!("创建目录监听失败：{root}（{err}）"));
             }
         }
     }
@@ -2614,7 +3049,7 @@ fn retry_key(path: &str) -> String {
     absolute_path(path).replace('/', "\\").to_lowercase()
 }
 
-fn scan_too_old(last_scan_iso: Option<&str>) -> bool {
+fn scan_too_old(last_scan_iso: Option<&str>, max_age: Duration) -> bool {
     let Some(text) = last_scan_iso else {
         return true;
     };
@@ -2636,7 +3071,7 @@ fn scan_too_old(last_scan_iso: Option<&str>) -> bool {
         }
     };
     let age = now - then;
-    age > FULL_SCAN_MAX_AGE.as_secs() as i64
+    age > max_age.as_secs() as i64
 }
 
 /// 解析 `YYYY-MM-DD[T ]HH:MM:SS[.fff][Z|±HH:MM]`，返回本地朴素秒数与可选时区偏移。
@@ -2705,6 +3140,16 @@ fn parse_iso_timestamp(text: &str) -> Option<(i64, Option<i64>)> {
     let days = days_from_civil(year, month, day);
     let naive = days * 86400 + hour * 3600 + minute * 60 + second;
     Some((naive, offset_secs))
+}
+
+/// 当前本地时间 ISO 8601（秒精度），如 `2026-12-28T11:30:00`。
+fn local_iso_now() -> String {
+    // SAFETY: GetLocalTime 无参数，返回当前本地 SYSTEMTIME。
+    let local = unsafe { GetLocalTime() };
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
+        local.wYear, local.wMonth, local.wDay, local.wHour, local.wMinute, local.wSecond
+    )
 }
 
 fn local_naive_now_seconds() -> i64 {
