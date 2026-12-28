@@ -26,7 +26,60 @@ use crate::win::error::WinError;
 /// 写回 `state.json` 的最小间隔。
 pub const WRITE_INTERVAL: Duration = Duration::from_secs(5);
 /// pid → exe 名缓存上限。
-pub const PID_CACHE_LIMIT: usize = 512;
+pub const PID_CACHE_LIMIT: usize = 256;
+/// pid → exe 名缓存有效期：超过 1 小时后重新解析，避免 PID 复用导致记错应用。
+pub const PID_CACHE_TTL: Duration = Duration::from_secs(60 * 60);
+
+#[derive(Debug, Clone)]
+struct CachedExe {
+    name: String,
+    resolved_at: Instant,
+}
+
+#[derive(Debug, Default)]
+struct PidCache {
+    entries: HashMap<u32, CachedExe>,
+}
+
+impl PidCache {
+    fn get(&mut self, pid: u32, now: Instant) -> Option<String> {
+        match self.entries.get(&pid) {
+            Some(entry) if now.saturating_duration_since(entry.resolved_at) <= PID_CACHE_TTL => {
+                Some(entry.name.clone())
+            }
+            Some(_) => {
+                self.entries.remove(&pid);
+                None
+            }
+            None => None,
+        }
+    }
+
+    fn insert(&mut self, pid: u32, name: String, now: Instant) {
+        self.entries.insert(
+            pid,
+            CachedExe {
+                name,
+                resolved_at: now,
+            },
+        );
+        while self.entries.len() > PID_CACHE_LIMIT {
+            let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by(|(pid_a, a), (pid_b, b)| {
+                    a.resolved_at
+                        .cmp(&b.resolved_at)
+                        .then_with(|| pid_a.cmp(pid_b))
+                })
+                .map(|(pid, _)| *pid)
+            else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+    }
+}
 
 /// 最近使用记录的内存表，带脏标记与写回节流时间。
 #[derive(Debug, Clone)]
@@ -368,7 +421,7 @@ impl Drop for RecencyTracker {
 }
 
 thread_local! {
-    static PID_CACHE: RefCell<HashMap<u32, String>> = RefCell::new(HashMap::new());
+    static PID_CACHE: RefCell<PidCache> = RefCell::new(PidCache::default());
 }
 
 fn tracker_thread(table: Arc<Mutex<RecencyTable>>, ready: mpsc::Sender<Result<u32, String>>) {
@@ -455,7 +508,7 @@ fn process_exe_name(pid: u32) -> Option<String> {
     if pid == 0 || pid == std::process::id() {
         return None;
     }
-    let cached = PID_CACHE.with(|cache| cache.borrow().get(&pid).cloned());
+    let cached = PID_CACHE.with(|cache| cache.borrow_mut().get(pid, Instant::now()));
     if let Some(name) = cached {
         return Some(name);
     }
@@ -481,12 +534,11 @@ fn process_exe_name(pid: u32) -> Option<String> {
         return None;
     }
     let normalized = file_name.to_lowercase();
+    let resolved_at = Instant::now();
     PID_CACHE.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        if cache.len() >= PID_CACHE_LIMIT && !cache.contains_key(&pid) {
-            cache.clear();
-        }
-        cache.insert(pid, normalized.clone());
+        cache
+            .borrow_mut()
+            .insert(pid, normalized.clone(), resolved_at)
     });
     Some(normalized)
 }
@@ -645,6 +697,50 @@ mod tests {
         assert!(pending.is_some());
         assert!(!table.is_dirty());
         assert!(table.take_dirty_snapshot().is_none());
+    }
+
+    #[test]
+    fn pid_cache_expires_after_one_hour_and_re_resolves() {
+        let mut cache = PidCache::default();
+        let t0 = Instant::now();
+        cache.insert(7, "old.exe".to_string(), t0);
+        assert_eq!(
+            cache.get(7, t0 + PID_CACHE_TTL),
+            Some("old.exe".to_string())
+        );
+        assert_eq!(
+            cache.get(7, t0 + PID_CACHE_TTL + Duration::from_millis(1)),
+            None,
+            "超过 1 小时应过期并重新解析"
+        );
+        cache.insert(
+            7,
+            "new.exe".to_string(),
+            t0 + PID_CACHE_TTL + Duration::from_millis(2),
+        );
+        assert_eq!(
+            cache.get(7, t0 + PID_CACHE_TTL + Duration::from_millis(3)),
+            Some("new.exe".to_string())
+        );
+        assert_eq!(cache.entries.len(), 1);
+    }
+
+    #[test]
+    fn pid_cache_evicts_oldest_beyond_limit() {
+        let mut cache = PidCache::default();
+        let t0 = Instant::now();
+        for i in 0..PID_CACHE_LIMIT as u32 {
+            cache.insert(i, format!("p{i}.exe"), t0 + Duration::from_millis(i as u64));
+        }
+        assert_eq!(cache.entries.len(), PID_CACHE_LIMIT);
+        let later = t0 + Duration::from_secs(100);
+        cache.insert(PID_CACHE_LIMIT as u32, "new.exe".to_string(), later);
+        assert_eq!(cache.entries.len(), PID_CACHE_LIMIT);
+        assert!(cache.get(0, later).is_none(), "最早解析的条目应被淘汰");
+        assert_eq!(
+            cache.get(PID_CACHE_LIMIT as u32, later),
+            Some("new.exe".to_string())
+        );
     }
 
     #[test]
