@@ -599,10 +599,7 @@ fn populate_synthetic(data_dir: &Path, rows: u64) -> (usize, usize) {
     {
         let mut statement = tx.prepare(insert_dir_sql).expect("准备插入目录语句失败");
         for path in &all_dir_paths {
-            let parent_path = match path.rfind('\\') {
-                Some(index) => Some(path[..index].to_string()),
-                None => None,
-            };
+            let parent_path = path.rfind('\\').map(|index| path[..index].to_string());
             let parent_id = parent_path
                 .as_ref()
                 .and_then(|parent| path_to_id.get(&parent.to_lowercase()).copied());
