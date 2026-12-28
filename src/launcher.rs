@@ -4,7 +4,7 @@ use std::ffi::c_void;
 use std::mem::{align_of, size_of};
 use std::path::{Path, PathBuf};
 
-use windows::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, HANDLE};
+use windows::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, HANDLE, HWND};
 use windows::Win32::Security::SECURITY_ATTRIBUTES;
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
@@ -16,7 +16,9 @@ use windows::Win32::System::Threading::{
     STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW, UpdateProcThreadAttribute,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows::Win32::UI::WindowsAndMessaging::{
+    IsIconic, IsWindow, IsWindowVisible, SW_MINIMIZE, SW_SHOWNORMAL, ShowWindow,
+};
 use windows::core::{BOOL, PCWSTR, PWSTR};
 
 use crate::filesearch::FileHit;
@@ -94,6 +96,29 @@ fn hit_path(hit: &FileHit) -> String {
     } else {
         format!("{}\\{}", hit.parent, hit.name)
     }
+}
+
+/// 文件条目的完整路径（供复制路径等操作使用）。
+#[doc(hidden)]
+pub fn full_path(hit: &FileHit) -> String {
+    hit_path(hit)
+}
+
+/// 最小化指定顶层窗口；窗口不存在或无法最小化时返回 `false`。
+pub fn minimize_window(hwnd: isize) -> bool {
+    let handle = HWND(hwnd as *mut c_void);
+    if handle.0.is_null() {
+        return false;
+    }
+    // SAFETY: 仅查询系统窗口状态，不修改窗口。
+    if !unsafe { IsWindow(Some(handle)).as_bool() } || !unsafe { IsWindowVisible(handle).as_bool() }
+    {
+        return false;
+    }
+    // SAFETY: 向有效顶层窗口发出最小化命令，不涉及模块初始化。
+    let _ = unsafe { ShowWindow(handle, SW_MINIMIZE) };
+    // SAFETY: 检查最小化结果，确认窗口已进入最小化状态。
+    unsafe { IsIconic(handle).as_bool() }
 }
 
 /// 按 Windows 命令行规则用双引号包裹单个参数（反斜杠与引号转义）。
