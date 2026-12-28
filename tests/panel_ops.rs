@@ -767,12 +767,12 @@ fn ime_composition_detected_from_real_input_context_manually() {
     palette.debug_set_entries(vec![entry_window(0, "甲"), entry_window(0, "乙")]);
     let edit = palette.debug_edit_hwnd();
 
-    if !set_composition(edit, "ni") {
-        eprintln!("跳过：当前环境无法设置输入法组字串");
+    if !set_composition(edit, "ni") || !palette.debug_ime_composing() {
         palette.destroy();
-        return;
+        panic!(
+            "本机输入法环境不支持 ImmSetCompositionString，需人工验证：启用中文输入法后手工输入拼音并在组字期间按 Enter/方向键"
+        );
     }
-    assert!(palette.debug_ime_composing(), "组字串非空应判定为组字中");
 
     send_key(edit, VK_DOWN.0);
     assert_eq!(palette.debug_selected(), 0, "组字期间方向键不移动选中");
