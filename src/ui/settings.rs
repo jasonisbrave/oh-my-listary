@@ -98,6 +98,8 @@ pub const IDC_SAVE_ERROR: i32 = 1117;
 pub const IDC_SAVE: i32 = 1118;
 #[doc(hidden)]
 pub const IDC_CANCEL: i32 = 1119;
+#[doc(hidden)]
+pub const IDC_DOUBLE_MODIFIER: i32 = 1120;
 
 #[doc(hidden)]
 pub const ERR_HOTKEY: i32 = 1201;
@@ -119,6 +121,8 @@ pub const ERR_BUILTIN_ROOTS: i32 = 1208;
 pub const ERR_BUILTIN_EXCLUDE_NAMES: i32 = 1209;
 #[doc(hidden)]
 pub const ERR_BUILTIN_EXCLUDE_PATHS: i32 = 1210;
+#[doc(hidden)]
+pub const ERR_DOUBLE_MODIFIER: i32 = 1211;
 
 const LBL_HOTKEY: i32 = 1301;
 const LBL_DOUBLE_CTRL_MS: i32 = 1302;
@@ -131,6 +135,7 @@ const LBL_FILE_MAX_RESULTS: i32 = 1308;
 const LBL_BUILTIN_ROOTS: i32 = 1309;
 const LBL_BUILTIN_EXCLUDE_NAMES: i32 = 1310;
 const LBL_BUILTIN_EXCLUDE_PATHS: i32 = 1311;
+const LBL_DOUBLE_MODIFIER: i32 = 1312;
 const SEC_HOTKEY: i32 = 1321;
 const SEC_APPEARANCE: i32 = 1322;
 const SEC_FILE: i32 = 1323;
@@ -139,6 +144,8 @@ const HINT_ROOTS: i32 = 1331;
 const HINT_NAMES: i32 = 1332;
 const HINT_PATHS: i32 = 1333;
 const IDC_FOOTER_BACKGROUND: i32 = 1334;
+#[doc(hidden)]
+pub const HINT_DOUBLE_MODIFIER: i32 = 1335;
 
 /// 文件中「自建索引」区域的全部控件（含索引状态与重建按钮）；模式为 `everything` 时整体隐藏。
 #[doc(hidden)]
@@ -165,6 +172,7 @@ pub const BUILTIN_CONTROL_IDS: &[i32] = &[
 pub const TAB_ORDER: &[i32] = &[
     IDC_HOTKEY,
     IDC_DOUBLE_CTRL,
+    IDC_DOUBLE_MODIFIER,
     IDC_DOUBLE_CTRL_MS,
     IDC_WIDTH,
     IDC_FONT_SIZE,
@@ -230,6 +238,7 @@ const ERROR_FIELDS: &[(&str, i32, i32)] = &[
         IDC_BUILTIN_EXCLUDE_PATHS,
         ERR_BUILTIN_EXCLUDE_PATHS,
     ),
+    ("double_modifier", IDC_DOUBLE_MODIFIER, ERR_DOUBLE_MODIFIER),
 ];
 
 /// 设置窗口与应用层的交互接口。
@@ -804,6 +813,10 @@ fn collect_raw(hwnd: HWND) -> serde_json::Value {
         "file_search_mode".into(),
         serde_json::Value::String(selected_mode(hwnd)),
     );
+    raw.insert(
+        "double_modifier".into(),
+        serde_json::Value::String(selected_double_modifier(hwnd)),
+    );
     let maximum = control_text(hwnd, IDC_FILE_MAX_RESULTS);
     raw.insert(
         "file_search_max_results".into(),
@@ -824,6 +837,14 @@ fn collect_raw(hwnd: HWND) -> serde_json::Value {
         raw.insert(key.into(), serde_json::Value::Array(items));
     }
     serde_json::Value::Object(raw)
+}
+
+fn selected_double_modifier(hwnd: HWND) -> String {
+    match combo_selection(hwnd, IDC_DOUBLE_MODIFIER) {
+        1 => "alt".to_string(),
+        2 => "shift".to_string(),
+        _ => "ctrl".to_string(),
+    }
 }
 
 fn selected_mode(hwnd: HWND) -> String {
@@ -939,6 +960,21 @@ fn create_controls(hwnd: HWND, instance: HINSTANCE, config: &Config) -> Result<(
         false,
     )?;
     static_text(hwnd, instance, ERR_DOUBLE_CTRL_MS, "")?;
+    static_text(hwnd, instance, LBL_DOUBLE_MODIFIER, "双击修饰键")?;
+    combo(
+        hwnd,
+        instance,
+        IDC_DOUBLE_MODIFIER,
+        &["ctrl", "alt", "shift"],
+        &config.double_modifier,
+    )?;
+    static_text(hwnd, instance, ERR_DOUBLE_MODIFIER, "")?;
+    static_text(
+        hwnd,
+        instance,
+        HINT_DOUBLE_MODIFIER,
+        "提示：单独点按 Alt 会让许多应用进入菜单栏模式；不支持 Win",
+    )?;
 
     static_text(hwnd, instance, SEC_APPEARANCE, "外观")?;
     static_text(hwnd, instance, LBL_WIDTH, "面板宽度")?;
@@ -1080,7 +1116,10 @@ fn create_control(
 fn font_role(id: i32) -> FontRole {
     if matches!(id, SEC_HOTKEY | SEC_APPEARANCE | SEC_FILE | SEC_BUILTIN) {
         FontRole::Section
-    } else if matches!(id, HINT_ROOTS | HINT_NAMES | HINT_PATHS | IDC_INDEX_STATUS) {
+    } else if matches!(
+        id,
+        HINT_ROOTS | HINT_NAMES | HINT_PATHS | IDC_INDEX_STATUS | HINT_DOUBLE_MODIFIER
+    ) {
         FontRole::Hint
     } else {
         FontRole::Normal
@@ -1363,6 +1402,30 @@ fn placements(
         input_width,
         s,
     );
+    row(
+        &mut result,
+        &mut y,
+        LBL_DOUBLE_MODIFIER,
+        IDC_DOUBLE_MODIFIER,
+        ERR_DOUBLE_MODIFIER,
+        "double_modifier",
+        errors,
+        margin,
+        label_width,
+        input_x,
+        input_width,
+        s,
+    );
+    push(
+        &mut result,
+        HINT_DOUBLE_MODIFIER,
+        input_x,
+        y,
+        input_width,
+        s(18),
+        true,
+    );
+    y += s(22);
     row(
         &mut result,
         &mut y,
@@ -1787,7 +1850,10 @@ fn label_color(id: i32) -> COLORREF {
         BG
     } else if ERROR_FIELDS.iter().any(|(_, _, error)| *error == id) || id == IDC_SAVE_ERROR {
         ERROR
-    } else if matches!(id, HINT_ROOTS | HINT_NAMES | HINT_PATHS | IDC_INDEX_STATUS) {
+    } else if matches!(
+        id,
+        HINT_ROOTS | HINT_NAMES | HINT_PATHS | IDC_INDEX_STATUS | HINT_DOUBLE_MODIFIER
+    ) {
         HINT
     } else {
         FG

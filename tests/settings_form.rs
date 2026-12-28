@@ -290,6 +290,40 @@ fn py_test_both_fields_invalid_reports_both() {
 }
 
 #[test]
+fn double_modifier_validation_and_optional_patch() {
+    let out = validate_settings_input(&raw()).unwrap();
+    assert!(
+        out.get("double_modifier").is_none(),
+        "旧表单未提交该字段时不得写入补丁"
+    );
+
+    for (input, expected) in [(" ALT ", "alt"), ("shift", "shift"), ("Ctrl", "ctrl")] {
+        let mut form = raw();
+        form["double_modifier"] = json!(input);
+        let out = validate_settings_input(&form).unwrap();
+        assert_eq!(out["double_modifier"], expected);
+    }
+
+    let mut form = raw();
+    form["double_modifier"] = json!("win");
+    let message = validate_settings_input(&form).unwrap_err()["double_modifier"].clone();
+    assert!(message.contains("双击修饰键无效"), "{message}");
+    assert!(message.contains("ctrl / alt / shift"), "{message}");
+
+    let mut form = raw();
+    form["double_modifier"] = json!(2);
+    let message = validate_settings_input(&form).unwrap_err()["double_modifier"].clone();
+    assert!(message.contains("双击修饰键无效"), "{message}");
+
+    let mut form = raw();
+    form["double_modifier"] = json!("alt");
+    let patch = validate_settings_input(&form).unwrap();
+    let merged = merge_settings(&json!({"theme": "dark", "unknown": 1}), &patch);
+    assert_eq!(merged["double_modifier"], "alt");
+    assert_eq!(merged["unknown"], 1);
+}
+
+#[test]
 fn py_merge_shallow() {
     let merged = merge_settings(
         &json!({"hotkey": "ctrl+k", "theme": "dark", "panel_width": 700}),

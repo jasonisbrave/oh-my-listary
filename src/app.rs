@@ -27,7 +27,7 @@ use crate::autostart;
 use crate::config::{self, Config, InstanceIdentity};
 use crate::everything::EverythingClient;
 use crate::filesearch::{FileResults, FileSearchWorker};
-use crate::hotkey::{HotkeyError, HotkeyOptions, HotkeyThread, parse_hotkey};
+use crate::hotkey::{DoubleModifier, HotkeyError, HotkeyOptions, HotkeyThread, parse_hotkey};
 use crate::index_service::{IndexService, ScanSummary, ServiceStatus};
 use crate::logging;
 use crate::messages::{
@@ -149,7 +149,8 @@ pub struct ApplyPlan {
 pub fn plan_apply(old: &Config, new: &Config) -> ApplyPlan {
     let hotkey_changed = old.hotkey.trim() != new.hotkey.trim()
         || old.double_ctrl != new.double_ctrl
-        || old.double_ctrl_ms != new.double_ctrl_ms;
+        || old.double_ctrl_ms != new.double_ctrl_ms
+        || old.double_modifier != new.double_modifier;
     let appearance_changed = old.font_size != new.font_size
         || old.show_process != new.show_process
         || old.width != new.width
@@ -734,6 +735,7 @@ pub fn hotkey_options(config: &Config) -> (HotkeyOptions, Option<String>) {
         hotkey,
         double_ctrl: config.double_ctrl,
         double_ctrl_ms: config.double_ctrl_ms,
+        double_modifier: DoubleModifier::parse(&config.double_modifier),
     };
     (options, error)
 }

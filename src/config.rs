@@ -56,8 +56,11 @@ impl Default for FileSearchConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     pub hotkey: String,
+    /// 双击修饰键唤出的开关（名称历史原因，实际修饰键见 `double_modifier`）。
     pub double_ctrl: bool,
     pub double_ctrl_ms: u32,
+    /// 双击唤出使用的修饰键：`ctrl`（默认）/`alt`/`shift`，不支持 `win`。
+    pub double_modifier: String,
     pub max_results: usize,
     pub width: i32,
     pub font_size: i32,
@@ -73,6 +76,7 @@ impl Default for Config {
             hotkey: "ctrl+g".to_string(),
             double_ctrl: true,
             double_ctrl_ms: 350,
+            double_modifier: "ctrl".to_string(),
             max_results: 12,
             width: 720,
             font_size: 14,
@@ -161,6 +165,34 @@ fn normalize_hotkey(value: &Value, default: &str) -> String {
         Value::String(text) => text.trim().to_string(),
         _ => {
             crate::logging::warn(&format!("配置项 hotkey 的类型非法，已回落默认值 {default}"));
+            default.to_string()
+        }
+    }
+}
+
+fn normalize_double_modifier(value: &Value, default: &str) -> String {
+    match value {
+        Value::String(text) => match text.trim().to_ascii_lowercase().as_str() {
+            "ctrl" => "ctrl".to_string(),
+            "alt" => "alt".to_string(),
+            "shift" => "shift".to_string(),
+            "win" => {
+                crate::logging::warn(
+                    "配置项 double_modifier 不支持 win（单独按放 Win 会打开开始菜单），已回落 ctrl",
+                );
+                "ctrl".to_string()
+            }
+            other => {
+                crate::logging::warn(&format!(
+                    "配置项 double_modifier 取值非法（{other}），已回落默认值 {default}"
+                ));
+                default.to_string()
+            }
+        },
+        _ => {
+            crate::logging::warn(&format!(
+                "配置项 double_modifier 的类型非法，已回落默认值 {default}"
+            ));
             default.to_string()
         }
     }
@@ -272,6 +304,9 @@ impl Config {
             config.double_ctrl_ms =
                 normalize_int(value, i64::from(defaults.double_ctrl_ms), 100, 1000) as u32;
         }
+        if let Some(value) = object.get("double_modifier") {
+            config.double_modifier = normalize_double_modifier(value, &defaults.double_modifier);
+        }
         if let Some(value) = object.get("max_results") {
             config.max_results = normalize_int(value, defaults.max_results as i64, 3, 50) as usize;
         }
@@ -302,6 +337,7 @@ impl Config {
             "hotkey": self.hotkey,
             "double_ctrl": self.double_ctrl,
             "double_ctrl_ms": self.double_ctrl_ms,
+            "double_modifier": self.double_modifier,
             "max_results": self.max_results,
             "width": self.width,
             "font_size": self.font_size,

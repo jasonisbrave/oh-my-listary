@@ -153,7 +153,7 @@ pub fn subsequence_score(query: &str, text: &str) -> Option<i32> {
 }
 
 /// 对单个字段计算词项匹配分，并返回命中字符在原始字段 UTF-16 码元序列中的下标。
-fn score_field_with_hits(term: &str, raw_text: &str) -> Option<(i32, Vec<usize>)> {
+pub(crate) fn score_field_with_hits(term: &str, raw_text: &str) -> Option<(i32, Vec<usize>)> {
     if normalize_text(raw_text).is_empty() {
         return None;
     }
@@ -165,6 +165,45 @@ fn score_field_with_hits(term: &str, raw_text: &str) -> Option<(i32, Vec<usize>)
         .map(|position| mapped[position].orig_utf16)
         .collect();
     Some((score, hits))
+}
+
+/// 拼音首字母命中分数，与标题词首匹配同级（精确/前缀匹配为 1200，与之一致，不高于）。
+const PYINYIN_TITLE_SCORE: i32 = 1200;
+
+/// 拼音首字母匹配：查询词只含 ASCII 字母且等于内置表中某个中文名的首字母，
+/// 且该中文名出现在字段中时命中，返回中文名各字符的 UTF-16 下标（高亮整个中文名）。
+///
+/// 分数与「标题词首匹配」同级（`match_chars` 在字段开头命中时为 1200），
+/// 且最高不超过 1200：精确/前缀匹配仍排在前面。
+pub(crate) fn pinyin_score_field(term: &str, raw_text: &str) -> Option<(i32, Vec<usize>)> {
+    if term.is_empty() || !term.bytes().all(|byte| byte.is_ascii_alphabetic()) {
+        return None;
+    }
+    let mapped = mapped_chars(raw_text);
+    let text_chars: Vec<char> = mapped.iter().map(|mapped| mapped.ch).collect();
+    let mut best: Option<(i32, Vec<usize>)> = None;
+    for name in crate::pinyin::match_names(term) {
+        let name_chars: Vec<char> = name.chars().collect();
+        let Some(start) = find_subslice(&text_chars, &name_chars) else {
+            continue;
+        };
+        // 分数与「标题词首匹配」同级：1200 起，非字段开头时略低以便前缀匹配优先。
+        let score = if start == 0 {
+            PYINYIN_TITLE_SCORE
+        } else {
+            PYINYIN_TITLE_SCORE - 1 - start as i32
+        };
+        let hits: Vec<usize> = (start..start + name_chars.len())
+            .map(|position| mapped[position].orig_utf16)
+            .collect();
+        if best
+            .as_ref()
+            .is_none_or(|(best_score, _)| score > *best_score)
+        {
+            best = Some((score, hits));
+        }
+    }
+    best
 }
 
 /// 计算查询对单个窗口的匹配分；不匹配返回 `None`。
@@ -188,11 +227,25 @@ pub fn score_window(query: &str, item: &WindowItem) -> Option<Scored> {
     let mut scored = Scored::default();
     for (term_idx, term) in query.split_whitespace().enumerate() {
         let mut best: Option<(i32, usize, Vec<usize>)> = None;
+        // 现有匹配优先；拼音首字母只在分数更高时覆盖，平手保留字面命中。
         for (field_idx, field) in fields.iter().enumerate() {
             if field.is_empty() {
                 continue;
             }
             if let Some((score, hits)) = score_field_with_hits(term, raw_fields[field_idx])
+                && best
+                    .as_ref()
+                    .is_none_or(|(best_score, _, _)| score > *best_score)
+            {
+                best = Some((score, field_idx, hits));
+            }
+        }
+        // 拼音首字母：只查标题与 exe 名（只作用于窗口列表，不作用于文件结果）。
+        for (field_idx, field) in fields.iter().take(2).enumerate() {
+            if field.is_empty() {
+                continue;
+            }
+            if let Some((score, hits)) = pinyin_score_field(term, raw_fields[field_idx])
                 && best
                     .as_ref()
                     .is_none_or(|(best_score, _, _)| score > *best_score)

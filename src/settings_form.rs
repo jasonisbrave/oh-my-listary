@@ -34,6 +34,8 @@ pub const BUILTIN_RAW_KEYS: [(&str, &str); 3] = [
     ("exclude_paths", "file_search_exclude_paths"),
 ];
 pub const FILE_SEARCH_MODES: &[&str] = &["auto", "everything", "builtin"];
+pub const DOUBLE_MODIFIER_LABEL: &str = "双击修饰键";
+pub const DOUBLE_MODIFIERS: &[&str] = &["ctrl", "alt", "shift"];
 pub const FILE_SEARCH_MAX_RANGE: (i64, i64) = (3, 30);
 pub const FILE_SEARCH_BUILTIN_DEFAULTS: &[(&str, &[&str])] = &[
     ("roots", &[]),
@@ -98,6 +100,18 @@ pub fn validate_settings_input(raw: &Value) -> Result<Value, FieldErrors> {
     for name in BOOL_FIELDS {
         let value = raw.get(name).is_some_and(python_truthy);
         patch.insert(name.into(), Value::Bool(value));
+    }
+
+    if let Some(value) = raw.get("double_modifier") {
+        let modifier = python_string(value).trim().to_ascii_lowercase();
+        if DOUBLE_MODIFIERS.contains(&modifier.as_str()) {
+            patch.insert("double_modifier".into(), Value::String(modifier));
+        } else {
+            errors.insert(
+                "double_modifier".into(),
+                format!("{DOUBLE_MODIFIER_LABEL}无效，可选值：ctrl / alt / shift"),
+            );
+        }
     }
 
     let has_file_search = raw.contains_key("file_search_mode")

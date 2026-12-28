@@ -6,7 +6,9 @@
 use std::sync::Mutex;
 use std::time::Duration;
 
-use oml::hotkey::{DoubleCtrlDetector, HotkeyError, HotkeyOptions, HotkeyThread, parse_hotkey};
+use oml::hotkey::{
+    DoubleCtrlDetector, DoubleModifier, HotkeyError, HotkeyOptions, HotkeyThread, parse_hotkey,
+};
 
 const MOD_ALT: u32 = 0x0001;
 const MOD_CONTROL: u32 = 0x0002;
@@ -263,6 +265,157 @@ fn py_parse_invalid_specs() {
     }
 }
 
+// ---------- 标点 / 小键盘 / 修饰键扩展 ----------
+
+#[test]
+fn parse_punctuation_literals_and_names_map_to_oem_vks() {
+    let pairs = [
+        ("semicolon", ';', 0xBAu32),
+        ("equals", '=', 0xBB),
+        ("comma", ',', 0xBC),
+        ("minus", '-', 0xBD),
+        ("period", '.', 0xBE),
+        ("slash", '/', 0xBF),
+        ("backtick", '`', 0xC0),
+        ("lbracket", '[', 0xDB),
+        ("backslash", '\\', 0xDC),
+        ("rbracket", ']', 0xDD),
+        ("quote", '\'', 0xDE),
+    ];
+    for (name, ch, vk) in pairs {
+        let by_char = format!("ctrl+{ch}");
+        assert_eq!(
+            parse_hotkey(&by_char),
+            Ok((MOD_CONTROL | MOD_NOREPEAT, vk)),
+            "字面字符 {by_char}"
+        );
+        let by_name = format!("alt+{name}");
+        assert_eq!(
+            parse_hotkey(&by_name),
+            Ok((MOD_ALT | MOD_NOREPEAT, vk)),
+            "键名 {by_name}"
+        );
+    }
+}
+
+#[test]
+fn parse_numpad_names_map_to_numpad_vks() {
+    for digit in 0..=9u32 {
+        let spec = format!("ctrl+num{digit}");
+        assert_eq!(
+            parse_hotkey(&spec),
+            Ok((MOD_CONTROL | MOD_NOREPEAT, 0x60 + digit)),
+            "{spec}"
+        );
+    }
+    for (name, vk) in [
+        ("numadd", 0x6Bu32),
+        ("numsub", 0x6D),
+        ("nummul", 0x6A),
+        ("numdiv", 0x6F),
+        ("numdot", 0x6E),
+        ("numenter", 0x0D),
+    ] {
+        let spec = format!("shift+{name}");
+        assert_eq!(
+            parse_hotkey(&spec),
+            Ok((MOD_SHIFT | MOD_NOREPEAT, vk)),
+            "{spec}"
+        );
+    }
+}
+
+#[test]
+fn parse_function_keys_extend_to_f24() {
+    for n in 1..=24u32 {
+        let spec = format!("ctrl+f{n}");
+        assert_eq!(
+            parse_hotkey(&spec),
+            Ok((MOD_CONTROL | MOD_NOREPEAT, 0x6F + n)),
+            "{spec}"
+        );
+    }
+    assert!(parse_hotkey("ctrl+f25").is_err());
+}
+
+#[test]
+fn parse_invalid_keys_report_chinese_messages() {
+    for spec in ["ctrl+notakey", "ctrl+num", "ctrl+num10", "ctrl+f0"] {
+        let message = parse_hotkey(spec).expect_err("应拒绝非法按键");
+        assert!(message.contains("不支持的热键按键"), "{spec}: {message}");
+        assert!(
+            message
+                .chars()
+                .any(|ch| ('\u{4e00}'..='\u{9fff}').contains(&ch)),
+            "错误信息应为中文：{message}"
+        );
+    }
+    assert!(parse_hotkey("").unwrap_err().contains("热键规格为空"));
+    assert!(
+        parse_hotkey("ctrl+a+b")
+            .unwrap_err()
+            .contains("热键包含多个按键")
+    );
+    assert!(
+        parse_hotkey("ctrl+shift")
+            .unwrap_err()
+            .contains("热键缺少非修饰键")
+    );
+    assert!(
+        parse_hotkey("ctrl+space")
+            .unwrap_err()
+            .contains("空格已保留")
+    );
+}
+
+#[test]
+fn alt_and_shift_modifier_detectors_use_their_own_vks() {
+    let window = 350 * TICKS_PER_MS as u32;
+    for (modifier, generic, left, right, other) in [
+        (DoubleModifier::Alt, 0x12u32, 0xA4u32, 0xA5u32, LCONTROL),
+        (DoubleModifier::Shift, 0x10, 0xA0, 0xA1, RCONTROL),
+    ] {
+        let mut d = DoubleCtrlDetector::for_modifier(window, modifier);
+        assert!(!d.feed(generic, true, ticks(0.00)));
+        assert!(!d.feed(generic, false, ticks(0.05)));
+        assert!(!d.feed(right, true, ticks(0.20)));
+        assert!(d.feed(right, false, ticks(0.25)), "generic+right 应触发");
+        assert!(!d.feed(left, true, ticks(0.30)));
+        assert!(!d.feed(left, false, ticks(0.31)));
+
+        let mut d = DoubleCtrlDetector::for_modifier(window, modifier);
+        assert!(!d.feed(left, true, ticks(0.00)));
+        assert!(!d.feed(left, false, ticks(0.05)));
+        assert!(!d.feed(left, true, ticks(0.15)));
+        assert!(d.feed(left, false, ticks(0.20)), "left+left 应触发");
+
+        // 另一修饰键的双击不触发目标修饰键。
+        let mut d = DoubleCtrlDetector::for_modifier(window, modifier);
+        assert!(!d.feed(other, true, ticks(0.00)));
+        assert!(!d.feed(other, false, ticks(0.05)));
+        assert!(!d.feed(other, true, ticks(0.10)));
+        assert!(!d.feed(other, false, ticks(0.15)));
+
+        // 中间插入普通键会打断双击。
+        let mut d = DoubleCtrlDetector::for_modifier(window, modifier);
+        assert!(!d.feed(left, true, ticks(0.00)));
+        assert!(!d.feed(left, false, ticks(0.05)));
+        assert!(!d.feed(KEY_A, true, ticks(0.08)));
+        assert!(!d.feed(KEY_A, false, ticks(0.09)));
+        assert!(!d.feed(left, true, ticks(0.10)));
+        assert!(!d.feed(left, false, ticks(0.15)));
+
+        // 目标键按住期间按其他键也不触发。
+        let mut d = DoubleCtrlDetector::for_modifier(window, modifier);
+        assert!(!d.feed(left, true, ticks(0.00)));
+        assert!(!d.feed(KEY_A, true, ticks(0.02)));
+        assert!(!d.feed(KEY_A, false, ticks(0.03)));
+        assert!(!d.feed(left, false, ticks(0.05)));
+        assert!(!d.feed(left, true, ticks(0.10)));
+        assert!(!d.feed(left, false, ticks(0.15)));
+    }
+}
+
 // ---------- 真实线程冒烟 ----------
 
 static HOTKEY_THREAD_LOCK: Mutex<()> = Mutex::new(());
@@ -276,6 +429,7 @@ fn rust_thread_starts_double_ctrl_and_stops() {
         hotkey: None,
         double_ctrl: true,
         double_ctrl_ms: 350,
+        double_modifier: DoubleModifier::Ctrl,
     };
     let mut thread = HotkeyThread::start(options, 0);
     assert_eq!(thread.wait_ready(Duration::from_secs(3)), Ok(()));
@@ -291,6 +445,7 @@ fn rust_thread_invalid_hotkey_reports_registration_failed() {
         hotkey: Some((MOD_NOREPEAT, 0)),
         double_ctrl: false,
         double_ctrl_ms: 350,
+        double_modifier: DoubleModifier::Ctrl,
     };
     let mut thread = HotkeyThread::start(options, 0);
     match thread.wait_ready(Duration::from_secs(3)) {
@@ -315,6 +470,7 @@ fn rust_stop_can_be_repeated() {
         hotkey: None,
         double_ctrl: true,
         double_ctrl_ms: 350,
+        double_modifier: DoubleModifier::Ctrl,
     };
     let mut thread = HotkeyThread::start(options, 0);
     assert_eq!(thread.wait_ready(Duration::from_secs(3)), Ok(()));
