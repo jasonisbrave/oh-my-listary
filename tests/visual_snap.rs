@@ -113,6 +113,7 @@ fn window(title: &str, exe_name: &str, hits: &[usize]) -> Entry {
             pid: 42,
             exe_path: format!(r"C:\Apps\{exe_name}"),
             exe_name: exe_name.to_string(),
+            aumid: None,
         },
         scored: Scored {
             score: 100,

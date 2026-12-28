@@ -200,6 +200,7 @@ fn window(hwnd: isize, title: &str, exe_name: &str, exe_path: &str, pid: u32) ->
         pid,
         exe_path: exe_path.to_string(),
         exe_name: exe_name.to_string(),
+        aumid: None,
     }
 }
 
