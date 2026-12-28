@@ -61,7 +61,12 @@ pub const IPC_SEND_FLAGS: u32 = SMTO_BLOCK | SMTO_ABORTIFHUNG;
 pub const MAX_REPLY_BYTES: usize = 16 * 1024 * 1024;
 
 const DEFAULT_TIMEOUT_MS: u32 = 500;
-const SEARCH_TIMEOUT_MS: u32 = 1000;
+/// 单次 Everything 查询等待回复的上限（毫秒）。
+pub const SEARCH_TIMEOUT_MS: u32 = 1000;
+/// 查询超时后自动重试一次时放宽的等待上限（毫秒）。
+pub const SEARCH_RETRY_TIMEOUT_MS: u32 = 3000;
+/// `EverythingError::Timeout` 的展示文案；同时用于识别超时错误。
+pub const TIMEOUT_ERROR_MESSAGE: &str = "Everything 查询超时或未返回结果";
 const INITIAL_COOKIE: u32 = 0x4F4D_4C00;
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
 
@@ -83,7 +88,7 @@ impl fmt::Display for EverythingError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotRunning => f.write_str("Everything 未运行"),
-            Self::Timeout => f.write_str("Everything 查询超时或未返回结果"),
+            Self::Timeout => f.write_str(TIMEOUT_ERROR_MESSAGE),
             Self::MalformedReply(message) => f.write_str(message),
         }
     }
@@ -317,13 +322,27 @@ impl EverythingClient {
         Some((parts[0], parts[1], parts[2], parts[3]))
     }
 
-    /// 发送查询并等待带本次 cookie 的回复。
+    /// 发送查询并等待带本次 cookie 的回复；超时后自动放宽阈值重试一次。
     pub fn search(&self, query: &str, max_results: u32) -> Result<Vec<FileHit>, EverythingError> {
+        match self.search_once(query, max_results, SEARCH_TIMEOUT_MS) {
+            Err(EverythingError::Timeout) => {
+                self.search_once(query, max_results, SEARCH_RETRY_TIMEOUT_MS)
+            }
+            other => other,
+        }
+    }
+
+    /// 发送单次查询并等待带本次 cookie 的回复，`wait_ms` 为等待回复的上限。
+    pub(crate) fn search_once(
+        &self,
+        query: &str,
+        max_results: u32,
+        wait_ms: u32,
+    ) -> Result<Vec<FileHit>, EverythingError> {
         let Some(target) = find_everything_window() else {
             return Err(EverythingError::NotRunning);
         };
         let cookie = self.next_cookie();
-        let wait_ms = SEARCH_TIMEOUT_MS;
         let cell = Rc::new(StateCell::new(ReplyState {
             cookie,
             ..Default::default()

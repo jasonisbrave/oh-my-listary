@@ -282,3 +282,376 @@ fn real_everything_search_oml_bat_when_available() {
     assert!(!hits.is_empty(), "应至少返回 1 条 oml.bat");
     assert_eq!(hits[0].name, "oml.bat");
 }
+
+// ---- 超时重试与回退（#7） ----
+
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use oml::config::BuiltinConfig;
+use oml::everything::{SEARCH_RETRY_TIMEOUT_MS, SEARCH_TIMEOUT_MS, TIMEOUT_ERROR_MESSAGE};
+use oml::filesearch::{
+    Backend, EVERYTHING_TIMEOUT_FALLBACK_NOTICE, EVERYTHING_TIMEOUT_RETRIED_STATUS, EverythingOps,
+    FileResults, FileSearchWorker,
+};
+use oml::index_service::IndexService;
+use oml::messages::WM_APP_FILE_RESULT;
+use oml::win::msg::StateCell;
+use oml::win::msg::{
+    default_proc, dispatch, hwnd, install_state, register_class, state_cell, take_state, wide,
+};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DestroyWindow, DispatchMessageW, HWND_MESSAGE, MSG, PM_REMOVE, PeekMessageW,
+    TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSEXW,
+};
+use windows::core::PCWSTR;
+
+#[derive(Clone)]
+enum RetryOutcome {
+    Success(Vec<FileHit>),
+    Timeout,
+}
+
+#[derive(Clone)]
+struct FakeEverything {
+    search_calls: Arc<AtomicUsize>,
+    retry_calls: Arc<AtomicUsize>,
+    retry_outcome: Arc<RetryOutcome>,
+}
+
+impl FakeEverything {
+    fn new(retry_outcome: RetryOutcome) -> Self {
+        Self {
+            search_calls: Arc::new(AtomicUsize::new(0)),
+            retry_calls: Arc::new(AtomicUsize::new(0)),
+            retry_outcome: Arc::new(retry_outcome),
+        }
+    }
+}
+
+impl EverythingOps for FakeEverything {
+    fn is_available(&self) -> bool {
+        true
+    }
+
+    fn status_text(&self) -> String {
+        "Everything：已连接".to_string()
+    }
+
+    fn search(&self, _query: &str, _max_results: u32) -> Result<Vec<FileHit>, String> {
+        self.search_calls.fetch_add(1, Ordering::SeqCst);
+        Err(TIMEOUT_ERROR_MESSAGE.to_string())
+    }
+
+    fn retry_search(&self, _query: &str, _max_results: u32) -> Result<Vec<FileHit>, String> {
+        self.retry_calls.fetch_add(1, Ordering::SeqCst);
+        match self.retry_outcome.as_ref() {
+            RetryOutcome::Success(hits) => Ok(hits.clone()),
+            RetryOutcome::Timeout => Err(TIMEOUT_ERROR_MESSAGE.to_string()),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Collector {
+    results: Vec<FileResults>,
+}
+
+unsafe extern "system" fn collector_proc(
+    raw_hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let hwnd_value = raw_hwnd.0 as isize;
+    LRESULT(dispatch(
+        hwnd_value,
+        msg,
+        wparam.0,
+        lparam.0,
+        |cell: &StateCell<Collector>, msg, wparam, lparam| {
+            if msg == WM_APP_FILE_RESULT {
+                if lparam != 0 {
+                    // SAFETY: 发送方按约定以 Box::into_raw 转移所有权，且投递成功后才由接收方回收。
+                    let results = unsafe { Box::from_raw(lparam as *mut FileResults) };
+                    cell.with(|state| state.results.push(*results));
+                }
+                return 0;
+            }
+            default_proc(hwnd_value, msg, wparam, lparam)
+        },
+    ))
+}
+
+struct TestWindow {
+    raw: isize,
+}
+
+impl TestWindow {
+    fn new() -> Self {
+        let class_name = wide("OmlFileEverythingTimeoutTestCollector");
+        let title = wide("oml-file-everything-timeout-test");
+        let class = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(collector_proc),
+            lpszClassName: PCWSTR(class_name.as_ptr()),
+            ..Default::default()
+        };
+        register_class(&class).expect("注册测试窗口类");
+        // SAFETY: 类名与标题在调用期间有效；创建 message-only 窗口。
+        let window = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                PCWSTR(class_name.as_ptr()),
+                PCWSTR(title.as_ptr()),
+                WINDOW_STYLE(0),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("创建测试窗口");
+        let raw = window.0 as isize;
+        install_state(raw, Collector::default());
+        Self { raw }
+    }
+
+    fn with_results<R>(&self, f: impl FnOnce(&mut Collector) -> R) -> R {
+        state_cell::<Collector>(self.raw)
+            .expect("测试窗口应已安装状态")
+            .with(f)
+    }
+
+    fn dispatch_pending(&mut self) {
+        let mut msg = MSG::default();
+        loop {
+            // SAFETY: `msg` 是可写局部变量；只取当前线程队列中的消息。
+            let has_message = unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) };
+            if !has_message.as_bool() {
+                break;
+            }
+            // SAFETY: `msg` 刚由 PeekMessageW 填充。
+            unsafe {
+                let _ = TranslateMessage(&msg);
+                let _ = DispatchMessageW(&msg);
+            }
+        }
+    }
+
+    fn pump_until_results(&mut self, count: usize, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            self.dispatch_pending();
+            if self.with_results(|state| state.results.len()) >= count {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        self.with_results(|state| state.results.len()) >= count
+    }
+
+    fn take_results(&self) -> Vec<FileResults> {
+        self.with_results(|state| std::mem::take(&mut state.results))
+    }
+}
+
+impl Drop for TestWindow {
+    fn drop(&mut self) {
+        drop(take_state::<Collector>(self.raw));
+        // SAFETY: 已解除窗口状态关联，销毁本测试创建的窗口。
+        if let Err(err) = unsafe { DestroyWindow(hwnd(self.raw)) } {
+            eprintln!("销毁测试窗口失败：{}", err.message());
+        }
+    }
+}
+
+static TEMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+struct TempIndex {
+    path: PathBuf,
+    root: PathBuf,
+    data: PathBuf,
+}
+
+impl TempIndex {
+    fn new(tag: &str) -> Self {
+        let id = TEMP_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let path = std::env::temp_dir().join(format!(
+            "oml-rust-test-everything-timeout-{}-{}-{}",
+            std::process::id(),
+            tag,
+            id
+        ));
+        let _ = fs::remove_dir_all(&path);
+        let root = path.join("root");
+        let data = path.join("data");
+        fs::create_dir_all(&root).expect("创建临时根目录");
+        Self { path, root, data }
+    }
+
+    fn service(&self) -> Arc<IndexService> {
+        let config = BuiltinConfig {
+            roots: vec![self.root.to_string_lossy().into_owned()],
+            exclude_names: Vec::new(),
+            exclude_paths: Vec::new(),
+        };
+        let service = Arc::new(IndexService::new(&config, &self.data));
+        service.start().expect("start");
+        service.activate().expect("activate");
+        service.ensure_ready().expect("ensure_ready");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let status = service.status();
+            if !status.scanning
+                && status.last_scan_iso.is_some()
+                && !service.search(&["needle".to_string()], 8).is_empty()
+            {
+                return service;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("索引服务未在 5 秒内就绪");
+    }
+
+    fn inactive_service(&self) -> Arc<IndexService> {
+        let config = BuiltinConfig {
+            roots: vec![self.root.to_string_lossy().into_owned()],
+            exclude_names: Vec::new(),
+            exclude_paths: Vec::new(),
+        };
+        Arc::new(IndexService::new(&config, &self.data))
+    }
+}
+
+impl Drop for TempIndex {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn submit_and_take(
+    fake: FakeEverything,
+    service: Option<Arc<IndexService>>,
+    seq: u64,
+) -> (FileResults, FakeEverything, Option<Arc<IndexService>>) {
+    let mut window = TestWindow::new();
+    let worker = FileSearchWorker::new_with_everything(window.raw, Box::new(fake.clone()));
+    if let Some(service) = &service {
+        worker.set_index_service(Some(Arc::clone(service)));
+    }
+    worker.submit(seq, "needle", "auto", 8);
+    assert!(
+        window.pump_until_results(1, Duration::from_secs(5)),
+        "应收到文件搜索结果"
+    );
+    let results = window.take_results();
+    worker.stop();
+    let result = results.last().expect("至少一条结果").clone();
+    (result, fake, service)
+}
+
+#[test]
+fn timeout_constants_widen_retry_and_lock_messages() {
+    assert_eq!(SEARCH_TIMEOUT_MS, 1000);
+    assert_eq!(SEARCH_RETRY_TIMEOUT_MS, 3000);
+    const { assert!(SEARCH_RETRY_TIMEOUT_MS > SEARCH_TIMEOUT_MS) };
+    assert_eq!(TIMEOUT_ERROR_MESSAGE, "Everything 查询超时或未返回结果");
+    assert_eq!(
+        EVERYTHING_TIMEOUT_RETRIED_STATUS,
+        "Everything 查询超时（已重试），请确认 Everything 正在运行"
+    );
+    assert_eq!(
+        EVERYTHING_TIMEOUT_FALLBACK_NOTICE,
+        "Everything 查询超时，已改用自建索引"
+    );
+}
+
+#[test]
+fn timeout_then_retry_success_uses_everything_without_fallback() {
+    let fake = FakeEverything::new(RetryOutcome::Success(vec![hit(
+        "needle_report.txt",
+        r"D:\docs",
+        false,
+    )]));
+    let (result, fake, _) = submit_and_take(fake, None, 1);
+    assert_eq!(fake.search_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(fake.retry_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(result.backend, Some(Backend::Everything));
+    assert_eq!(result.hits.len(), 1);
+    assert_eq!(result.hits[0].hit.name, "needle_report.txt");
+    assert_eq!(result.status, "Everything：已连接");
+    assert!(!result.status.contains("超时"));
+}
+
+#[test]
+fn timeout_then_retry_falls_back_to_active_builtin_index() {
+    let temp = TempIndex::new("fallback");
+    fs::write(temp.root.join("needle_report.txt"), "x").expect("写文件");
+    let service = temp.service();
+    let fake = FakeEverything::new(RetryOutcome::Timeout);
+    let (result, fake, _) = submit_and_take(fake, Some(Arc::clone(&service)), 2);
+    assert_eq!(fake.search_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(fake.retry_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(result.backend, Some(Backend::Builtin));
+    assert!(
+        result
+            .hits
+            .iter()
+            .any(|item| item.hit.name == "needle_report.txt"),
+        "应返回自建索引命中，实际：{:?}",
+        result.hits
+    );
+    assert_eq!(result.status, EVERYTHING_TIMEOUT_FALLBACK_NOTICE);
+    assert!(service.status().active, "超时回退不得改变自建索引启用状态");
+}
+
+#[test]
+fn timeout_then_retry_without_builtin_reports_retried_timeout() {
+    let fake = FakeEverything::new(RetryOutcome::Timeout);
+    let (result, fake, _) = submit_and_take(fake, None, 3);
+    assert_eq!(fake.search_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(fake.retry_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(result.backend, Some(Backend::Everything));
+    assert!(result.hits.is_empty());
+    assert_eq!(result.status, EVERYTHING_TIMEOUT_RETRIED_STATUS);
+}
+
+#[test]
+fn timeout_fallback_does_not_activate_inactive_builtin_index() {
+    let temp = TempIndex::new("inactive");
+    let service = temp.inactive_service();
+    assert!(!service.status().active);
+    let fake = FakeEverything::new(RetryOutcome::Timeout);
+    let (result, fake, _) = submit_and_take(fake, Some(Arc::clone(&service)), 4);
+    assert_eq!(fake.search_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(fake.retry_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(result.backend, Some(Backend::Everything));
+    assert!(result.hits.is_empty());
+    assert_eq!(result.status, EVERYTHING_TIMEOUT_RETRIED_STATUS);
+    assert!(
+        !service.status().active,
+        "超时不得为了当次回退而永久启用自建索引"
+    );
+}
+
+#[test]
+fn timeout_fallback_notice_mentions_incomplete_results_while_scanning() {
+    assert_eq!(
+        oml::filesearch::timeout_fallback_notice(false),
+        oml::filesearch::EVERYTHING_TIMEOUT_FALLBACK_NOTICE
+    );
+    assert_eq!(
+        oml::filesearch::timeout_fallback_notice(true),
+        oml::filesearch::EVERYTHING_TIMEOUT_FALLBACK_SCANNING_NOTICE
+    );
+    assert!(oml::filesearch::EVERYTHING_TIMEOUT_FALLBACK_SCANNING_NOTICE.contains("扫描中"));
+}
