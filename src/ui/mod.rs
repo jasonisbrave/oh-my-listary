@@ -24,8 +24,8 @@ use windows::Win32::UI::Input::Ime::{
     GCS_COMPSTR, ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, SetFocus, VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_NEXT, VK_PRIOR,
-    VK_RETURN, VK_UP,
+    GetKeyState, SetFocus, VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_MENU, VK_NEXT,
+    VK_PRIOR, VK_RETURN, VK_UP,
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -37,8 +37,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ShowWindow, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WA_INACTIVE,
     WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT,
     WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCDESTROY, WM_NULL, WM_PAINT, WM_RBUTTONUP, WM_SETFONT, WM_SIZE, WM_TIMER, WNDCLASSEXW,
-    WS_CHILD, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    WM_NCDESTROY, WM_NULL, WM_PAINT, WM_RBUTTONUP, WM_SETFONT, WM_SIZE, WM_SYSCHAR, WM_SYSKEYDOWN,
+    WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::PCWSTR;
 
@@ -80,7 +80,7 @@ const IME_CLASS_NAMES: [&str; 2] = ["IME", "MSCTFIME UI"];
 
 /// 状态栏默认提示。
 const STATUS_HINT: &str =
-    "输入筛选  |  ↑↓ 选择  |  Enter 跳转  |  1-9/0 直选  |  Ctrl+Enter 定位  |  Esc 关闭";
+    "输入筛选  |  ↑↓ 选择  |  Enter 跳转  |  Alt+数字 直选  |  Ctrl+Enter 定位  |  Esc 关闭";
 
 /// 面板首次取得前台失败后的重试间隔（毫秒）。
 pub const FOCUS_RETRY_DELAYS_MS: [u32; 2] = [70, 180];
@@ -1027,6 +1027,30 @@ fn ime_composing(edit_hwnd: HWND) -> bool {
     bytes > 0
 }
 
+/// Alt 当前是否按住（查询当前线程消息队列的按键状态）。
+fn alt_down() -> bool {
+    // SAFETY: GetKeyState 只查询当前线程消息队列的按键状态。
+    (unsafe { GetKeyState(i32::from(VK_MENU.0)) } as u16 & 0x8000) != 0
+}
+
+/// Alt+数字直选：Alt 按住 + 主键盘 `0`–`9` 或小键盘 `VK_NUMPAD0`–`VK_NUMPAD9`，
+/// `0` → 第 10 项，`1`–`9` → 第 1–9 项，不要求查询为空。
+///
+/// 返回 `true` 表示已命中并打开第 N 项，调用方应吞掉消息；没有对应项、
+/// Alt 未按住或输入法正在组字时返回 `false`，消息交回 EDIT。
+fn try_alt_digit_select(cell: &StateCell<PaletteState>, hwnd: HWND, vk: u16) -> bool {
+    if !alt_down() || ime_composing(hwnd) {
+        return false;
+    }
+    let selected = try_with_state(cell, |state| state.model.select_by_digit(vk).is_some());
+    if selected == Some(true) {
+        enter_cell(cell, false);
+        true
+    } else {
+        false
+    }
+}
+
 fn handle_edit_subclass(
     cell: &StateCell<PaletteState>,
     hwnd: HWND,
@@ -1041,6 +1065,11 @@ fn handle_edit_subclass(
                 return forward_def_subclass(hwnd, msg, wparam, lparam);
             }
             let vk = wparam.0 as u16;
+            // Alt+数字通常经 WM_SYSKEYDOWN 到达（见下方分支）；个别环境只发 WM_KEYDOWN，
+            // 这里用 GetKeyState(VK_MENU) 复核后再覆盖一次，普通数字键不受影响。
+            if try_alt_digit_select(cell, hwnd, vk) {
+                return 0;
+            }
             let ctrl = if vk == VK_RETURN.0 {
                 // SAFETY: GetKeyState 只查询当前线程消息队列的按键状态。
                 (unsafe { GetKeyState(i32::from(VK_CONTROL.0)) } as u16 & 0x8000) != 0
@@ -1092,23 +1121,40 @@ fn handle_edit_subclass(
                 Some(None) | None => forward_def_subclass(hwnd, msg, wparam, lparam),
             }
         }
+        WM_SYSKEYDOWN => {
+            // Alt 按住时系统向焦点窗口（这里是 EDIT 子类）发 WM_SYSKEYDOWN。
+            // 命中 Alt+数字直选返回 0，不让 EDIT 把它当助记键；未命中交回 EDIT。
+            let vk = wparam.0 as u16;
+            if try_alt_digit_select(cell, hwnd, vk) {
+                0
+            } else {
+                forward_def_subclass(hwnd, msg, wparam, lparam)
+            }
+        }
+        WM_SYSCHAR => {
+            // TranslateMessage 会在 WM_SYSKEYDOWN 之后生成 WM_SYSCHAR，返回值无法阻止；
+            // Alt+数字已命中对应项时吞掉它，避免 EDIT 蜂鸣或当成助记键。
+            let code = wparam.0 as u32;
+            let digit = (b'0' as u32..=b'9' as u32).contains(&code);
+            let handled = digit
+                && alt_down()
+                && !ime_composing(hwnd)
+                && try_with_state(cell, |state| {
+                    PaletteModel::digit_to_index(code as u16)
+                        .is_some_and(|index| index < state.model.entries.len())
+                }) == Some(true);
+            if handled {
+                0
+            } else {
+                forward_def_subclass(hwnd, msg, wparam, lparam)
+            }
+        }
         WM_CHAR => {
             let code = wparam.0 as u32;
             if matches!(code, 13 | 10 | 27) {
                 return 0;
             }
-            // 数字键直选（1–9 → 第 1–9 项，0 → 第 10 项）：仅在查询为空、
-            // 未在进行输入法组字且存在对应结果时生效；其余情况原样交给 EDIT 作为普通输入。
-            if (b'0' as u32..=b'9' as u32).contains(&code) && !ime_composing(hwnd) {
-                let ch = char::from_u32(code).unwrap_or('\0');
-                let selected = try_with_state(cell, |state| {
-                    state.model.digit_select_applies() && state.model.select_by_digit(ch).is_some()
-                });
-                if selected == Some(true) {
-                    enter_cell(cell, false);
-                    return 0;
-                }
-            }
+            // 普通数字键一律原样交给 EDIT 作为查询输入（Alt+数字在按键消息里处理）。
             forward_def_subclass(hwnd, msg, wparam, lparam)
         }
         WM_KILLFOCUS => {
@@ -1717,6 +1763,22 @@ impl Palette {
                 )
             };
             relayout(&cell);
+        }
+    }
+
+    /// 测试辅助：设置查询文本但不触发刷新，也不改变当前条目（用于带查询的操作用例）。
+    #[doc(hidden)]
+    pub fn debug_set_query(&self, query: &str) {
+        if let Some(cell) = msg::state_cell::<PaletteState>(self.hwnd) {
+            let edit_hwnd = cell.with(|state| {
+                state.suppress_edit_change = true;
+                state.model.query = query.to_string();
+                state.edit_hwnd
+            });
+            let wide: Vec<u16> = query.encode_utf16().chain(Some(0)).collect();
+            // SAFETY: `wide` 以 NUL 结尾；由此触发的 EN_CHANGE 被 suppress_edit_change 忽略。
+            let _ = unsafe { SetWindowTextW(msg::hwnd(edit_hwnd), PCWSTR(wide.as_ptr())) };
+            cell.with(|state| state.suppress_edit_change = false);
         }
     }
 

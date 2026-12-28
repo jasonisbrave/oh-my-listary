@@ -118,26 +118,26 @@ impl PaletteModel {
         }
     }
 
-    /// 数字键直选的目标下标：`1`–`9` → 第 1–9 项，`0` → 第 10 项。
+    /// Alt+数字直选的目标下标：主键盘 `0`–`9` 与小键盘 `VK_NUMPAD0`–`VK_NUMPAD9`
+    /// 的虚拟键码，`1`–`9` → 第 1–9 项，`0` → 第 10 项；其他键返回 `None`。
+    pub fn digit_to_index(vk: u16) -> Option<usize> {
+        let digit = match vk {
+            0x30..=0x39 => vk - 0x30,
+            0x60..=0x69 => vk - 0x60,
+            _ => return None,
+        };
+        Some(if digit == 0 {
+            9
+        } else {
+            usize::from(digit - 1)
+        })
+    }
+
+    /// 按 Alt+数字的虚拟键码直选条目；没有对应结果时返回 `None` 且不改变选择。
     ///
-    /// 返回 `None` 表示这个字符不是直选键，调用方应让它作为普通输入
-    /// 交给输入框；返回 `Some(None)` 表示是直选键但当前没有对应结果，应忽略。
-    pub fn digit_to_index(ch: char) -> Option<Option<usize>> {
-        match ch {
-            '1'..='9' => Some(Some(ch as usize - '1' as usize)),
-            '0' => Some(Some(9)),
-            _ => None,
-        }
-    }
-
-    /// 查询为空（未筛选）时数字键才直选；查询非空时数字是正常输入。
-    pub fn digit_select_applies(&self) -> bool {
-        self.query.trim().is_empty()
-    }
-
-    /// 按数字键直选条目；没有对应结果时返回 `None` 且不改变选择。
-    pub fn select_by_digit(&mut self, ch: char) -> Option<usize> {
-        let index = Self::digit_to_index(ch)??;
+    /// 不要求查询为空：Alt 不参与文本输入，带查询时同样直选当前结果列表的第 N 项。
+    pub fn select_by_digit(&mut self, vk: u16) -> Option<usize> {
+        let index = Self::digit_to_index(vk)?;
         if index >= self.entries.len() {
             return None;
         }
