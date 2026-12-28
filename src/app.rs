@@ -680,9 +680,13 @@ pub fn run() -> i32 {
         },
     };
 
-    crate::recency::set_enabled(config.remember_recent);
+    if let Err(err) = crate::recency::set_enabled(config.remember_recent) {
+        logging::warn(&format!("启动最近使用跟踪失败：{err}"));
+    }
     let code = run_instance(&identity, &config);
-    crate::recency::set_enabled(false);
+    if let Err(err) = crate::recency::set_enabled(false) {
+        logging::warn(&format!("停止最近使用跟踪失败：{err}"));
+    }
     drop(lock);
     code
 }
@@ -1588,13 +1592,15 @@ fn save_settings(cell: &msg::StateCell<ControlState>, new_config: &Config) -> Re
     // 关闭开关时先在旧配置（仍为 true）下停止并最终写回，再保存新配置；
     // 保存失败时按旧配置恢复运行。
     let disable_recency = plan.remember_recent_changed && !new_config.remember_recent;
-    if disable_recency {
-        crate::recency::set_enabled(false);
+    if disable_recency && let Err(err) = crate::recency::set_enabled(false) {
+        logging::warn(&format!("停止最近使用跟踪失败：{err}"));
     }
     let backend = cell.with(|state| Arc::clone(&state.runtime.backend));
     if let Err(err) = backend.save_config(new_config) {
-        if disable_recency {
-            crate::recency::set_enabled(old_config.remember_recent);
+        if disable_recency
+            && let Err(restore_err) = crate::recency::set_enabled(old_config.remember_recent)
+        {
+            logging::warn(&format!("恢复最近使用跟踪失败：{restore_err}"));
         }
         let message = format!("保存配置失败：{err}");
         let message = rollback_settings(
@@ -1609,8 +1615,11 @@ fn save_settings(cell: &msg::StateCell<ControlState>, new_config: &Config) -> Re
     }
 
     cell.with(|state| state.config = new_config.clone());
-    if plan.remember_recent_changed && new_config.remember_recent {
-        crate::recency::set_enabled(true);
+    if plan.remember_recent_changed
+        && new_config.remember_recent
+        && let Err(err) = crate::recency::set_enabled(true)
+    {
+        logging::warn(&format!("启动最近使用跟踪失败：{err}"));
     }
     logging::info("设置已保存");
     refresh_tray_tip(cell);

@@ -7,11 +7,22 @@ use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
+use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Mutex, TryLockError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value, json};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_LOCK_VIOLATION, GENERIC_READ, GENERIC_WRITE, HANDLE,
+};
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx, OPEN_ALWAYS, UnlockFileEx,
+};
+use windows::Win32::System::IO::OVERLAPPED;
+use windows::core::PCWSTR;
 
 use crate::messages::CONTROL_TITLE;
 
@@ -535,6 +546,122 @@ pub fn state_path() -> PathBuf {
     data_dir().join("state.json")
 }
 
+/// `state.json` 跨进程写锁文件名。
+fn state_lock_path() -> PathBuf {
+    data_dir().join("state.json.lock")
+}
+
+/// 跨进程写锁与进程内串行锁的总等待上限。
+const STATE_WRITE_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// 进程内串行化 `state.json` 的读—改—写，避免同进程多线程绕过文件锁竞争。
+static RECENCY_WRITE_LOCK: Mutex<()> = Mutex::new(());
+
+/// 持有 `state.json.lock` 的独占字节范围锁；`Drop` 时解锁并关闭句柄。
+struct StateFileLock {
+    handle: HANDLE,
+    overlapped: OVERLAPPED,
+}
+
+impl Drop for StateFileLock {
+    fn drop(&mut self) {
+        // SAFETY: 句柄由本结构独占，`overlapped` 与加锁时使用同一块内存且仍然有效。
+        unsafe {
+            let _ = UnlockFileEx(self.handle, None, 1, 0, &mut self.overlapped);
+            let _ = CloseHandle(self.handle);
+        }
+    }
+}
+
+/// 在 `deadline` 前反复尝试对锁文件加独占锁；超时返回 `Ok(None)`。
+fn acquire_state_file_lock(path: &Path, deadline: Instant) -> io::Result<Option<StateFileLock>> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: `wide` 以 NUL 结尾且在本调用期间存活；打开/创建锁文件后由本函数或
+    // `StateFileLock` 负责关闭。
+    let handle = unsafe {
+        CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            GENERIC_READ.0 | GENERIC_WRITE.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        )
+    }
+    .map_err(|err| io::Error::other(format!("打开 state.json.lock 失败：{err}")))?;
+    let mut overlapped = OVERLAPPED::default();
+    loop {
+        // SAFETY: `handle` 有效，`overlapped` 在重试期间地址稳定且由系统写入。
+        let locked = unsafe {
+            LockFileEx(
+                handle,
+                LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                None,
+                1,
+                0,
+                &mut overlapped,
+            )
+        };
+        match locked {
+            Ok(()) => {
+                return Ok(Some(StateFileLock { handle, overlapped }));
+            }
+            Err(err) if err.code() == ERROR_LOCK_VIOLATION.to_hresult() => {
+                if Instant::now() >= deadline {
+                    // SAFETY: 加锁失败，句柄仍由本函数独占。
+                    unsafe {
+                        let _ = CloseHandle(handle);
+                    }
+                    return Ok(None);
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(err) => {
+                // SAFETY: 同上。
+                unsafe {
+                    let _ = CloseHandle(handle);
+                }
+                return Err(io::Error::other(format!(
+                    "锁定 state.json.lock 失败：{err}"
+                )));
+            }
+        }
+    }
+}
+
+/// 获取 `state.json` 的进程内串行锁与跨进程文件锁后执行写操作。
+///
+/// 总等待超过 2 秒时放弃本次写入并记录警告，返回 `Ok(None)`。
+fn with_state_write_lock<T>(write: impl FnOnce() -> io::Result<T>) -> io::Result<Option<T>> {
+    let deadline = Instant::now() + STATE_WRITE_LOCK_TIMEOUT;
+    let _guard = loop {
+        match RECENCY_WRITE_LOCK.try_lock() {
+            Ok(guard) => break guard,
+            Err(TryLockError::Poisoned(poisoned)) => break poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => {
+                if Instant::now() >= deadline {
+                    crate::logging::warn("获取最近使用状态写入锁超时（进程内），放弃本次写入");
+                    return Ok(None);
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+    };
+    let Some(file_lock) = acquire_state_file_lock(&state_lock_path(), deadline)? else {
+        crate::logging::warn("获取 state.json.lock 超时（2 秒），放弃本次最近使用写入");
+        return Ok(None);
+    };
+    let result = write();
+    drop(file_lock);
+    result.map(Some)
+}
+
 /// 实例身份（互斥量名、窗口类名、窗口标题）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct InstanceIdentity {
@@ -760,6 +887,7 @@ pub fn load_state() -> AppState {
 
 /// 记录一次应用使用（按小写 exe 文件名）并原子写回 `state.json`，保留根对象中的未知键。
 ///
+/// 读—改—写全程持有跨进程锁 `state.json.lock`；2 秒内拿不到锁时放弃本次写入并记录警告。
 /// `remember_recent` 为 `false` 时不写回，也不删除已有数据。
 pub fn record_app_use(exe: &str) -> io::Result<()> {
     if !Config::load().remember_recent {
@@ -768,24 +896,23 @@ pub fn record_app_use(exe: &str) -> io::Result<()> {
     let Some(exe) = normalize_recency_key(exe) else {
         return Ok(());
     };
-    let target = state_path();
-    let mut root = read_json_object(&target);
-    let mut entries = parse_recency_map(root.get("recency"));
-    let entry = entries.entry(exe).or_default();
-    entry.count = entry.count.saturating_add(1);
-    entry.last = now_unix_ms();
-    cap_recency_entries(&mut entries);
-    root.insert("recency".to_string(), recency_to_json(&entries));
-    atomic_write_json(&target, &Value::Object(root))
+    let _ = with_state_write_lock(|| {
+        let target = state_path();
+        let mut root = read_json_object(&target);
+        let mut entries = parse_recency_map(root.get("recency"));
+        let entry = entries.entry(exe).or_default();
+        entry.count = entry.count.saturating_add(1);
+        entry.last = now_unix_ms();
+        cap_recency_entries(&mut entries);
+        root.insert("recency".to_string(), recency_to_json(&entries));
+        atomic_write_json(&target, &Value::Object(root))
+    })?;
+    Ok(())
 }
 
-/// 把给定记录表原子写回 `state.json`，保留根对象中的未知键。
-///
-/// `remember_recent` 为 `false` 时不写回，也不删除已有数据。
-pub fn save_recency(entries: &HashMap<String, RecencyEntry>) -> io::Result<()> {
-    if !Config::load().remember_recent {
-        return Ok(());
-    }
+fn normalize_recency_entries(
+    entries: &HashMap<String, RecencyEntry>,
+) -> HashMap<String, RecencyEntry> {
     let mut normalized: HashMap<String, RecencyEntry> = HashMap::new();
     for (key, entry) in entries {
         let Some(key) = normalize_recency_key(key) else {
@@ -795,9 +922,35 @@ pub fn save_recency(entries: &HashMap<String, RecencyEntry>) -> io::Result<()> {
         merged.count = merged.count.saturating_add(entry.count);
         merged.last = merged.last.max(entry.last);
     }
-    cap_recency_entries(&mut normalized);
-    let target = state_path();
-    let mut root = read_json_object(&target);
-    root.insert("recency".to_string(), recency_to_json(&normalized));
-    atomic_write_json(&target, &Value::Object(root))
+    normalized
+}
+
+/// 把给定记录表原子写回 `state.json`，保留根对象中的未知键。
+///
+/// 写回前在跨进程锁内重新读取磁盘上的 `state.json`，把磁盘 `recency` 与内存表按键合并
+/// （键取并集，`count`、`last` 各取较大值），因此 CLI 等其它进程期间写入的新键和计数会被保留，
+/// 而不是被内存快照整体覆盖。同一键在同一周期内两边各加一次时，取较大值会少算一次增量，
+/// 这是为避免双写者冲突而接受的取舍。
+///
+/// 2 秒内拿不到 `state.json.lock` 时放弃本次写入并记录警告；
+/// `remember_recent` 为 `false` 时不写回，也不删除已有数据。
+pub fn save_recency(entries: &HashMap<String, RecencyEntry>) -> io::Result<()> {
+    if !Config::load().remember_recent {
+        return Ok(());
+    }
+    let incoming = normalize_recency_entries(entries);
+    let _ = with_state_write_lock(|| {
+        let target = state_path();
+        let mut root = read_json_object(&target);
+        let mut merged = parse_recency_map(root.get("recency"));
+        for (key, entry) in incoming {
+            let disk = merged.entry(key).or_default();
+            disk.count = disk.count.max(entry.count);
+            disk.last = disk.last.max(entry.last);
+        }
+        cap_recency_entries(&mut merged);
+        root.insert("recency".to_string(), recency_to_json(&merged));
+        atomic_write_json(&target, &Value::Object(root))
+    })?;
+    Ok(())
 }

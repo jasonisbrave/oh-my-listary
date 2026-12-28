@@ -50,7 +50,7 @@ struct DisableOnDrop;
 
 impl Drop for DisableOnDrop {
     fn drop(&mut self) {
-        set_enabled(false);
+        let _ = set_enabled(false);
     }
 }
 
@@ -70,7 +70,7 @@ fn window(hwnd: isize, title: &str, exe: &str) -> WindowItem {
 fn set_enabled_toggles_tracker_and_clears_recency_for_ranking() {
     let _data = TempDataDir::new();
     let _cleanup = DisableOnDrop;
-    set_enabled(false);
+    set_enabled(false).expect("停用失败");
     assert!(current().is_empty());
 
     let now_ms = oml::config::now_unix_ms();
@@ -85,7 +85,7 @@ fn set_enabled_toggles_tracker_and_clears_recency_for_ranking() {
     }
     fs::write(&path, serde_json::to_vec(&state).expect("序列化失败")).expect("写入失败");
 
-    set_enabled(true);
+    set_enabled(true).expect("启用失败");
     let first = tracker().expect("启用后应运行跟踪器");
     let loaded = current();
     assert_eq!(
@@ -96,7 +96,7 @@ fn set_enabled_toggles_tracker_and_clears_recency_for_ranking() {
         })
     );
 
-    set_enabled(false);
+    set_enabled(false).expect("停用失败");
     assert!(tracker().is_none());
     assert!(current().is_empty());
 
@@ -124,9 +124,9 @@ fn set_enabled_toggles_tracker_and_clears_recency_for_ranking() {
             .collect::<Vec<_>>()
     );
 
-    set_enabled(true);
+    set_enabled(true).expect("启用失败");
     let second = tracker().expect("重新启用后应运行跟踪器");
     assert!(!Arc::ptr_eq(&first, &second));
-    set_enabled(false);
+    set_enabled(false).expect("停用失败");
     assert!(current().is_empty());
 }

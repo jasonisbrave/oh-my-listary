@@ -170,7 +170,8 @@ fn preserves_unknown_top_level_keys_for_both_write_paths() {
     assert_eq!(saved["flag"], false);
     assert_eq!(saved["recency"]["bar.exe"]["count"], 4);
     assert_eq!(saved["recency"]["bar.exe"]["last"], 999);
-    assert!(saved["recency"].get("foo.exe").is_none());
+    // 写回会合并磁盘已有记录，不会抹掉 foo.exe。
+    assert_eq!(saved["recency"]["foo.exe"]["count"], 1);
 }
 
 #[test]
@@ -201,6 +202,7 @@ fn caps_entries_and_evicts_smallest_last_then_count() {
     assert!(!state.recency.contains_key("app002.exe"));
 
     // save_recency 同样淘汰最小的两条；并列时按字典序稳定淘汰。
+    let _ = fs::remove_file(state_path());
     let mut entries = HashMap::new();
     for i in 0..MAX_RECENCY_ENTRIES + 2 {
         entries.insert(
