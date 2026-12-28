@@ -69,8 +69,7 @@ fn dir_size(path: &Path) -> u64 {
 #[ignore = "真实索引库副本上的扫描基准；用 cargo test --release --test indexer_scan_bench -- --ignored --nocapture 手动运行"]
 fn bench_full_vs_prune_scan() {
     let Some(source) = env_opt("OML_BENCH_DB") else {
-        println!("跳过：未设置 OML_BENCH_DB（需要真实索引库副本路径）");
-        return;
+        panic!("需要设置 OML_BENCH_DB 指向真实索引库副本路径后再运行此基准");
     };
     let source = PathBuf::from(source);
     if !source.is_file() {
