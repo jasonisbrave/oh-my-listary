@@ -8,9 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use oml::indexer::{
-    DELETE_BATCH_HOOK, ENUM_HOOK, FileIndex, INDEX_FILENAME, IndexTestHook, MaintOp,
-};
+use oml::indexer::{FileIndex, INDEX_FILENAME, MaintOp};
 use rusqlite::Connection;
 
 static TEMP_SEQ: AtomicUsize = AtomicUsize::new(0);
@@ -142,26 +140,6 @@ fn meta_value(conn: &Connection, key: &str) -> Option<String> {
         row.get::<_, String>(0)
     })
     .ok()
-}
-
-struct HookGuard {
-    slot: &'static Mutex<Option<IndexTestHook>>,
-}
-
-impl HookGuard {
-    fn install(slot: &'static Mutex<Option<IndexTestHook>>, hook: IndexTestHook) -> Self {
-        *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(hook);
-        Self { slot }
-    }
-}
-
-impl Drop for HookGuard {
-    fn drop(&mut self) {
-        *self
-            .slot
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
-    }
 }
 
 #[test]
@@ -699,16 +677,13 @@ fn delete_batched_yields_between_batches() {
 
     let batches = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&batches);
-    let _guard = HookGuard::install(
-        &DELETE_BATCH_HOOK,
-        Arc::new(move || {
-            counter.fetch_add(1, Ordering::SeqCst);
-        }),
-    );
+    index.set_delete_batch_hook_for_test(Some(Arc::new(move || {
+        counter.fetch_add(1, Ordering::SeqCst);
+    })));
     let (removed_entries, removed_dirs) = index
         .remove_subtree(&path_string(&root))
         .expect("remove_subtree");
-    drop(_guard);
+    index.set_delete_batch_hook_for_test(None);
 
     // 5200 个文件条目；根目录本身是 dirs 行，不计入 removed_entries/removed_dirs。
     assert_eq!(removed_entries, 5_200, "5200 个文件条目");
@@ -720,6 +695,66 @@ fn delete_batched_yields_between_batches() {
     );
     let stats = index.stats();
     assert_eq!((stats.entries, stats.dirs, stats.files), (0, 0, 0));
+}
+
+#[test]
+fn delete_batched_reports_rows_actually_deleted_when_row_moves_before_delete() {
+    let temp = TempDir::new("delete-count-consistency");
+    let root = temp.path.join("root");
+    let data_dir = temp.path.join("indexdata");
+    // 超过 DELETE_SINGLE_TX_ROWS(5000) 行才会走分批删除：第一批 5000，第二批 200。
+    for index in 0..5_200 {
+        write_file(&root.join(format!("f{index}.txt")));
+    }
+
+    let index = open_index(&data_dir, &root);
+    scan_full(&index);
+    assert_eq!(index.stats().files, 5_200);
+
+    let root_text = path_string(&root);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let hook_calls = Arc::clone(&calls);
+    index.set_delete_before_statement_hook_for_test(Some(Arc::new(move |conn: &Connection| {
+            // 在第二批「统计」之后、「删除」之前把一条待删条目移出子树：
+            // 旧实现用独立 COUNT 子查询计数，会多报 1 行；RETURNING 实现按实际删除行计数。
+            if hook_calls.fetch_add(1, Ordering::SeqCst) == 1 {
+                conn.execute(
+                    "INSERT INTO dirs (path, name, parent_id) VALUES ('Z:\\__oml_moved__', '__oml_moved__', NULL)",
+                    [],
+                )
+                .expect("插入临时目录");
+                let moved = conn
+                    .execute(
+                        "UPDATE entries SET dir_id=(SELECT id FROM dirs WHERE path='Z:\\__oml_moved__') \
+                         WHERE id IN (SELECT id FROM entries WHERE dir_id=(SELECT id FROM dirs WHERE path=?1) LIMIT 1)",
+                        rusqlite::params![root_text],
+                    )
+                    .expect("移动条目");
+                assert_eq!(moved, 1, "应移动一条待删条目");
+            }
+        })));
+
+    let entries_before: i64 = db_connection(&data_dir)
+        .query_row("SELECT COUNT(*) FROM entries", [], |row| row.get(0))
+        .expect("统计删除前条目");
+    let (removed_entries, _removed_dirs) = index
+        .remove_subtree(&path_string(&root))
+        .expect("remove_subtree");
+    index.set_delete_before_statement_hook_for_test(None);
+    let entries_after: i64 = db_connection(&data_dir)
+        .query_row("SELECT COUNT(*) FROM entries", [], |row| row.get(0))
+        .expect("统计删除后条目");
+
+    assert!(
+        calls.load(Ordering::SeqCst) >= 2,
+        "5200 行应分批删除并至少触发两次计数后钩子，实际 {}",
+        calls.load(Ordering::SeqCst)
+    );
+    assert_eq!(
+        removed_entries,
+        usize::try_from(entries_before - entries_after).expect("差值应为非负"),
+        "分批删除返回的条目数应与实际删除的行数一致"
+    );
 }
 
 #[test]
@@ -741,19 +776,16 @@ fn wal_autocheckpoint_zero_during_scan_and_restored_after() {
     let observed = Arc::new(Mutex::new(Vec::<Option<i64>>::new()));
     let sink = Arc::clone(&observed);
     let hook_index = Arc::clone(&index);
-    let _guard = HookGuard::install(
-        &ENUM_HOOK,
-        Arc::new(move || {
-            // 只记录本测试索引处于扫描中时的值；并行运行的其他测试的维护/重扫也会触发钩子。
-            if let Some(value) = hook_index.scanning_wal_autocheckpoint_for_test() {
-                sink.lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .push(Some(value));
-            }
-        }),
-    );
+    index.set_enum_hook_for_test(Some(Arc::new(move || {
+        // 只记录本测试索引处于扫描中时的值；实例级钩子不会被并行测试覆盖。
+        if let Some(value) = hook_index.scanning_wal_autocheckpoint_for_test() {
+            sink.lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(Some(value));
+        }
+    })));
     scan_full(&index);
-    drop(_guard);
+    index.set_enum_hook_for_test(None);
 
     let seen = observed
         .lock()

@@ -609,6 +609,12 @@ struct Shared {
     stop: Mutex<Arc<AtomicBool>>,
     /// 检索 (b)(c) 补充层的时间预算（纳秒），默认 [`SEARCH_SUPPLEMENT_BUDGET`]。
     search_supplement_budget_nanos: AtomicU64,
+    /// 实例级测试钩子：目录枚举入口调用，避免并行测试共享全局钩子互相覆盖。
+    enum_test_hook: Mutex<Option<IndexTestHook>>,
+    /// 实例级测试钩子：分批删除每批提交并释放状态锁后调用。
+    delete_batch_hook: Mutex<Option<IndexTestHook>>,
+    /// 实例级测试钩子：分批删除每批计数之后、执行 DELETE 之前调用。
+    delete_before_statement_hook: Mutex<Option<IndexConnTestHook>>,
 }
 
 impl Shared {
@@ -694,6 +700,24 @@ pub static CLEANUP_HOOK: Mutex<Option<IndexTestHook>> = Mutex::new(None);
 #[doc(hidden)]
 pub static DELETE_BATCH_HOOK: Mutex<Option<IndexTestHook>> = Mutex::new(None);
 
+/// 测试钩子：分批删除每批计数之后、执行 DELETE 之前调用，可拿到当前事务连接。
+/// 用于确定性回归「统计与删除两次求值之间行集变化」的计数一致性；默认 `None` 时零开销。
+#[doc(hidden)]
+pub type IndexConnTestHook = Arc<dyn Fn(&Connection) + Send + Sync>;
+
+#[doc(hidden)]
+pub static DELETE_BEFORE_STATEMENT_HOOK: Mutex<Option<IndexConnTestHook>> = Mutex::new(None);
+
+fn run_conn_test_hook(hook: &Mutex<Option<IndexConnTestHook>>, conn: &Connection) {
+    let callback = hook
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    if let Some(callback) = callback {
+        callback(conn);
+    }
+}
+
 fn run_test_hook(hook: &Mutex<Option<IndexTestHook>>) {
     let callback = hook
         .lock()
@@ -736,6 +760,9 @@ impl FileIndex {
             roots: resolved_roots,
             exclude_names: resolved_exclude_names,
             exclude_paths: resolved_exclude_paths,
+            enum_test_hook: Mutex::new(None),
+            delete_batch_hook: Mutex::new(None),
+            delete_before_statement_hook: Mutex::new(None),
             state: Mutex::new(State {
                 conn: None,
                 stop: Arc::clone(&initial_stop),
@@ -2120,6 +2147,36 @@ impl FileIndex {
         );
     }
 
+    /// 测试接缝：安装本索引实例的目录枚举钩子（替代共享全局 `ENUM_HOOK`）。
+    #[doc(hidden)]
+    pub fn set_enum_hook_for_test(&self, hook: Option<IndexTestHook>) {
+        *self
+            .shared
+            .enum_test_hook
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = hook;
+    }
+
+    /// 测试接缝：安装本索引实例的分批删除批间钩子（替代共享全局 `DELETE_BATCH_HOOK`）。
+    #[doc(hidden)]
+    pub fn set_delete_batch_hook_for_test(&self, hook: Option<IndexTestHook>) {
+        *self
+            .shared
+            .delete_batch_hook
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = hook;
+    }
+
+    /// 测试接缝：安装本索引实例的「计数后、删除前」连接钩子。
+    #[doc(hidden)]
+    pub fn set_delete_before_statement_hook_for_test(&self, hook: Option<IndexConnTestHook>) {
+        *self
+            .shared
+            .delete_before_statement_hook
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = hook;
+    }
+
     /// 测试接缝：读取索引连接当前的 `PRAGMA wal_autocheckpoint`。
     #[doc(hidden)]
     pub fn wal_autocheckpoint_for_test(&self) -> Option<i64> {
@@ -3330,44 +3387,51 @@ fn delete_subtree_batched(
                     && let Some(parent_id) =
                         dir_id_by_path(&tx, &parent_path).map_err(sqlite_error)?
                 {
-                    let (count, dirs): (i64, i64) = tx
-                        .query_row(
-                            "SELECT COUNT(*), COALESCE(SUM(CASE WHEN is_dir=1 THEN 1 ELSE 0 END),0) \
-                             FROM entries WHERE dir_id=?1 AND name=?2 COLLATE NOCASE",
-                            params![parent_id, name],
-                            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+                    let mut statement = tx
+                        .prepare(
+                            "DELETE FROM entries WHERE dir_id=?1 AND name=?2 COLLATE NOCASE \
+                             RETURNING is_dir",
                         )
                         .map_err(sqlite_error)?;
-                    tx.execute(
-                        "DELETE FROM entries WHERE dir_id=?1 AND name=?2 COLLATE NOCASE",
-                        params![parent_id, name],
-                    )
-                    .map_err(sqlite_error)?;
-                    batch_entries += count;
-                    batch_dirs += dirs;
+                    let mut rows = statement
+                        .query(params![parent_id, name])
+                        .map_err(sqlite_error)?;
+                    while let Some(row) = rows.next().map_err(sqlite_error)? {
+                        let is_dir: i64 = row.get(0).map_err(sqlite_error)?;
+                        batch_entries += 1;
+                        if is_dir != 0 {
+                            batch_dirs += 1;
+                        }
+                    }
                 }
             }
             let batch = DELETE_BATCH_ROWS as i64;
-            let (count, dirs): (i64, i64) = tx
-                .query_row(
-                    "SELECT COUNT(*), COALESCE(SUM(is_dir), 0) FROM entries WHERE id IN (\
-                     SELECT id FROM entries WHERE dir_id IN \
-                     (SELECT id FROM dirs WHERE path=?1 OR (path >= ?2 AND path < ?3)) LIMIT ?4)",
-                    params![directory, prefix, upper, batch],
-                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
-                )
-                .map_err(sqlite_error)?;
-            if count > 0 {
-                tx.execute(
-                    "DELETE FROM entries WHERE id IN (\
-                     SELECT id FROM entries WHERE dir_id IN \
-                     (SELECT id FROM dirs WHERE path=?1 OR (path >= ?2 AND path < ?3)) LIMIT ?4)",
-                    params![directory, prefix, upper, batch],
-                )
-                .map_err(sqlite_error)?;
-                batch_entries += count;
-                batch_dirs += dirs;
-                more = count >= batch;
+            run_conn_test_hook(&DELETE_BEFORE_STATEMENT_HOOK, &tx);
+            run_conn_test_hook(&shared.delete_before_statement_hook, &tx);
+            let mut batch_rows = 0i64;
+            {
+                let mut statement = tx
+                    .prepare(
+                        "DELETE FROM entries WHERE rowid IN (\
+                         SELECT id FROM entries WHERE dir_id IN \
+                         (SELECT id FROM dirs WHERE path=?1 OR (path >= ?2 AND path < ?3)) LIMIT ?4) \
+                         RETURNING is_dir",
+                    )
+                    .map_err(sqlite_error)?;
+                let mut rows = statement
+                    .query(params![directory, prefix, upper, batch])
+                    .map_err(sqlite_error)?;
+                while let Some(row) = rows.next().map_err(sqlite_error)? {
+                    let is_dir: i64 = row.get(0).map_err(sqlite_error)?;
+                    batch_rows += 1;
+                    batch_entries += 1;
+                    if is_dir != 0 {
+                        batch_dirs += 1;
+                    }
+                }
+            }
+            if batch_rows > 0 {
+                more = batch_rows >= batch;
             } else {
                 let deleted = tx
                     .execute(
@@ -3391,6 +3455,7 @@ fn delete_subtree_batched(
         }
         drop(state);
         run_test_hook(&DELETE_BATCH_HOOK);
+        run_test_hook(&shared.delete_batch_hook);
         if !more {
             // 目录行可能还有剩余：继续下一轮直到 entries 与 dirs 都删完。
             let (has_rows, _) = {
@@ -3743,6 +3808,7 @@ impl Default for Collected {
 
 fn collect_directory(shared: &Shared, directory: &str, stop: Option<&AtomicBool>) -> Collected {
     run_test_hook(&ENUM_HOOK);
+    run_test_hook(&shared.enum_test_hook);
     let mut collected = Collected::default();
     let iterator = match fs::read_dir(directory) {
         Ok(iterator) => iterator,
