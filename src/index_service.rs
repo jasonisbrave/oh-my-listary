@@ -1958,6 +1958,31 @@ fn process_changes(inner: &Arc<Inner>) {
     for path in &due_paths {
         queue_directory_op(inner, &round, path, &mut ops, &mut seen, &mut dir_op_keys);
     }
+    for path in &batch.entries {
+        match classify_entry(handle, path) {
+            None => clear_retry_for_round(inner, &round, path),
+            Some(EntryPlan::Sync(target)) => {
+                if seen.insert(retry_key(path)) {
+                    ops.push(MaintOp::SyncEntry(target));
+                }
+            }
+            Some(EntryPlan::RescanTree(target)) => {
+                if seen.insert(retry_key(path)) {
+                    ops.push(MaintOp::RescanTree(target));
+                }
+            }
+            Some(EntryPlan::FallbackDir(parent)) => {
+                queue_directory_op(
+                    inner,
+                    &round,
+                    &parent,
+                    &mut ops,
+                    &mut seen,
+                    &mut dir_op_keys,
+                );
+            }
+        }
+    }
     for directory in &batch.dirs {
         queue_directory_op(
             inner,
@@ -2047,6 +2072,54 @@ fn process_changes(inner: &Arc<Inner>) {
                                 handle_maintenance_failure_for_round(
                                     inner, &round, coalescer, path,
                                 );
+                            }
+                        }
+                    }
+                }
+                if !outcome.fallback.is_empty() {
+                    let mut fb_ops: Vec<MaintOp> = Vec::new();
+                    let mut fb_seen: HashSet<String> = HashSet::new();
+                    let mut fb_keys: HashSet<String> = HashSet::new();
+                    for path in &outcome.fallback {
+                        clear_retry_for_round(inner, &round, path);
+                        if let Some(parent) = entry_parent(path) {
+                            queue_directory_op(
+                                inner,
+                                &round,
+                                &parent,
+                                &mut fb_ops,
+                                &mut fb_seen,
+                                &mut fb_keys,
+                            );
+                        }
+                    }
+                    if !fb_ops.is_empty() {
+                        match handle.index.run_maintenance(&fb_ops) {
+                            Ok(fb) => {
+                                for path in &fb.done {
+                                    if fb_keys.contains(&retry_key(path)) {
+                                        record_rescan_success_for_round(inner, &round, path);
+                                    } else {
+                                        clear_retry_for_round(inner, &round, path);
+                                    }
+                                }
+                                for path in &fb.failed {
+                                    handle_maintenance_failure_for_round(
+                                        inner, &round, coalescer, path,
+                                    );
+                                }
+                                for path in &fb.fallback {
+                                    if let Some(parent) = entry_parent(path) {
+                                        coalescer.add_dir(&parent);
+                                    }
+                                }
+                            }
+                            Err(_) => {
+                                for path in &outcome.fallback {
+                                    if let Some(parent) = entry_parent(path) {
+                                        coalescer.add_dir(&parent);
+                                    }
+                                }
                             }
                         }
                     }
@@ -2157,6 +2230,9 @@ pub fn requeue_failed_batch(coalescer: &ChangeCoalescer, batch: &ChangeBatch) {
     for subtree in &batch.subtrees {
         coalescer.add_subtree(subtree);
     }
+    for entry in &batch.entries {
+        coalescer.add(entry);
+    }
 }
 
 /// 停止时在预算内把合并队列里待处理的变更沿维护路径冲刷进索引；全部处理完返回 `true`。
@@ -2176,7 +2252,8 @@ fn flush_pending_changes(
         // 不能只看 `pending_count()`：溢出标记不计入其中，只取一批才能发现待处理的溢出。
         let batch = coalescer.take_batch(MAINTENANCE_BATCH);
         let overflow = batch.overflow_all || !batch.overflow_roots.is_empty();
-        let has_paths = !batch.dirs.is_empty() || !batch.subtrees.is_empty();
+        let has_paths =
+            !batch.dirs.is_empty() || !batch.subtrees.is_empty() || !batch.entries.is_empty();
         if !has_paths && !overflow {
             return true;
         }
@@ -2221,10 +2298,38 @@ fn flush_pending_changes(
             };
             ops.push(op);
         }
+        for path in &batch.entries {
+            match classify_entry(handle, path) {
+                None => {}
+                Some(EntryPlan::Sync(target)) => {
+                    if seen.insert(retry_key(path)) {
+                        ops.push(MaintOp::SyncEntry(target));
+                    }
+                }
+                Some(EntryPlan::RescanTree(target)) => {
+                    if seen.insert(retry_key(path)) {
+                        ops.push(MaintOp::RescanTree(target));
+                    }
+                }
+                Some(EntryPlan::FallbackDir(parent)) if seen.insert(retry_key(&parent)) => {
+                    let op = if Path::new(&parent).is_dir() {
+                        MaintOp::RescanDir(parent)
+                    } else {
+                        MaintOp::RemoveSubtree(parent)
+                    };
+                    ops.push(op);
+                }
+                Some(EntryPlan::FallbackDir(_)) => {}
+            }
+        }
         if !ops.is_empty() {
             match handle.index.run_maintenance(&ops) {
                 Ok(outcome) => {
-                    if !outcome.failed.is_empty() || !outcome.deferred.is_empty() {
+                    if !outcome.failed.is_empty()
+                        || !outcome.deferred.is_empty()
+                        || !outcome.fallback.is_empty()
+                    {
+                        requeue_failed_batch(coalescer, &batch);
                         return false;
                     }
                 }
@@ -2322,6 +2427,72 @@ fn clear_watcher_failure(inner: &Arc<Inner>, root: &str) {
         .retain(|existing| path_key(existing) != key);
     if state.watcher_failed_roots.len() != before {
         state.status_dirty = true;
+    }
+}
+
+/// 精确条目路径的分类结果。
+enum EntryPlan {
+    /// 文件/目录/消失：交给索引层 `SyncEntry` 增量同步
+    Sync(String),
+    /// 配置根目录：整树重扫
+    RescanTree(String),
+    /// 需要回退到父目录重扫（父目录行未知、文件名含 `~` 等）
+    FallbackDir(String),
+}
+
+fn entry_parent(path: &str) -> Option<String> {
+    Path::new(path)
+        .parent()
+        .map(|p| p.to_string_lossy().into_owned())
+        .filter(|p| !p.is_empty())
+}
+
+/// 按磁盘 stat 对 watcher 记录的精确路径分类（不依赖事件种类与顺序）。
+fn classify_entry(handle: &IndexHandle, path: &str) -> Option<EntryPlan> {
+    if handle.index.is_path_excluded(path) {
+        return None;
+    }
+    let parent = entry_parent(path);
+    let has_parent = parent.as_deref().is_some_and(|p| handle.index.has_dir(p));
+    let name = Path::new(path)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let fallback = |parent: &Option<String>| match parent {
+        Some(p) => EntryPlan::FallbackDir(p.clone()),
+        None => EntryPlan::Sync(path.to_string()),
+    };
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            if has_parent {
+                Some(EntryPlan::Sync(path.to_string()))
+            } else {
+                Some(fallback(&parent))
+            }
+        }
+        Ok(meta) if meta.is_dir() => {
+            if is_configured_root(handle, path) {
+                Some(EntryPlan::RescanTree(path.to_string()))
+            } else if has_parent {
+                Some(EntryPlan::Sync(path.to_string()))
+            } else {
+                Some(fallback(&parent))
+            }
+        }
+        Ok(meta) if meta.is_file() => {
+            if has_parent && !name.contains('~') {
+                Some(EntryPlan::Sync(path.to_string()))
+            } else {
+                Some(fallback(&parent))
+            }
+        }
+        _ => {
+            if has_parent {
+                Some(EntryPlan::Sync(path.to_string()))
+            } else {
+                Some(fallback(&parent))
+            }
+        }
     }
 }
 

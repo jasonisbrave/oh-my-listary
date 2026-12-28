@@ -650,6 +650,10 @@ pub enum MaintOp {
     /// 重扫整棵子树；路径不在任何配置根范围内（不等于也不是某配置根的子路径）时为
     /// 空操作：不枚举、不写根行、不删任何行，仍计入 [`MaintOutcome::done`]
     RescanTree(String),
+    /// 单个精确路径的增量同步：文件按 `(dir_id, name)` upsert，消失则删同名行，
+    /// 目录则按子树重扫语义枚举。父目录行未知时不计入 `done`，而是记入
+    /// [`MaintOutcome::fallback`] 供服务层回退为父目录重扫。
+    SyncEntry(String),
 }
 
 /// 批量维护的结果。
@@ -661,6 +665,8 @@ pub struct MaintOutcome {
     pub failed: Vec<String>,
     /// 子树太大、留给调用方单独处理的路径（本次没改它的行）
     pub deferred: Vec<String>,
+    /// `SyncEntry` 执行时发现父目录行未知、需要调用方回退为父目录重扫的路径（本次没改库）
+    pub fallback: Vec<String>,
 }
 
 pub struct FileIndex {
@@ -1549,6 +1555,17 @@ impl FileIndex {
     ///   若复查发现扫描号已变化则按上一条返回 [`IndexError::Scanning`]；
     /// - 准备与写库之间到达的文件系统变更由目录监听触发的下一批维护补上，和
     ///   [`FileIndex::rescan_dir`] 把枚举放在锁外的论证一样。
+    ///
+    /// 返回 `path` 在 dirs 表中是否已有行（供服务层判断 `SyncEntry` 的前置条件）。
+    pub fn has_dir(&self, path: &str) -> bool {
+        let directory = expand_path(path);
+        let state = self.shared.lock_state();
+        let Some(conn) = state.conn.as_ref() else {
+            return false;
+        };
+        dir_id_by_path(conn, &directory).ok().flatten().is_some()
+    }
+
     pub fn run_maintenance(&self, ops: &[MaintOp]) -> Result<MaintOutcome, IndexError> {
         let mut outcome = MaintOutcome::default();
         let (scan_id, stop) = {
@@ -1629,6 +1646,49 @@ impl FileIndex {
                 &expand_path(path),
                 stop,
             )?)),
+            MaintOp::SyncEntry(path) => {
+                let target = expand_path(path);
+                let parent = dirname(&target);
+                let name = basename(&target);
+                let name_cf = normalize_text_without_trim(&name).to_lowercase();
+                let absent = |path: &str, parent: String, name_cf: String| {
+                    Ok(PreparedOp::SyncEntryAbsent {
+                        path: path.to_string(),
+                        parent,
+                        name_cf,
+                    })
+                };
+                match fs::symlink_metadata(&target) {
+                    Err(_) => absent(path, parent, name_cf),
+                    Ok(metadata) => {
+                        use std::os::windows::fs::MetadataExt;
+                        if metadata.file_type().is_symlink()
+                            || self.shared.is_path_excluded(&target)
+                            || name.is_empty()
+                        {
+                            return absent(path, parent, name_cf);
+                        }
+                        if metadata.is_dir() {
+                            if is_reparse_point(metadata.file_attributes()) {
+                                return absent(path, parent, name_cf);
+                            }
+                            let mut tree = prepare_tree_op(&self.shared, path, &target, stop)?;
+                            tree.clear_subtree = true;
+                            Ok(PreparedOp::Tree(tree))
+                        } else if metadata.is_file() {
+                            Ok(PreparedOp::SyncEntryFile {
+                                path: path.clone(),
+                                parent,
+                                name,
+                                bucket: first_char(&name_cf),
+                                name_cf,
+                            })
+                        } else {
+                            absent(path, parent, name_cf)
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1700,6 +1760,132 @@ impl FileIndex {
                         outcome.done.push(path);
                     }
                     PreparedOp::RescanDirFailed { path } => outcome.failed.push(path),
+                    PreparedOp::SyncEntryAbsent {
+                        path,
+                        parent,
+                        name_cf,
+                    } => {
+                        let Some(parent_id) = dir_id_by_path(&tx, &parent).map_err(sqlite_error)?
+                        else {
+                            outcome.fallback.push(path);
+                            continue;
+                        };
+                        let rows: Vec<(i64, String, bool)> = {
+                            let mut stmt = tx
+                                .prepare(
+                                    "SELECT id, name, is_dir FROM entries \
+                                     WHERE dir_id=?1 AND name_cf=?2 ORDER BY id",
+                                )
+                                .map_err(sqlite_error)?;
+                            let mapped = stmt
+                                .query_map(params![parent_id, name_cf], |row| {
+                                    Ok((
+                                        row.get::<_, i64>(0)?,
+                                        row.get::<_, String>(1)?,
+                                        row.get::<_, i64>(2)? != 0,
+                                    ))
+                                })
+                                .map_err(sqlite_error)?;
+                            mapped
+                                .collect::<rusqlite::Result<Vec<_>>>()
+                                .map_err(sqlite_error)?
+                        };
+                        for (entry_id, old_name, was_dir) in rows {
+                            if was_dir {
+                                let old_path = join_child(&parent, &old_name);
+                                let (count, dirs) = remove_dir_subtree_rows_in_tx(&tx, &old_path)
+                                    .map_err(sqlite_error)?;
+                                subtract_counts(&mut counts, count, dirs);
+                            }
+                            tx.execute("DELETE FROM entries WHERE id=?1", params![entry_id])
+                                .map_err(sqlite_error)?;
+                            counts.entries = (counts.entries - 1).max(0);
+                            if was_dir {
+                                counts.dirs = (counts.dirs - 1).max(0);
+                            } else {
+                                counts.files = (counts.files - 1).max(0);
+                            }
+                        }
+                        outcome.done.push(path);
+                    }
+                    PreparedOp::SyncEntryFile {
+                        path,
+                        parent,
+                        name,
+                        bucket,
+                        name_cf,
+                    } => {
+                        let Some(parent_id) = dir_id_by_path(&tx, &parent).map_err(sqlite_error)?
+                        else {
+                            outcome.fallback.push(path);
+                            continue;
+                        };
+                        let rows: Vec<(i64, String, bool)> = {
+                            let mut stmt = tx
+                                .prepare(
+                                    "SELECT id, name, is_dir FROM entries \
+                                     WHERE dir_id=?1 AND name_cf=?2 ORDER BY id",
+                                )
+                                .map_err(sqlite_error)?;
+                            let mapped = stmt
+                                .query_map(params![parent_id, name_cf], |row| {
+                                    Ok((
+                                        row.get::<_, i64>(0)?,
+                                        row.get::<_, String>(1)?,
+                                        row.get::<_, i64>(2)? != 0,
+                                    ))
+                                })
+                                .map_err(sqlite_error)?;
+                            mapped
+                                .collect::<rusqlite::Result<Vec<_>>>()
+                                .map_err(sqlite_error)?
+                        };
+                        let mut rows = rows.into_iter();
+                        if let Some((entry_id, old_name, was_dir)) = rows.next() {
+                            if was_dir {
+                                let old_path = join_child(&parent, &old_name);
+                                let (count, dirs) = remove_dir_subtree_rows_in_tx(&tx, &old_path)
+                                    .map_err(sqlite_error)?;
+                                subtract_counts(&mut counts, count, dirs);
+                                counts.dirs = (counts.dirs - 1).max(0);
+                                counts.files += 1;
+                            }
+                            tx.execute(
+                                "UPDATE entries SET name=?1, is_dir=0, bucket=?2, name_cf=?3, scan_id=?4 \
+                                 WHERE id=?5",
+                                params![name, bucket, name_cf, scan_id, entry_id],
+                            )
+                            .map_err(sqlite_error)?;
+                            // 同名残留的重复行（大小写不同）一并清理。
+                            for (dup_id, dup_name, dup_dir) in rows {
+                                if dup_dir {
+                                    let old_path = join_child(&parent, &dup_name);
+                                    let (count, dirs) =
+                                        remove_dir_subtree_rows_in_tx(&tx, &old_path)
+                                            .map_err(sqlite_error)?;
+                                    subtract_counts(&mut counts, count, dirs);
+                                }
+                                tx.execute("DELETE FROM entries WHERE id=?1", params![dup_id])
+                                    .map_err(sqlite_error)?;
+                                counts.entries = (counts.entries - 1).max(0);
+                                if dup_dir {
+                                    counts.dirs = (counts.dirs - 1).max(0);
+                                } else {
+                                    counts.files = (counts.files - 1).max(0);
+                                }
+                            }
+                        } else {
+                            tx.execute(
+                                "INSERT INTO entries (dir_id, name, is_dir, bucket, name_cf, scan_id) \
+                                 VALUES (?1, ?2, 0, ?3, ?4, ?5)",
+                                params![parent_id, name, bucket, name_cf, scan_id],
+                            )
+                            .map_err(sqlite_error)?;
+                            counts.entries += 1;
+                            counts.files += 1;
+                        }
+                        outcome.done.push(path);
+                    }
                     PreparedOp::RemoveSubtree { path, directory } => {
                         let (old_count, old_dirs) =
                             remove_subtree_in_tx(&tx, &directory).map_err(sqlite_error)?;
@@ -1722,6 +1908,12 @@ impl FileIndex {
                             upper,
                             errors_delta: op_errors,
                         } => {
+                            if tree.clear_subtree {
+                                let (old_count, old_dirs) =
+                                    remove_dir_subtree_rows_in_tx(&tx, &tree.root_path)
+                                        .map_err(sqlite_error)?;
+                                subtract_counts(&mut counts, old_count, old_dirs);
+                            }
                             for item in &dirs {
                                 let (root_entries_delta, root_dirs_delta) =
                                     if let Some(row) = item.root_row.as_ref() {
@@ -1932,6 +2124,19 @@ impl FileIndex {
     #[doc(hidden)]
     pub fn wal_autocheckpoint_for_test(&self) -> Option<i64> {
         let state = self.shared.lock_state();
+        let conn = state.conn.as_ref()?;
+        conn.query_row("PRAGMA wal_autocheckpoint", [], |row| row.get(0))
+            .ok()
+    }
+
+    /// 测试接缝：在同一把状态锁下读取扫描中标志与 PRAGMA wal_autocheckpoint，
+    /// 仅当索引正处于扫描中时返回其值，避免分两次加锁读取造成的竞态。
+    #[doc(hidden)]
+    pub fn scanning_wal_autocheckpoint_for_test(&self) -> Option<i64> {
+        let state = self.shared.lock_state();
+        if !state.scanning {
+            return None;
+        }
         let conn = state.conn.as_ref()?;
         conn.query_row("PRAGMA wal_autocheckpoint", [], |row| row.get(0))
             .ok()
@@ -2643,7 +2848,10 @@ fn ensure_child_dir_in_tx(
 
 fn maint_op_path(op: &MaintOp) -> &str {
     match op {
-        MaintOp::RescanDir(path) | MaintOp::RemoveSubtree(path) | MaintOp::RescanTree(path) => path,
+        MaintOp::RescanDir(path)
+        | MaintOp::RemoveSubtree(path)
+        | MaintOp::RescanTree(path)
+        | MaintOp::SyncEntry(path) => path,
     }
 }
 
@@ -2669,6 +2877,20 @@ enum PreparedOp {
     },
     /// 目录枚举失败：保留旧行，计入 `failed`
     RescanDirFailed { path: String },
+    /// 精确路径已不存在（或不应收录）：删除父目录下同名 entries 行及目录子树
+    SyncEntryAbsent {
+        path: String,
+        parent: String,
+        name_cf: String,
+    },
+    /// 精确路径是普通文件：按 `(dir_id, name)` upsert
+    SyncEntryFile {
+        path: String,
+        parent: String,
+        name: String,
+        bucket: String,
+        name_cf: String,
+    },
     /// 删除一个路径及其子树
     RemoveSubtree { path: String, directory: String },
     /// 已准备好的子树操作
@@ -2682,6 +2904,8 @@ impl PreparedOp {
             PreparedOp::RescanDirRemove { path, .. }
             | PreparedOp::RescanDirDelta { path, .. }
             | PreparedOp::RescanDirFailed { path }
+            | PreparedOp::SyncEntryAbsent { path, .. }
+            | PreparedOp::SyncEntryFile { path, .. }
             | PreparedOp::RemoveSubtree { path, .. } => path,
             PreparedOp::Tree(tree) => &tree.path,
         }
@@ -2708,6 +2932,8 @@ struct PreparedTree {
     path: String,
     root_path: String,
     kind: PreparedTreeKind,
+    /// 为真时先在事务里删掉根路径已有的整棵子树行再按枚举结果重建（`SyncEntry` 目录）。
+    clear_subtree: bool,
 }
 
 enum PreparedTreeKind {
@@ -2752,6 +2978,7 @@ fn prepare_tree_op(
         path: path.to_string(),
         root_path: root_path.to_string(),
         kind: PreparedTreeKind::Failed,
+        clear_subtree: false,
     };
     if !path_within_roots(&shared.roots, root_path) {
         prepared.kind = PreparedTreeKind::OutOfScope;

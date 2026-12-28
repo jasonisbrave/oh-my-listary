@@ -142,9 +142,10 @@ fn throttle_defers_second_change_until_interval_expires() {
     fs::create_dir_all(&dir).expect("创建子目录");
     let service = started_service(&temp, &root);
 
-    fs::write(dir.join("hot-first.txt"), "x").expect("写第一个文件");
+    // 文件名含 ~ 视为可能的 8.3 短名，走父目录重扫回退路径（受限频约束）。
+    fs::write(dir.join("hot~first.txt"), "x").expect("写第一个文件");
     assert!(
-        wait_until(INDEX_WAIT, || { contains_name(&service, "hot-first.txt") }),
+        wait_until(INDEX_WAIT, || { contains_name(&service, "hot~first.txt") }),
         "第一次变更应立即进入索引"
     );
     assert!(
@@ -154,7 +155,7 @@ fn throttle_defers_second_change_until_interval_expires() {
     let after_first = service.rescan_count_for_test();
 
     // 紧接着在同一目录再建一个文件；期间不再产生其他变更通知。
-    fs::write(dir.join("hot-second.txt"), "x").expect("写第二个文件");
+    fs::write(dir.join("hot~second.txt"), "x").expect("写第二个文件");
     let observed = Instant::now();
     while observed.elapsed() < ABSENT_WINDOW {
         assert_eq!(
@@ -163,13 +164,13 @@ fn throttle_defers_second_change_until_interval_expires() {
             "间隔未到期时被延后的重扫不应执行"
         );
         assert!(
-            !contains_name(&service, "hot-second.txt"),
+            !contains_name(&service, "hot~second.txt"),
             "间隔未到期时第二次变更不应被重扫进索引"
         );
         std::thread::sleep(Duration::from_millis(50));
     }
     assert!(
-        wait_until(INDEX_WAIT, || { contains_name(&service, "hot-second.txt") }),
+        wait_until(INDEX_WAIT, || { contains_name(&service, "hot~second.txt") }),
         "延后项到期后应自动补扫并可搜到"
     );
     assert_eq!(

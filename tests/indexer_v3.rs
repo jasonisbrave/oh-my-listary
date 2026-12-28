@@ -745,10 +745,10 @@ fn wal_autocheckpoint_zero_during_scan_and_restored_after() {
         &ENUM_HOOK,
         Arc::new(move || {
             // 只记录本测试索引处于扫描中时的值；并行运行的其他测试的维护/重扫也会触发钩子。
-            if hook_index.stats().scanning {
+            if let Some(value) = hook_index.scanning_wal_autocheckpoint_for_test() {
                 sink.lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .push(hook_index.wal_autocheckpoint_for_test());
+                    .push(Some(value));
             }
         }),
     );

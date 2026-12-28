@@ -149,12 +149,13 @@ fn py_file_event_marks_parent_dir_and_subtree_check() {
     let _: &ChangeBatch = &batch;
     assert!(!batch.overflow_all);
     assert!(batch.overflow_roots.is_empty());
-    assert_eq!(batch.dirs, [join(&["sub"])]);
-    let subtrees: std::collections::HashSet<_> = batch.subtrees.into_iter().collect();
+    assert!(batch.dirs.is_empty());
+    assert!(batch.subtrees.is_empty());
+    let entries: std::collections::HashSet<_> = batch.entries.into_iter().collect();
     let expected: std::collections::HashSet<_> = [join(&["sub", "a.txt"]), join(&["sub", "b.txt"])]
         .into_iter()
         .collect();
-    assert_eq!(subtrees, expected);
+    assert_eq!(entries, expected);
     assert_eq!(coal.pending_count(), 0);
 }
 
@@ -163,8 +164,9 @@ fn py_directory_event_checks_parent_and_whole_path() {
     let coal = ChangeCoalescer::new(Some(root_str().as_str()), None, 50_000);
     coal.add("folder");
     let batch = coal.take_batch(10);
-    assert_eq!(batch.dirs, [root_str()]);
-    assert_eq!(batch.subtrees, [join(&["folder"])]);
+    assert!(batch.dirs.is_empty());
+    assert!(batch.subtrees.is_empty());
+    assert_eq!(batch.entries, [join(&["folder"])]);
 }
 
 #[test]
@@ -174,8 +176,8 @@ fn py_same_directory_merged() {
         coal.add(&format!("same\\file-{index}.txt"));
     }
     let batch = coal.take_batch(100);
-    assert_eq!(batch.dirs, [join(&["same"])]);
-    assert_eq!(batch.subtrees.len(), 20);
+    assert!(batch.dirs.is_empty());
+    assert_eq!(batch.entries.len(), 20);
 }
 
 #[test]
@@ -184,8 +186,9 @@ fn py_excluded_path_ignored() {
     coal.add("src\\node_modules\\x.js");
     coal.add("src\\keep\\y.js");
     let batch = coal.take_batch(10);
-    assert_eq!(batch.dirs, [join(&["src", "keep"])]);
-    assert_eq!(batch.subtrees, [join(&["src", "keep", "y.js"])]);
+    assert!(batch.dirs.is_empty());
+    assert!(batch.subtrees.is_empty());
+    assert_eq!(batch.entries, [join(&["src", "keep", "y.js"])]);
 }
 
 #[test]
@@ -194,13 +197,21 @@ fn py_take_batch_limits_items() {
     for index in 0..3 {
         coal.add(&format!("d{index}\\f.txt"));
     }
+    // entries 使用独立的 ENTRY_BATCH_SIZE，不受 take_batch(max_dirs) 限制。
     let first = coal.take_batch(2);
-    assert_eq!(first.dirs.len(), 2);
-    assert_eq!(first.subtrees.len(), 2);
-    assert_eq!(coal.pending_count(), 2);
-    let second = coal.take_batch(2);
-    assert_eq!(second.dirs.len(), 1);
-    assert_eq!(second.subtrees.len(), 1);
+    assert_eq!(first.entries.len(), 3);
+    assert!(first.dirs.is_empty());
+    assert_eq!(coal.pending_count(), 0);
+
+    // dirs 仍按 max_dirs 限流。
+    for index in 0..3 {
+        coal.add_dir(&format!("d{index}"));
+    }
+    let dirs_first = coal.take_batch(2);
+    assert_eq!(dirs_first.dirs.len(), 2);
+    assert_eq!(coal.pending_count(), 1);
+    let dirs_second = coal.take_batch(2);
+    assert_eq!(dirs_second.dirs.len(), 1);
     assert_eq!(coal.pending_count(), 0);
 }
 
@@ -209,8 +220,11 @@ fn py_limit_overflow_marks_all_once() {
     let coal = ChangeCoalescer::new(Some(root_str().as_str()), None, 2);
     coal.add("a");
     assert!(!coal.overflowed());
-    assert_eq!(coal.pending_count(), 2);
+    assert_eq!(coal.pending_count(), 1);
     coal.add("b");
+    assert!(!coal.overflowed());
+    assert_eq!(coal.pending_count(), 2);
+    coal.add("c");
     assert!(coal.overflowed());
     assert_eq!(coal.pending_count(), 0);
 
@@ -224,7 +238,7 @@ fn py_limit_overflow_marks_all_once() {
     let after = coal.take_batch(10);
     assert!(!after.overflow_all);
     assert!(after.overflow_roots.is_empty());
-    assert_eq!(after.subtrees, [join(&["c"])]);
+    assert_eq!(after.entries, [join(&["c"])]);
 }
 
 #[test]
@@ -260,9 +274,10 @@ fn mark_overflow_only_drops_items_under_that_root() {
     assert!(!coal.overflowed());
 
     let preserved = coal.take_batch(10);
-    assert_eq!(preserved.dirs, [r"C:\Root-B\sub", r"C:\Root-B\other"]);
+    assert!(preserved.dirs.is_empty());
+    assert!(preserved.subtrees.is_empty());
     assert_eq!(
-        preserved.subtrees,
+        preserved.entries,
         [
             r"C:\Root-B\sub\b1.txt",
             r"C:\Root-B\other\b2.txt",
@@ -282,8 +297,8 @@ fn mark_overflow_trailing_separator_does_not_drop_sibling_root() {
     assert_eq!(overflow.overflow_roots.len(), 1);
     assert!(!overflow.overflow_all);
     let preserved = coal.take_batch(10);
-    assert_eq!(preserved.dirs, [r"C:\root-a2"]);
-    assert_eq!(preserved.subtrees, [r"C:\root-a2\f2.txt"]);
+    assert!(preserved.dirs.is_empty());
+    assert_eq!(preserved.entries, [r"C:\root-a2\f2.txt"]);
 }
 
 #[test]
@@ -307,7 +322,8 @@ fn mark_overflow_dedups_and_keeps_first_seen_order() {
 fn mark_overflow_then_queue_full_marks_all_roots() {
     let coal = ChangeCoalescer::new(None, None, 1);
     coal.mark_overflow(&join(&["one-root"]));
-    coal.add("outside.txt");
+    coal.add("outside-1.txt");
+    coal.add("outside-2.txt");
     let batch = coal.take_batch(10);
     assert!(batch.overflow_all);
     assert_eq!(batch.overflow_roots, [join(&["one-root"])]);
@@ -334,8 +350,8 @@ fn py_absolute_path_is_accepted_and_empty_ignored() {
     coal.add("");
     coal.add(&absolute);
     let batch = coal.take_batch(10);
-    assert_eq!(batch.dirs, [join(&["abs"])]);
-    assert_eq!(batch.subtrees, [absolute]);
+    assert!(batch.dirs.is_empty());
+    assert_eq!(batch.entries, [absolute]);
 }
 
 /// Python 的 `__init__` 默认 `max_pending=50000`；Rust 签名把该值作为显式参数，
@@ -343,7 +359,7 @@ fn py_absolute_path_is_accepted_and_empty_ignored() {
 #[test]
 fn py_default_pending_limit_is_50000() {
     let coal = ChangeCoalescer::new(Some(root_str().as_str()), None, 50_000);
-    for index in 0..25_000 {
+    for index in 0..50_000 {
         coal.add(&format!("d{index}\\f.txt"));
     }
     assert!(!coal.overflowed());

@@ -89,20 +89,25 @@ fn requeue_failed_batch_preserves_dirs_and_subtrees() {
     coalescer.add(r"C:\oml-requeue\a\one.txt");
     coalescer.add(r"C:\oml-requeue\b\two.txt");
     let batch = coalescer.take_batch(100);
-    assert_eq!(batch.dirs.len(), 2);
-    assert_eq!(batch.subtrees.len(), 2);
+    assert_eq!(batch.entries.len(), 2);
+    assert!(batch.dirs.is_empty());
+    assert!(batch.subtrees.is_empty());
 
     requeue_failed_batch(&coalescer, &batch);
     let again = coalescer.take_batch(100);
-    assert_eq!(again.dirs, batch.dirs, "目录项应原样放回并保持顺序");
-    assert_eq!(again.subtrees, batch.subtrees, "子树项应原样放回并保持顺序");
+    assert_eq!(
+        again.entries, batch.entries,
+        "精确路径项应原样放回并保持顺序"
+    );
 
-    // 目录项与子树项分别放回后，不应把目录项变成子树或反之。
+    // 目录项、子树项与精确路径项分别放回后，不应互相混淆。
     let mut direct = ChangeBatch::default();
     direct.dirs.push(r"C:\oml-requeue\c".to_string());
+    direct.entries.push(r"C:\oml-requeue\c\f.txt".to_string());
     requeue_failed_batch(&coalescer, &direct);
     let taken = coalescer.take_batch(100);
     assert_eq!(taken.dirs, direct.dirs);
+    assert_eq!(taken.entries, direct.entries);
     assert!(taken.subtrees.is_empty());
 }
 
