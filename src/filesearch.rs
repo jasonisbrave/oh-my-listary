@@ -743,6 +743,12 @@ fn timeout_builtin_fallback(
     } else {
         service.search(terms, request.max_results)
     };
+    // 搜索期间服务可能被停用 / 索引被关闭：返回前复核 active，失活则按超时不可用路径回退，
+    // 不发布带 Builtin 标记的自建索引结果。
+    let status = service.status();
+    if !status.active {
+        return None;
+    }
     let hits = if candidates.is_empty() {
         Vec::new()
     } else {
@@ -754,6 +760,24 @@ fn timeout_builtin_fallback(
         backend: Some(Backend::Builtin),
         status: timeout_fallback_notice(status.scanning).to_string(),
     })
+}
+
+/// 测试入口：直接走 Everything 超时回退路径，便于注入停用时机做确定性回归。
+#[doc(hidden)]
+pub fn timeout_fallback_for_test(
+    seq: u64,
+    query: &str,
+    terms: &[String],
+    max_results: usize,
+    index_service: Option<&IndexService>,
+) -> Option<FileResults> {
+    let request = Request {
+        seq,
+        query: query.to_string(),
+        mode: "auto".to_string(),
+        max_results,
+    };
+    timeout_builtin_fallback(&request, terms, index_service)
 }
 
 /// 超时回退自建索引时的提示文案；索引仍在扫描时结果可能不完整，需要一并说明。
