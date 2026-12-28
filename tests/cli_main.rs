@@ -336,12 +336,13 @@ fn py_cli_locate_flashes_reveals_and_records() {
 }
 
 #[test]
-fn cli_record_failure_reports_stderr_and_nonzero_exit() {
+fn cli_record_failure_reports_stderr_but_keeps_exit_code() {
+    // 最近使用写入是附带动作：jump / locate 的主操作已成功，退出码保持 0（与 Python 版契约一致）。
     let mut ops = FakeOps::default();
     ops.windows = vec![editor()];
     ops.record_result = Err("模拟写盘失败".to_string());
     let result = run_cli(&["jump", "note"], &mut ops);
-    assert_eq!(result.code, 1);
+    assert_eq!(result.code, 0);
     assert!(result.out.contains("jumped to:"), "{}", result.out);
     assert!(
         result.err.contains("记录最近使用失败：模拟写盘失败"),
@@ -354,7 +355,7 @@ fn cli_record_failure_reports_stderr_and_nonzero_exit() {
     ops.windows = vec![editor()];
     ops.record_result = Err("模拟写盘失败".to_string());
     let result = run_cli(&["locate", "note"], &mut ops);
-    assert_eq!(result.code, 1);
+    assert_eq!(result.code, 0);
     assert!(result.out.contains("located:"), "{}", result.out);
     assert!(
         result.err.contains("记录最近使用失败：模拟写盘失败"),

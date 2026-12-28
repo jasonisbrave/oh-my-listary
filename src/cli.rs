@@ -483,9 +483,9 @@ fn execute(
             let record = ops.record_app_use(&item.exe_name);
             let state = if ok { "ok" } else { "requested" };
             let _ = writeln!(out, "jumped to: {} (foreground={state})", item.title);
+            // 最近使用记录只是附带写入：窗口已切换，退出码必须保持 0（与 Python 版契约一致），失败只提示。
             if let Err(message) = record {
                 let _ = writeln!(err, "记录最近使用失败：{message}");
-                return 1;
             }
             0
         }
@@ -502,9 +502,9 @@ fn execute(
             }
             let record = ops.record_app_use(&item.exe_name);
             let _ = writeln!(out, "located: {}  exe={}", item.title, item.exe_path);
+            // 同 Jump：定位已完成，最近使用写入失败只提示，不改变退出码。
             if let Err(message) = record {
                 let _ = writeln!(err, "记录最近使用失败：{message}");
-                return 1;
             }
             0
         }
