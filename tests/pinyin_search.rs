@@ -12,6 +12,7 @@ fn item(title: &str, exe_name: &str, class_name: &str) -> WindowItem {
         pid: 100,
         exe_path: format!(r"C:\Program Files\{exe_name}"),
         exe_name: exe_name.to_string(),
+        aumid: None,
     }
 }
 
