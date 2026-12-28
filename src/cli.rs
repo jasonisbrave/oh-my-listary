@@ -142,7 +142,7 @@ impl CliOps for RealCliOps {
     }
 
     fn record_app_use(&mut self, exe: &str) {
-        let _ = config::record_app_use(exe);
+        crate::recency::record_use(exe);
     }
 
     fn autostart_command(&mut self) -> String {

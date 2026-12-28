@@ -42,7 +42,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::PCWSTR;
 
-use crate::config::{self, Config};
+use crate::config::Config;
 use crate::filesearch::{Backend, FileResults, FileSearchWorker};
 use crate::launcher;
 use crate::logging;
@@ -698,9 +698,7 @@ fn activate_entry(cell: &StateCell<PaletteState>, entry: &Entry, ctrl: bool) {
         Entry::Window { item, .. } => {
             if window::force_foreground(item.hwnd) {
                 hide_cell(cell);
-                if let Err(err) = config::record_app_use(&item.exe_name) {
-                    logging::warn(&format!("记录应用使用失败：{err}"));
-                }
+                crate::recency::record_use(&item.exe_name);
             } else {
                 logging::warn(&format!(
                     "无法切换到窗口：{} (hwnd={})",

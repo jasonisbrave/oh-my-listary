@@ -133,6 +133,57 @@ pub fn current() -> HashMap<String, RecencyEntry> {
         .unwrap_or_default()
 }
 
+/// 记录一次应用使用：跟踪器运行时只更新活动表（由跟踪器统一节流写回），
+/// 跟踪器未运行时才走磁盘读—改—写路径。
+pub fn record_use(exe: &str) {
+    if let Some(table) = tracker() {
+        record_and_maybe_persist(&table, exe, config::now_unix_ms());
+    } else if let Err(err) = config::record_app_use(exe) {
+        crate::logging::warn(&format!("记录应用使用失败：{err}"));
+    }
+}
+
+/// 立即把活动表中尚未写回的记录合并写回磁盘；无脏数据或跟踪器未运行时直接返回。
+pub fn flush_now() -> std::io::Result<()> {
+    let Some(table) = tracker() else {
+        return Ok(());
+    };
+    let snapshot = {
+        let mut table = table
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !table.is_dirty() {
+            return Ok(());
+        }
+        table.mark_written(Instant::now());
+        table.snapshot()
+    };
+    config::save_recency(&snapshot)
+}
+
+fn record_and_maybe_persist(table: &Arc<Mutex<RecencyTable>>, exe: &str, now_ms: u64) {
+    let snapshot = {
+        let mut table = table
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !table.record(exe, now_ms) {
+            return;
+        }
+        let now = Instant::now();
+        if table.is_due(now, WRITE_INTERVAL) {
+            table.mark_written(now);
+            Some(table.snapshot())
+        } else {
+            None
+        }
+    };
+    if let Some(snapshot) = snapshot
+        && let Err(err) = config::save_recency(&snapshot)
+    {
+        crate::logging::warn(&format!("写回最近使用记录失败：{err}"));
+    }
+}
+
 struct LifecycleState {
     busy: bool,
     enabled: bool,
@@ -412,26 +463,7 @@ unsafe extern "system" fn foreground_event_proc(
         return;
     };
     let now_ms = config::now_unix_ms();
-    let now = Instant::now();
-    let write_snapshot = {
-        let mut table = table
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !table.record(&exe, now_ms) {
-            return;
-        }
-        if table.is_due(now, WRITE_INTERVAL) {
-            table.mark_written(now);
-            Some(table.snapshot())
-        } else {
-            None
-        }
-    };
-    if let Some(snapshot) = write_snapshot
-        && let Err(err) = config::save_recency(&snapshot)
-    {
-        crate::logging::warn(&format!("写回最近使用记录失败：{err}"));
-    }
+    record_and_maybe_persist(&table, &exe, now_ms);
 }
 
 /// 用于测试：把 `exe` 归一化后的键写入给定表（仅暴露必要常量与类型时避免死代码）。
