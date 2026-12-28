@@ -44,6 +44,7 @@ fn window(hwnd: isize, title: &str) -> WindowItem {
         pid: 10,
         exe_path: r"C:\x\test.exe".to_string(),
         exe_name: "test.exe".to_string(),
+        aumid: None,
     }
 }
 
