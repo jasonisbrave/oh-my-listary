@@ -7,7 +7,8 @@ use oml::filesearch::{FileHit, FileSearchWorker, ScoredFile};
 use oml::search::Scored;
 use oml::ui::model::{Entry, PaletteModel};
 use oml::ui::{
-    FILE_MENU_ACTIONS, MenuAction, Palette, WINDOW_MENU_ACTIONS, row_menu_items, set_clipboard_text,
+    FILE_MENU_ACTIONS, MenuAction, Palette, WINDOW_MENU_ACTIONS, debug_alt_digit_swallowed,
+    row_menu_items, set_clipboard_text,
 };
 use oml::win::msg;
 use oml::win::window::WindowItem;
@@ -19,7 +20,8 @@ use windows::Win32::UI::Input::Ime::{
     ImmGetContext, ImmReleaseContext, ImmSetCompositionStringW, SCS_SETSTR,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyboardState, SetKeyboardState, VK_DOWN, VK_MENU, VK_NUMPAD2, VK_RETURN, VK_UP,
+    GetKeyboardState, SetKeyboardState, VK_DOWN, VK_MENU, VK_NUMPAD0, VK_NUMPAD1, VK_NUMPAD2,
+    VK_NUMPAD6, VK_NUMPAD9, VK_RETURN, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     SendMessageW, WM_CHAR, WM_KEYDOWN, WM_MOUSEMOVE, WM_RBUTTONUP, WM_SYSCHAR, WM_SYSKEYDOWN,
@@ -144,13 +146,17 @@ fn send_sys_key(edit: isize, vk: u16) -> isize {
 }
 
 fn send_sys_char(edit: isize, ch: char) -> isize {
+    send_sys_char_with_lparam(edit, ch, 0)
+}
+
+fn send_sys_char_with_lparam(edit: isize, ch: char, lparam: isize) -> isize {
     // SAFETY: 向本测试线程创建的输入框同步发送系统字符消息。
     unsafe {
         SendMessageW(
             msg::hwnd(edit),
             WM_SYSCHAR,
             Some(WPARAM(ch as u32 as usize)),
-            Some(LPARAM(0)),
+            Some(LPARAM(lparam)),
         )
     }
     .0
@@ -216,18 +222,15 @@ fn digit_to_index_maps_number_keys_to_slots() {
 }
 
 #[test]
-fn digit_to_index_maps_numpad_keys_to_slots() {
-    for (index, vk) in (0x60u16..=0x69).enumerate() {
-        let expected = if index == 0 { 9 } else { index - 1 };
+fn digit_to_index_ignores_numpad_keys_for_alt_code_input() {
+    for vk in 0x60u16..=0x69 {
         assert_eq!(
             PaletteModel::digit_to_index(vk),
-            Some(expected),
-            "VK_NUMPAD{} 应映射到第 {} 项",
-            index,
-            expected + 1
+            None,
+            "小键盘数字 VK={vk:#x} 不参与 Alt+数字直选（留给 Alt 码输入）"
         );
     }
-    assert_eq!(PaletteModel::digit_to_index(VK_NUMPAD2.0), Some(1));
+    assert_eq!(PaletteModel::digit_to_index(VK_NUMPAD2.0), None);
 }
 
 #[test]
@@ -426,18 +429,48 @@ fn alt_digit_selects_nth_entry_with_nonempty_query() {
 }
 
 #[test]
-fn numpad_alt_digit_opens_nth_entry() {
+fn alt_numpad_digit_sequence_does_not_select_and_is_not_swallowed() {
     let _guard = test_guard();
     let palette = new_palette();
     palette.debug_set_entries(vec![entry_window(0, "甲"), entry_window(0, "乙")]);
     let edit = palette.debug_edit_hwnd();
     let _alt = hold_alt();
-    send_sys_key(edit, VK_NUMPAD2.0);
-    assert_eq!(palette.debug_selected(), 1, "Alt+小键盘 2 打开第 2 项");
+
+    // Windows Alt 码输入：Alt+0169 逐个小键盘数字按下，不能被直选吞掉。
+    let before = debug_alt_digit_swallowed();
+    for vk in [VK_NUMPAD0.0, VK_NUMPAD1.0, VK_NUMPAD6.0, VK_NUMPAD9.0] {
+        send_sys_key(edit, vk);
+        send_key(edit, vk);
+    }
+    assert_eq!(
+        debug_alt_digit_swallowed(),
+        before,
+        "Alt+小键盘数字消息应原样交回 EDIT，不被面板吞掉"
+    );
+    assert_eq!(palette.debug_selected(), 0, "小键盘数字不移动选中项");
+    assert_eq!(palette.debug_query(), "", "小键盘数字不进入查询文本");
     assert!(
-        palette.debug_status().contains("无法切换到窗口：乙"),
-        "小键盘数字应同样触发打开动作：{}",
+        !palette.debug_status().contains("无法切换到窗口"),
+        "小键盘数字不触发打开动作：{}",
         palette.debug_status()
+    );
+
+    // 小键盘数字对应的 WM_SYSCHAR 带扩展键位（bit 24），同样放行。
+    let extended = 1isize << 24;
+    send_sys_char_with_lparam(edit, '2', extended);
+    assert_eq!(
+        debug_alt_digit_swallowed(),
+        before,
+        "带扩展键位的 WM_SYSCHAR（小键盘）不被吞掉"
+    );
+
+    // 对照：主键盘 Alt+2 命中并吞掉消息。
+    send_sys_key(edit, 0x32);
+    assert_eq!(palette.debug_selected(), 1, "主键盘 Alt+2 仍直选第 2 项");
+    assert_eq!(
+        debug_alt_digit_swallowed(),
+        before + 1,
+        "主键盘 Alt+数字命中时应吞掉消息"
     );
     palette.destroy();
 }
@@ -480,6 +513,17 @@ fn alt_digit_swallows_syschar_when_entry_exists() {
         send_sys_char(edit, '2'),
         0,
         "命中项时吞掉 WM_SYSCHAR，避免 EDIT 蜂鸣"
+    );
+    let before = debug_alt_digit_swallowed();
+    assert_eq!(
+        send_sys_char_with_lparam(edit, '2', 1isize << 24),
+        0,
+        "小键盘 WM_SYSCHAR 放行交回 EDIT（DefSubclassProc 返回 0）"
+    );
+    assert_eq!(
+        debug_alt_digit_swallowed(),
+        before,
+        "小键盘 WM_SYSCHAR 不被面板吞掉"
     );
     palette.destroy();
 }
