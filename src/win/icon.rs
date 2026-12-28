@@ -14,7 +14,9 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::UI::Shell::{
     SHFILEINFOW, SHGFI_FLAGS, SHGFI_ICON, SHGFI_SMALLICON, SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW,
 };
-use windows::Win32::UI::WindowsAndMessaging::{IDI_APPLICATION, LoadIconW, PostMessageW, WM_PAINT};
+use windows::Win32::UI::WindowsAndMessaging::{
+    HICON, IDI_APPLICATION, LoadIconW, PostMessageW, PrivateExtractIconsW, WM_PAINT,
+};
 use windows::core::PCWSTR;
 
 use crate::logging;
@@ -275,8 +277,15 @@ fn icon_size_px(dpi: u32) -> i32 {
 }
 
 /// 真实 Win32 图标提取：窗口按 exe 路径取图标，文件用 `SHGFI_USEFILEATTRIBUTES` 按扩展名/目录取图标。
-fn real_extract(key: &str, _size_px: i32) -> Option<OwnedIcon> {
+/// 高 DPI 下（目标边长超过 96 DPI 的 16px）exe 走 `PrivateExtractIconsW` 按目标尺寸取源图，
+/// 避免 `DrawIconEx` 放大 16px 小图标发糊；目录与扩展名图标仍用 shell 小图标回退。
+fn real_extract(key: &str, size_px: i32) -> Option<OwnedIcon> {
     if let Some(path) = key.strip_prefix("exe:") {
+        if size_px > ICON_LOGICAL_SIZE
+            && let Some(icon) = extract_icon_at_size(path, size_px)
+        {
+            return Some(icon);
+        }
         return shell_icon(path, FILE_ATTRIBUTE_NORMAL, SHGFI_FLAGS(0));
     }
     if key == "dir" {
@@ -287,6 +296,23 @@ fn real_extract(key: &str, _size_px: i32) -> Option<OwnedIcon> {
         return shell_icon(&fake_name, FILE_ATTRIBUTE_NORMAL, SHGFI_USEFILEATTRIBUTES);
     }
     None
+}
+
+fn extract_icon_at_size(path: &str, size_px: i32) -> Option<OwnedIcon> {
+    let units: Vec<u16> = path.encode_utf16().collect();
+    if units.len() >= 260 {
+        return None;
+    }
+    let mut wide = [0u16; 260];
+    wide[..units.len()].copy_from_slice(&units);
+    let mut icons = [HICON::default()];
+    // SAFETY: wide 是 NUL 结尾的定长缓冲；icons 是本栈有效数组；返回的 HICON 由调用方负责释放。
+    let count =
+        unsafe { PrivateExtractIconsW(&wide, 0, size_px, size_px, Some(&mut icons), None, 0) };
+    if count == 0 || icons[0].0.is_null() {
+        return None;
+    }
+    OwnedIcon::new(icons[0].0 as isize).ok()
 }
 
 fn shell_icon(

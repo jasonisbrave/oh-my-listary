@@ -130,12 +130,14 @@ impl PaletteModel {
         }
     }
 
-    /// Alt+数字直选的目标下标：主键盘 `0`–`9` 与小键盘 `VK_NUMPAD0`–`VK_NUMPAD9`
-    /// 的虚拟键码，`1`–`9` → 第 1–9 项，`0` → 第 10 项；其他键返回 `None`。
+    /// Alt+数字直选的目标下标：主键盘 `0`–`9` 的虚拟键码，`1`–`9` → 第 1–9 项，
+    /// `0` → 第 10 项；其他键返回 `None`。
+    ///
+    /// 不映射小键盘 `VK_NUMPAD0`–`VK_NUMPAD9`：Alt 按住时小键盘数字要留给 Windows
+    /// Alt 码输入（如 Alt+0169），不能触发直选。
     pub fn digit_to_index(vk: u16) -> Option<usize> {
         let digit = match vk {
             0x30..=0x39 => vk - 0x30,
-            0x60..=0x69 => vk - 0x60,
             _ => return None,
         };
         Some(if digit == 0 {

@@ -1070,23 +1070,35 @@ fn alt_down() -> bool {
     (unsafe { GetKeyState(i32::from(VK_MENU.0)) } as u16 & 0x8000) != 0
 }
 
-/// Alt+数字直选：Alt 按住 + 主键盘 `0`–`9` 或小键盘 `VK_NUMPAD0`–`VK_NUMPAD9`，
-/// `0` → 第 10 项，`1`–`9` → 第 1–9 项，不要求查询为空。
+/// Alt+数字直选：Alt 按住 + 主键盘 `0`–`9`，`0` → 第 10 项，`1`–`9` → 第 1–9 项，
+/// 不要求查询为空。
+///
+/// 只响应主键盘数字；Alt 按住时的小键盘数字（`VK_NUMPAD0`–`VK_NUMPAD9`）一律原样
+/// 放行，否则用户输入 Windows Alt 码（如 Alt+0169）时第一个小键盘数字就会被吞掉。
 ///
 /// 返回 `true` 表示已命中并打开第 N 项，调用方应吞掉消息；没有对应项、
-/// Alt 未按住或输入法正在组字时返回 `false`，消息交回 EDIT。
+/// Alt 未按住、不是主键盘数字或输入法正在组字时返回 `false`，消息交回 EDIT。
 fn try_alt_digit_select(cell: &StateCell<PaletteState>, hwnd: HWND, vk: u16) -> bool {
-    if !alt_down() || ime_composing(hwnd) {
+    if !alt_down() || ime_composing(hwnd) || !(0x30..=0x39).contains(&vk) {
         return false;
     }
     let selected = try_with_state(cell, |state| state.model.select_by_digit(vk).is_some());
     if selected == Some(true) {
+        ALT_DIGIT_SWALLOWED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         enter_cell(cell, false);
         true
     } else {
         false
     }
 }
+
+/// 测试辅助：被面板吞掉的 Alt+数字消息计数（验证小键盘数字等消息未被吞）。
+#[doc(hidden)]
+pub fn debug_alt_digit_swallowed() -> u64 {
+    ALT_DIGIT_SWALLOWED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static ALT_DIGIT_SWALLOWED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn handle_edit_subclass(
     cell: &StateCell<PaletteState>,
@@ -1104,6 +1116,7 @@ fn handle_edit_subclass(
             let vk = wparam.0 as u16;
             // Alt+数字通常经 WM_SYSKEYDOWN 到达（见下方分支）；个别环境只发 WM_KEYDOWN，
             // 这里用 GetKeyState(VK_MENU) 复核后再覆盖一次，普通数字键不受影响。
+            // 小键盘数字在 Alt 按住时原样放行（留给 Alt 码输入）。
             if try_alt_digit_select(cell, hwnd, vk) {
                 return 0;
             }
@@ -1160,7 +1173,8 @@ fn handle_edit_subclass(
         }
         WM_SYSKEYDOWN => {
             // Alt 按住时系统向焦点窗口（这里是 EDIT 子类）发 WM_SYSKEYDOWN。
-            // 命中 Alt+数字直选返回 0，不让 EDIT 把它当助记键；未命中交回 EDIT。
+            // 命中主键盘 Alt+数字直选返回 0，不让 EDIT 把它当助记键；未命中（含小键盘数字、
+            // Alt 码输入）交回 EDIT。
             let vk = wparam.0 as u16;
             if try_alt_digit_select(cell, hwnd, vk) {
                 0
@@ -1170,10 +1184,13 @@ fn handle_edit_subclass(
         }
         WM_SYSCHAR => {
             // TranslateMessage 会在 WM_SYSKEYDOWN 之后生成 WM_SYSCHAR，返回值无法阻止；
-            // Alt+数字已命中对应项时吞掉它，避免 EDIT 蜂鸣或当成助记键。
+            // 主键盘 Alt+数字已命中对应项时吞掉它，避免 EDIT 蜂鸣或当成助记键。
+            // 小键盘数字的 lParam 带扩展键位（bit 24），属于 Alt 码输入，一律放行。
             let code = wparam.0 as u32;
+            let extended = (lparam.0 & (1 << 24)) != 0;
             let digit = (b'0' as u32..=b'9' as u32).contains(&code);
             let handled = digit
+                && !extended
                 && alt_down()
                 && !ime_composing(hwnd)
                 && try_with_state(cell, |state| {
@@ -1181,6 +1198,7 @@ fn handle_edit_subclass(
                         .is_some_and(|index| index < state.model.entries.len())
                 }) == Some(true);
             if handled {
+                ALT_DIGIT_SWALLOWED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 0
             } else {
                 forward_def_subclass(hwnd, msg, wparam, lparam)

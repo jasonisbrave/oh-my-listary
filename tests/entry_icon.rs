@@ -16,12 +16,12 @@ use oml::win::icon::{
 };
 use oml::win::window::WindowItem;
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, HDC, HGDIOBJ,
-    ReleaseDC, SelectObject,
+    BITMAP, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetObjectW,
+    HDC, HGDIOBJ, ReleaseDC, SelectObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CopyIcon, CreateWindowExW, DestroyWindow, IDI_APPLICATION, LoadIconW, MSG, PM_REMOVE,
-    PeekMessageW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_PAINT,
+    CopyIcon, CreateWindowExW, DestroyWindow, GetIconInfo, HICON, ICONINFO, IDI_APPLICATION,
+    LoadIconW, MSG, PM_REMOVE, PeekMessageW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_PAINT,
 };
 use windows::core::w;
 
@@ -412,5 +412,46 @@ fn first_paint_timing_for_10_and_50_entries() {
             "first_paint entries={count} runs={runs} best={best}us avg={}us",
             total / u128::from(runs)
         );
+    }
+}
+
+/// 读取图标位图的实际像素尺寸（同时释放 GetIconInfo 创建的两个位图）。
+fn icon_bitmap_size(hicon: isize) -> (i32, i32) {
+    unsafe {
+        let mut info = ICONINFO::default();
+        GetIconInfo(HICON(hicon as *mut std::ffi::c_void), &mut info).expect("GetIconInfo 失败");
+        let mut bitmap = BITMAP::default();
+        let copied = GetObjectW(
+            HGDIOBJ(info.hbmColor.0),
+            std::mem::size_of::<BITMAP>() as i32,
+            Some(&mut bitmap as *mut BITMAP as *mut std::ffi::c_void),
+        );
+        let _ = DeleteObject(HGDIOBJ(info.hbmMask.0));
+        let _ = DeleteObject(HGDIOBJ(info.hbmColor.0));
+        assert!(copied > 0, "GetObjectW 读取图标位图失败");
+        (bitmap.bmWidth, bitmap.bmHeight)
+    }
+}
+
+/// 高 DPI 图标清晰度：144 / 192 DPI 下从 exe 提取的图标位图尺寸不小于目标边长，
+/// 而不是 16px 小图标被 `DrawIconEx` 放大。
+#[test]
+fn high_dpi_extracts_exe_icon_at_least_target_size() {
+    let key = window_icon_key(r"C:\Windows\System32\notepad.exe");
+    for (dpi, target) in [(144_u32, 24_i32), (192, 32)] {
+        let cache = IconCache::new(dpi);
+        cache.prewarm_blocking(std::slice::from_ref(&key));
+        match cache.lookup(&key) {
+            CachedIcon::Ready(raw) => {
+                let (width, height) = icon_bitmap_size(raw);
+                println!("dpi={dpi} target={target} actual={width}x{height}");
+                assert!(
+                    width >= target && height >= target,
+                    "dpi={dpi} 目标边长 {target}px，实际位图 {width}x{height}"
+                );
+            }
+            CachedIcon::Missing => panic!("dpi={dpi} 预热后图标仍为 Missing"),
+            CachedIcon::Failed => panic!("dpi={dpi} notepad.exe 图标提取失败"),
+        }
     }
 }
