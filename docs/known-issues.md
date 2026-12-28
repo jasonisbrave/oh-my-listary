@@ -206,9 +206,10 @@ Python 版之后会归档，这些要不要在 Python 版同步修，留到下�
 - 现象：`IconCache`（`src/win/icon.rs`）最多缓存 256 个键（`MAX_ICONS`，含负缓存）；新键超出上限时清空整个缓存再插入（`put`）。清空后需要重新提取图标，后台预热线程（`prewarm`）会补；DPI 变化或主动失效同样整表清空并递增代次。
 - 取舍：避免缓存无界增长；窗口和文件类型多时会出现周期性重新提取。
 
-### 27. 高 DPI 下图标由 16px 小图标放大
-- 现象：图标按 16 逻辑像素（`ICON_LOGICAL_SIZE`）乘 DPI 得到目标像素尺寸，但提取走 `SHGFI_SMALLICON`（系统小图标，通常 16px），高 DPI 下由绘制拉伸放大，可能略糊。
-- 取舍：小图标提取成本低、各 Shell 项一致；需要更清晰时再改按大图标/按尺寸提取。
+### 27. 高 DPI 下图标由 16px 小图标放大【已修，2026-12-28】
+- 原现象：图标按 16 逻辑像素（`ICON_LOGICAL_SIZE`）乘 DPI 得到目标像素尺寸，但提取走 `SHGFI_SMALLICON`（系统小图标，通常 16px），高 DPI 下由绘制拉伸放大，可能略糊。
+- 修复（`069c44b`）：`src/win/icon.rs` 的 `real_extract(key, size_px)` 对 `exe:` 键在目标尺寸大于 16px 时改用 `PrivateExtractIconsW` 按目标像素尺寸提取（`extract_icon_at_size`），失败再回退 Shell 小图标；目录与扩展名图标仍走 Shell 小图标。`tests/entry_icon.rs` 的 `high_dpi_extracts_exe_icon_at_least_target_size` 断言 144 / 192 DPI 下位图尺寸 ≥ 24 / 32。
+- 剩余取舍：96 DPI 仍是 16px 小图标；`windows 0.101` 没有 `IImageList` 绑定，没有改用系统图标列表。
 
 ### 28. 关闭 `remember_recent` 不删除已有记录，运行中切换即时生效
 - 现象：`remember_recent` 为 `false` 时不再记录也不写回 `state.json`，但已有的 `recency` 记录保留、不删除（`src/config.rs` 的 `record_app_use` / `save_recency`）。保存配置时若开关变化，运行中立即启停前台跟踪线程并写回 / 不写回（`src/app.rs`，`8382ef6`），失败时回滚旧配置并提示，无需重启 GUI。
@@ -220,10 +221,16 @@ Python 版之后会归档，这些要不要在 Python 版同步修，留到下�
 
 ### 30. `#[ignore]` 真机用例清单
 - `tests/recency_hook.rs`：`foreground_hook_records_event`——需要真实桌面会话并在 10 秒内切换前台窗口，人工验证 `SetWinEventHook` 前台跟踪能记录事件并写回。
-- `tests/panel_ops.rs`：`ime_composition_detected_from_real_input_context_manually`——需要已安装并启用的中文输入法（无 IME 的机器无法合成组字串），验证真实输入上下文中组字期间方向键 / 回车 / 数字选择被屏蔽、清空组字后恢复；`right_click_popup_menu_opens_and_applies_clicked_action_manually`——需要交互桌面与真实鼠标，右键条目弹出菜单后由人点击菜单项，核对窗口 / 文件菜单文案（窗口：切换到该窗口 / 最小化 / 复制路径；文件：打开 / 复制路径 / 在资源管理器中定位，无「关闭窗口」）以及「复制路径」后状态栏提示与剪贴板一致。
+- `tests/panel_ops.rs`：`ime_composition_detected_from_real_input_context_manually`——需要已安装并启用的中文输入法；本机输入法环境不支持 `ImmSetCompositionString` 时用例直接失败并提示需人工验证（启用中文输入法后手工输入拼音，组字期间按 Enter / 方向键，确认面板不动作）。`right_click_popup_copy_path_writes_clicked_row_to_clipboard` 与 `right_click_popup_minimize_iconicizes_clicked_window`——真实弹出右键菜单并断言动作效果（复制路径读回剪贴板、最小化后 `IsIconic` 为真）；`TrackPopupMenu` 要求所有者窗口在前台，锁屏或有人操作桌面时菜单会被系统立即关闭，因此只在空闲的已解锁桌面上运行：`cargo test --test panel_ops right_click_popup -- --ignored --test-threads=1`。`right_click_explorer_action_manually_explorer`——只验证右键菜单出现，需人工点击「在资源管理器中定位」并核对 60 秒内打开了新的资源管理器窗口。
+- `tests/sys_window.rs`：`uwp_tests::uwp_probe`——需要桌面上有打开的 UWP 窗口（设置 / 计算器等），断言 AUMID 含 `!`、宿主进程是 `ApplicationFrameHost.exe`、条目 `exe_name` 是解析后的真实应用名。
 - `tests/visual_snap.rs`：`real_window_snapshots_96_144_192`——真机桌面快照，输出 `target/visual/real_window_<dpi>.bmp`，人工核对 96 / 144 / 192 DPI 绘制。
 - `tests/visual_layout.rs`：`real_window_geometry_96_144_192`——真机窗口几何验证，核对 96 / 144 / 192 DPI 下真实面板的行矩形与主题行高一致。
-- 另：`tests/index_write_bench.rs` 的 16 万文件基准与 `tests/index_search_bench.rs`、`tests/indexer_scan_bench.rs` 的基准用例也标了 `#[ignore]`，属于性能基准而非人工验证。
+- 另：`tests/index_write_bench.rs` 的 16 万文件基准与 `tests/index_search_bench.rs`、`tests/indexer_scan_bench.rs` 的基准用例也标了 `#[ignore]`，属于性能基准而非人工验证（扫描基准未设置 `OML_BENCH_DB` 时明确失败，`57e1120`）。
+
+### 31. Alt+主键盘数字的 `WM_SYSCHAR` 待吞标记只有一个槽位（待验证）
+- 现象：`src/ui/mod.rs` 用单槽 `PENDING_ALT_SYSCHAR` 记下 `WM_SYSKEYDOWN` 命中的主键盘数字，随后的 `WM_SYSCHAR` 只在字符与之一致时吞掉。若消息队列里已经排着两次 Alt+数字（`SYSKEYDOWN(2)` → `SYSKEYDOWN(3)` → `SYSCHAR(2)` → `SYSCHAR(3)`），槽位被 3 覆盖，第一个 `SYSCHAR(2)` 不会被吞，预计表现为一次提示音或系统菜单助记符。
+- 判断：第一个 Alt+数字命中后面板已隐藏，真实输入很难在两次消息循环之间排进第二次按键；现有用例（`tests/panel_ops.rs`）按顺序直接发送消息，没有覆盖这种排队顺序。
+- 处理：先实机连按观察是否出现；确实出现再把标记改成有界小队列。
 
 ## 五、相关但不在本清单里的
 
@@ -237,3 +244,5 @@ Python 版之后会归档，这些要不要在 Python 版同步修，留到下�
 - Oracle 第五轮复核查出并已处理：被分离的旧维护轮次取走并丢弃新代次的变更批（维护轮次按 `Round` 复核存活，取批与复核同一次状态锁，`28b7d22`）；停用执行期间到达的启用留下「已启用但运行时没恢复」（生命周期操作锁串行）；丢弃维护批后的补扫被丢弃前就已启动的扫描满足（下界改为丢弃时的最新扫描号）；旧退避在新扫描成功后补写（请求序号）；`rebuild` 没跑完不重试（已修，界面反馈见第 20 条）。另自行补上：扫描请求重试的退避随连续次数翻倍（`b1a762b`）。
 - Oracle 第六轮复核（范围 dca475a..17a5ae0）：没有阻塞和应修，结论是建议部署；三条建议里的文档描述已改（`docs/rust-design.md`「维护轮次的存活复核」一条），两条关于测试确定性的建议记为第 21、22 条。
 - Pass 3 合并与门禁：设置控件 ID 撞车（`IDC_REMEMBER_RECENT` 与 `IDC_DOUBLE_MODIFIER` 同为 1120，前者改为 1121，`8f0819e`）；`WindowItem.aumid` 测试字面量补齐（`9c1fd88`、`197b4d8`）；Oracle 门禁修复合并于 `b4813fc`——维护线程被分离、换代后丢弃已出队批、停止前冲刷未完成三条路径统一补写 `scan_requested`（`487c071`）；扫描结束回调复核代次与激活状态（`d81898a`）；Everything 超时回退发布结果前复核服务 `active`（`8260a6e`）；分批删除改为 `DELETE ... RETURNING is_dir` 修正计数（`f27be7c`）；两条偶发失败测试加固（`16c0947`：取消扫描测试等待旧扫描线程结束再启用；WAL 自动检查点测试改用实例级钩子避免共享全局 `ENUM_HOOK` 覆盖竞争）。
+- Oracle 终审（Pass 3，第一轮不放行）查出并已处理：最近使用双写者互相覆盖——改为单一权威写者、写回前在跨进程锁 `state.json.lock` 内重读磁盘合并（`6bfba9b`）；跟踪器启动失败仍标记为已启用、工作线程意外退出后状态残留（`43f097a`）；PID→exe 缓存无过期无上限（`34daa1c`）；schema v2→v3 迁移分步自动提交、`VACUUM` 失败不重试（单事务 + `vacuum_pending` + 磁盘空间预检，`51fc755`）；完整扫描后计数与 `entries` 实际行数不对账（单条 SQL 对账，`f6dddc5`、`9203edf`）；Alt+小键盘数字被当成直选并吞掉 Alt 码字符（只认主键盘 + 单槽待吞标记，`36805ee`、`b35631e`）；右键 / IME / UWP 真机用例静默通过（`767fec9`、`7951cb6`、`37c19be`）；高 DPI 图标（见第 27 条）。
+- Oracle 终审第二轮查出并已处理：同键计数用 `max` 合并少算（改为按未落盘增量累加）、写锁超时与保存失败被当成成功（返回 `TimedOut`、保留脏数据重试，`291c4e2`）；CLI `jump` / `locate` 在主操作成功后因最近使用写入失败返回 1（恢复退出码 0，只提示 stderr，`4798f8b`）。
