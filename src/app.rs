@@ -321,12 +321,30 @@ pub fn index_status_text_for(
     if !configured {
         return "未配置".to_string();
     }
+    append_status_notices(
+        index_status_base_text_for(mode, configured, everything_available, status),
+        status,
+    )
+}
+
+/// [`index_status_text_for`] 的基础文案部分（不含监听降级、监听根失败、重建结果等附加提示）。
+/// `oml.exe status` 自己分行输出监听与上次扫描状态，用这个避免重复。
+#[doc(hidden)]
+pub fn index_status_base_text_for(
+    mode: &str,
+    configured: bool,
+    everything_available: bool,
+    status: Option<&ServiceStatus>,
+) -> String {
+    if !configured {
+        return "未配置".to_string();
+    }
     let mode = normalize_file_search_mode(mode);
     let active = match status {
         Some(status) => status.active || status.scanning,
         None => mode != "everything" && (mode == "builtin" || !everything_available),
     };
-    let base = if active {
+    if active {
         "自建索引启用中".to_string()
     } else if mode == "everything" {
         "自建索引已停用（仅使用 Everything）".to_string()
@@ -334,8 +352,7 @@ pub fn index_status_text_for(
         "自建索引已停用（Everything 可用）".to_string()
     } else {
         "自建索引未启用".to_string()
-    };
-    append_status_notices(base, status)
+    }
 }
 
 /// 自建索引能否运行：配置了根目录，或者没配置时能落到默认根（本地固定盘）。

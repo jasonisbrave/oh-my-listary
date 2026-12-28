@@ -199,7 +199,8 @@ pub fn index_status_output_for(data_dir: &Path, config: &config::Config) -> Stri
     let index_line = if status.scanning && configured {
         "自建索引扫描中".to_string()
     } else {
-        crate::app::index_status_text_for(&mode, configured, available, Some(&status))
+        // 监听与上次扫描状态下面单独分行输出，这里只取基础文案，避免附加提示重复。
+        crate::app::index_status_base_text_for(&mode, configured, available, Some(&status))
     };
     let mut lines = vec![index_line, watcher_status_line(&status)];
     if let Some(scan) = &status.last_scan {
