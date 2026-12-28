@@ -325,6 +325,8 @@ struct State {
     deactivate_test_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     /// 测试接缝：`activate` 进入时、获取生命周期锁之前调用，用于确认启用线程已到达并等待锁。
     activate_entered_test_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// 测试接缝：维护线程取走变更批之后、处理之前调用，用于确定性地模拟取批后换代或线程被分离。
+    maintenance_batch_taken_test_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     /// 完整扫描结束回调（应用层据此通知设置窗口刷新），由 [`IndexService::set_scan_finished_hook`] 设置。
     scan_finished_hook: Option<ScanFinishedHook>,
     /// 测试注入：全量扫描最大年龄；`None` 使用 [`FULL_SCAN_MAX_AGE`]。
@@ -532,6 +534,20 @@ fn deactivate_locked(state: &mut State) {
     state.consecutive_batch_failures = 0;
 }
 
+/// 丢弃补偿：已出队但可能未落库的变更批统一补写「待补扫」标记，下次启动补一次剪枝扫描。
+/// 优先写到当前索引；当前索引已关闭 / 置空时退回调用方持有的旧索引。调用方可持有状态锁。
+fn compensate_discarded_batch_locked(state: &State, fallback: Option<&FileIndex>, reason: &str) {
+    if state.index.is_some() {
+        mark_scan_requested_locked(state);
+        return;
+    }
+    if let Some(index) = fallback
+        && let Err(err) = index.set_scan_requested(true)
+    {
+        crate::logging::warn(&format!("写入待补扫标记失败（{reason}）：{err}"));
+    }
+}
+
 /// 在索引里持久化「需要补扫」标记；失败只记日志。调用方可持有状态锁。
 fn mark_scan_requested_locked(state: &State) {
     if let Some(handle) = &state.index
@@ -594,6 +610,7 @@ impl IndexService {
             maintenance_stop: None,
             deactivate_test_hook: None,
             activate_entered_test_hook: None,
+            maintenance_batch_taken_test_hook: None,
             scan_finished_hook: None,
             full_scan_max_age_for_test: None,
         };
@@ -703,6 +720,15 @@ impl IndexService {
     #[doc(hidden)]
     pub fn root_retry_requeues(&self) -> u64 {
         self.inner.lock_state().root_retry_requeues
+    }
+
+    /// 测试接缝：维护线程取走变更批之后、处理之前调用。
+    #[doc(hidden)]
+    pub fn set_maintenance_batch_taken_hook_for_test(
+        &self,
+        hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) {
+        self.inner.lock_state().maintenance_batch_taken_test_hook = hook;
     }
 
     /// 测试注入：接下来多少次批量维护直接失败。
@@ -1328,6 +1354,7 @@ impl IndexService {
                 index,
             )
         };
+        let mut maintenance_lost_batch = false;
         if let Some(token) = &token {
             token.notify_stop();
         }
@@ -1339,10 +1366,12 @@ impl IndexService {
             match maintenance {
                 Some(handle) if finished => {
                     if handle.join().is_err() {
+                        maintenance_lost_batch = true;
                         crate::logging::error("索引维护线程异常退出");
                     }
                 }
                 Some(_) => {
+                    maintenance_lost_batch = true;
                     crate::logging::warn("索引维护线程未在 3 秒内退出，已分离");
                 }
                 None => {}
@@ -1370,10 +1399,13 @@ impl IndexService {
                 }
                 None => true,
             };
-            if (mark_scan_requested || !flushed)
-                && let Err(err) = handle.index.set_scan_requested(true)
-            {
-                crate::logging::warn(&format!("写入待补扫标记失败：{err}"));
+            if mark_scan_requested || maintenance_lost_batch || !flushed {
+                let state = self.inner.lock_state();
+                compensate_discarded_batch_locked(
+                    &state,
+                    Some(&handle.index),
+                    "停止运行时已出队的变更批可能未落库",
+                );
             }
         }
         if let Some(handle) = index {
@@ -1888,6 +1920,10 @@ fn process_changes(inner: &Arc<Inner>) {
     let Some(batch) = take_batch_for_round(inner, &round) else {
         return;
     };
+    let batch_taken_hook = inner.lock_state().maintenance_batch_taken_test_hook.clone();
+    if let Some(hook) = batch_taken_hook {
+        hook();
+    }
     // 监听重启后的根重扫失败留到下一轮重试：先取走本 tick 的批，再放回重试队列。
     for (root, err) in restart_failures {
         if handle.index.stats().scanning {
@@ -2184,9 +2220,14 @@ fn process_changes(inner: &Arc<Inner>) {
                     }
                 } else {
                     // 取批之后才失效（处理到一半被 reconfigure / deactivate 换代）：批保持丢弃。
-                    // 代次推进的两条路径（deactivate_locked、reconfigure）都会置
-                    // force_full_scan = true，被丢弃的变化发生在新代次全量扫描之前，
-                    // 会被那次扫描覆盖；这里也不改任何按代次生效的状态（连续失败计数等）。
+                    // 批已出队、可能未落库，统一补写待补扫标记，避免这段变化丢失；
+                    // 不改任何按代次生效的状态（连续失败计数等）。
+                    let state = inner.lock_state();
+                    compensate_discarded_batch_locked(
+                        &state,
+                        Some(&handle.index),
+                        "代次失效丢弃已出队变更批",
+                    );
                 }
             }
         }

@@ -699,3 +699,102 @@ fn watch_degraded_set_on_overflow_pause_and_reset_on_reenable_and_reconfigure() 
     drain_abandoned();
     assert_eq!(abandoned_count(), 0);
 }
+
+fn install_blocking_batch_hook() -> (
+    mpsc::Receiver<()>,
+    mpsc::Sender<()>,
+    Arc<AtomicBool>,
+    Arc<dyn Fn() + Send + Sync>,
+) {
+    let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let release_rx = Arc::new(Mutex::new(release_rx));
+    let first = Arc::new(AtomicBool::new(true));
+    let done = Arc::new(AtomicBool::new(false));
+    let done_hook = Arc::clone(&done);
+    let hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        if first.swap(false, Ordering::SeqCst) {
+            let _ = entered_tx.send(());
+            let guard = release_rx.lock().unwrap_or_else(|error| error.into_inner());
+            let _ = guard.recv_timeout(Duration::from_secs(15));
+            done_hook.store(true, Ordering::SeqCst);
+        }
+    });
+    (entered_rx, release_tx, done, hook)
+}
+
+#[test]
+fn detached_maintenance_marks_scan_requested_on_shutdown() {
+    let _lock = lock_tests();
+    let temp = TempDir::new("detached-shutdown");
+    let root = temp.root();
+    let data = temp.data();
+    fs::write(root.join("alpha.txt"), "x").expect("写入测试文件");
+    let service = IndexService::new(&builtin(&root), &data);
+    service.activate().expect("启用应成功");
+    assert!(wait_scanned(&service, Duration::from_secs(15)));
+
+    let (entered_rx, release_tx, done, hook) = install_blocking_batch_hook();
+    service.set_maintenance_batch_taken_hook_for_test(Some(hook));
+    fs::write(root.join("beta.txt"), "y").expect("写入第二个测试文件");
+    assert!(
+        entered_rx.recv_timeout(Duration::from_secs(15)).is_ok(),
+        "维护线程应取到变更批"
+    );
+
+    // 维护线程仍卡在已取出的批次上：关闭时 3 秒等待超时后会被分离，该批可能未落库。
+    service.shutdown();
+    release_tx.send(()).expect("放行维护线程");
+    assert!(wait_until(Duration::from_secs(5), || {
+        done.load(Ordering::SeqCst)
+    }));
+    assert!(
+        read_scan_requested(&data, &root),
+        "维护线程被分离时可能未落库的批次必须补写待补扫标记"
+    );
+}
+
+#[test]
+fn discarded_batch_after_generation_change_marks_scan_requested() {
+    let _lock = lock_tests();
+    let temp = TempDir::new("discarded-batch");
+    let root = temp.root();
+    let data = temp.data();
+    fs::write(root.join("alpha.txt"), "x").expect("写入测试文件");
+    let service = IndexService::new(&builtin(&root), &data);
+    service.activate().expect("启用应成功");
+    assert!(wait_scanned(&service, Duration::from_secs(15)));
+
+    let (entered_rx, release_tx, done, hook) = install_blocking_batch_hook();
+    service.set_maintenance_batch_taken_hook_for_test(Some(hook));
+    service.set_batch_maintenance_failures_for_test(1);
+    fs::write(root.join("beta.txt"), "y").expect("写入第二个测试文件");
+    assert!(
+        entered_rx.recv_timeout(Duration::from_secs(15)).is_ok(),
+        "维护线程应取到变更批"
+    );
+
+    // 取批之后换代并重新启用：剪枝扫描完成会清掉停用时写入的标记。
+    service.deactivate();
+    service.activate().expect("重新启用应成功");
+    assert!(
+        wait_until(Duration::from_secs(15), || {
+            let status = service.status();
+            !service.scan_requested_for_test() && !status.scanning
+        }),
+        "重新启用后的剪枝扫描应完成并清除停用标记"
+    );
+
+    // 放行旧维护线程：它在旧代次上失败并丢弃已出队的批次，必须补写待补扫标记。
+    release_tx.send(()).expect("放行维护线程");
+    assert!(wait_until(Duration::from_secs(5), || {
+        done.load(Ordering::SeqCst)
+    }));
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            service.scan_requested_for_test()
+        }),
+        "换代后丢弃的已出队批次必须补写待补扫标记"
+    );
+    service.shutdown();
+}
