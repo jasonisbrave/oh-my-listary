@@ -1854,7 +1854,9 @@ impl FileIndex {
                 return Vec::new();
             }
             let b_budget = candidate_limit.saturating_sub(hits.len());
-            if b_budget > 0
+            // 只有 (a) 层不足以填满结果上限时才补 (b)(c)；(a) 层已足够时无需为补充层做全表扫描。
+            if hits.len() < limit
+                && b_budget > 0
                 && !collect(
                     search_name_contains(conn, &clean_terms, b_budget),
                     &mut hits,
@@ -1864,7 +1866,8 @@ impl FileIndex {
                 return Vec::new();
             }
             let c_budget = candidate_limit.saturating_sub(hits.len());
-            if c_budget > 0
+            if hits.len() < limit
+                && c_budget > 0
                 && !collect(
                     search_path_contains(conn, &clean_terms, c_budget),
                     &mut hits,
@@ -2024,7 +2027,7 @@ fn search_path_contains(
     }
     let clauses = vec!["d.path LIKE ? ESCAPE '\\'"; terms.len()].join(" AND ");
     let sql = format!(
-        "SELECT e.name, d.path, e.is_dir FROM dirs d JOIN entries e ON e.dir_id = d.id \
+        "SELECT e.name, d.path, e.is_dir FROM dirs d CROSS JOIN entries e ON e.dir_id = d.id \
          WHERE {clauses} LIMIT ?"
     );
     let mut values: Vec<Value> = terms
