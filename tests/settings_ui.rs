@@ -158,6 +158,7 @@ fn hidden_window_creates_all_controls_and_prefills_config() {
         settings::IDC_HOTKEY,
         settings::IDC_DOUBLE_CTRL,
         settings::IDC_DOUBLE_CTRL_MS,
+        settings::IDC_DOUBLE_MODIFIER,
         settings::IDC_TOPMOST,
         settings::IDC_SHOW_PROCESS,
         settings::IDC_WIDTH,
@@ -200,11 +201,47 @@ fn hidden_window_creates_all_controls_and_prefills_config() {
     assert!(checked(&dialog, settings::IDC_SHOW_PROCESS));
     assert_eq!(selected(&dialog, settings::IDC_THEME), 0);
     assert_eq!(selected(&dialog, settings::IDC_FILE_MODE), 0);
+    assert_eq!(selected(&dialog, settings::IDC_DOUBLE_MODIFIER), 0);
+    assert!(
+        text(&dialog, settings::HINT_DOUBLE_MODIFIER).contains("Alt"),
+        "设置界面应提示 Alt 的已知副作用"
+    );
     assert_eq!(text(&dialog, settings::IDC_INDEX_STATUS), "索引状态 1");
     assert_eq!(*recorder.status_calls.lock().unwrap(), 1);
     dialog.close();
     dialog.close();
     assert!(!dialog.is_open());
+}
+
+#[test]
+fn double_modifier_prefills_and_saves_selected_value() {
+    let mut cfg = config();
+    cfg.double_modifier = "alt".to_string();
+    {
+        let (hooks, recorder) = hooks();
+        let dialog = settings::SettingsDialog::open_with_visibility(0, &cfg, hooks, false).unwrap();
+        assert_eq!(selected(&dialog, settings::IDC_DOUBLE_MODIFIER), 1);
+
+        select(&dialog, settings::IDC_DOUBLE_MODIFIER, 2);
+        click(&dialog, settings::IDC_SAVE);
+
+        let saves = recorder.saves.lock().unwrap();
+        assert_eq!(saves.len(), 1, "保存应成功一次");
+        assert_eq!(saves[0].double_modifier, "shift");
+        dialog.close();
+    }
+
+    let (hooks, recorder) = hooks();
+    let mut cfg = config();
+    cfg.double_modifier = "shift".to_string();
+    let dialog = settings::SettingsDialog::open_with_visibility(0, &cfg, hooks, false).unwrap();
+    assert_eq!(selected(&dialog, settings::IDC_DOUBLE_MODIFIER), 2);
+    select(&dialog, settings::IDC_DOUBLE_MODIFIER, 0);
+    click(&dialog, settings::IDC_SAVE);
+    let saves = recorder.saves.lock().unwrap();
+    assert_eq!(saves.len(), 1);
+    assert_eq!(saves[0].double_modifier, "ctrl");
+    dialog.close();
 }
 
 #[test]
@@ -330,6 +367,7 @@ fn scroll_max(dialog: &settings::SettingsDialog) -> i32 {
 const TAB_ORDER_EXPECTED: &[i32] = &[
     settings::IDC_HOTKEY,
     settings::IDC_DOUBLE_CTRL,
+    settings::IDC_DOUBLE_MODIFIER,
     settings::IDC_DOUBLE_CTRL_MS,
     settings::IDC_WIDTH,
     settings::IDC_FONT_SIZE,

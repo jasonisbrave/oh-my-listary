@@ -44,9 +44,57 @@ const VK_LWIN: u32 = 0x5B;
 const VK_RWIN: u32 = 0x5C;
 
 const DOUBLE_CTRL_VKS: [u32; 3] = [0x11, VK_LCONTROL, VK_RCONTROL];
+const DOUBLE_ALT_VKS: [u32; 3] = [0x12, VK_LMENU, VK_RMENU];
+const DOUBLE_SHIFT_VKS: [u32; 3] = [0x10, VK_LSHIFT, VK_RSHIFT];
 const MODIFIER_VKS: [u32; 8] = [
     0x10, 0x12, VK_LWIN, VK_RWIN, VK_LSHIFT, VK_RSHIFT, VK_LMENU, VK_RMENU,
 ];
+
+/// 双击唤出所用的修饰键。
+///
+/// 不支持 `win`：单独按放 Win 会打开开始菜单，低级键盘钩子无法在不破坏 Win 组合键的前提下吞掉。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DoubleModifier {
+    /// 双击 Ctrl（默认）。
+    #[default]
+    Ctrl,
+    /// 双击 Alt。注意单独点按 Alt 会让许多应用进入菜单栏模式。
+    Alt,
+    /// 双击 Shift。
+    Shift,
+}
+
+impl DoubleModifier {
+    /// 从配置字符串解析；`alt`/`shift` 精确匹配，其余（含 `win` 与空白）回落 `ctrl`。
+    #[must_use]
+    pub fn parse(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "alt" => Self::Alt,
+            "shift" => Self::Shift,
+            _ => Self::Ctrl,
+        }
+    }
+
+    /// 配置中保存的名称。
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ctrl => "ctrl",
+            Self::Alt => "alt",
+            Self::Shift => "shift",
+        }
+    }
+
+    /// 该修饰键的通用与左右键虚拟键码。
+    #[must_use]
+    pub fn vks(self) -> [u32; 3] {
+        match self {
+            Self::Ctrl => DOUBLE_CTRL_VKS,
+            Self::Alt => DOUBLE_ALT_VKS,
+            Self::Shift => DOUBLE_SHIFT_VKS,
+        }
+    }
+}
 
 fn modifier_bit(name: &str) -> Option<u32> {
     match name {
@@ -79,16 +127,59 @@ fn key_vk(name: &str) -> Option<u32> {
         "left" => 0x25,
         "right" => 0x27,
         "win" => 0x5B,
+        // 标点 / OEM 键名称。
+        "semicolon" => 0xBA,
+        "equals" => 0xBB,
+        "comma" => 0xBC,
+        "minus" => 0xBD,
+        "period" => 0xBE,
+        "slash" => 0xBF,
+        "backtick" => 0xC0,
+        "lbracket" => 0xDB,
+        "backslash" => 0xDC,
+        "rbracket" => 0xDD,
+        "quote" => 0xDE,
+        // 小键盘。
+        "numadd" => 0x6B,
+        "numsub" => 0x6D,
+        "nummul" => 0x6A,
+        "numdiv" => 0x6F,
+        "numdot" => 0x6E,
+        "numenter" => 0x0D,
         _ => {
             if let Some(rest) = name.strip_prefix('f')
                 && let Ok(n) = rest.parse::<u32>()
-                && (1..=12).contains(&n)
+                && (1..=24).contains(&n)
             {
                 0x6F + n
+            } else if let Some(rest) = name.strip_prefix("num")
+                && rest.len() == 1
+                && let Some(digit) = rest.bytes().next().filter(u8::is_ascii_digit)
+            {
+                0x60 + u32::from(digit - b'0')
             } else {
                 return None;
             }
         }
+    };
+    Some(vk)
+}
+
+/// 单个标点字符映射到 `VK_OEM_*` 虚拟键码。
+fn punctuation_vk(ch: char) -> Option<u32> {
+    let vk = match ch {
+        ';' => 0xBA,
+        '=' => 0xBB,
+        ',' => 0xBC,
+        '-' => 0xBD,
+        '.' => 0xBE,
+        '/' => 0xBF,
+        '`' => 0xC0,
+        '[' => 0xDB,
+        '\\' => 0xDC,
+        ']' => 0xDD,
+        '\'' => 0xDE,
+        _ => return None,
     };
     Some(vk)
 }
@@ -127,28 +218,45 @@ pub fn parse_hotkey(spec: &str) -> Result<(u32, u32), String> {
         let mut chars = key.chars();
         match (chars.next(), chars.next()) {
             (Some(ch), None) if ch.is_ascii_alphanumeric() => ch.to_ascii_uppercase() as u32,
+            (Some(ch), None) if let Some(vk) = punctuation_vk(ch) => vk,
             _ => return Err(format!("不支持的热键按键：{key}")),
         }
     };
     Ok((mods, vk))
 }
 
-/// 双击 Ctrl 状态机（只看低级键盘钩子的输入流）。
-#[derive(Debug, Default)]
+/// 双击修饰键状态机（只看低级键盘钩子的输入流）。默认目标为 Ctrl。
+#[derive(Debug)]
 pub struct DoubleCtrlDetector {
     window_ms: u32,
+    target_vks: [u32; 3],
     held: HashSet<u32>,
     held_modifiers: HashSet<u32>,
     dirty: bool,
     last_tap_at: Option<u64>,
 }
 
+impl Default for DoubleCtrlDetector {
+    fn default() -> Self {
+        Self::new(0)
+    }
+}
+
 impl DoubleCtrlDetector {
     /// `window_ms` 为一次 Ctrl 抬起之后允许下一次按下再抬起的毫秒窗口。
     pub fn new(window_ms: u32) -> Self {
+        Self::for_modifier(window_ms, DoubleModifier::Ctrl)
+    }
+
+    /// 以指定修饰键为目标构造检测器。
+    pub fn for_modifier(window_ms: u32, modifier: DoubleModifier) -> Self {
         Self {
             window_ms,
-            ..Self::default()
+            target_vks: modifier.vks(),
+            held: HashSet::new(),
+            held_modifiers: HashSet::new(),
+            dirty: false,
+            last_tap_at: None,
         }
     }
 
@@ -160,9 +268,9 @@ impl DoubleCtrlDetector {
         self.last_tap_at = None;
     }
 
-    /// 喂入一次按键事件，返回该事件是否构成双击 Ctrl（只在第二次抬起时返回一次 `true`）。
+    /// 喂入一次按键事件，返回该事件是否构成双击目标修饰键（只在第二次抬起时返回一次 `true`）。
     pub fn feed(&mut self, vk: u32, is_down: bool, now_ms: u64) -> bool {
-        if DOUBLE_CTRL_VKS.contains(&vk) {
+        if self.target_vks.contains(&vk) {
             if is_down {
                 if self.held.contains(&vk) {
                     // 系统重复 KEYDOWN，不是新的按下。
@@ -172,7 +280,7 @@ impl DoubleCtrlDetector {
                     // 全新的第一次按下。
                     self.dirty = false;
                 } else {
-                    // 一个 Ctrl 还按住时又按下另一个 Ctrl：视为不干净。
+                    // 一个目标修饰键还按住时又按下另一个同键：视为不干净。
                     self.dirty = true;
                 }
                 self.held.insert(vk);
@@ -204,7 +312,7 @@ impl DoubleCtrlDetector {
             self.last_tap_at = Some(now_ms);
             return false;
         }
-        // 非 Ctrl 按键：修饰键更新按住状态；其他键取消待命并让半次 Ctrl 变脏。
+        // 非目标按键：修饰键更新按住状态；其他键取消待命并让半次按键变脏。
         if MODIFIER_VKS.contains(&vk) {
             if is_down {
                 self.held_modifiers.insert(vk);
@@ -226,6 +334,7 @@ pub struct HotkeyOptions {
     pub hotkey: Option<(u32, u32)>,
     pub double_ctrl: bool,
     pub double_ctrl_ms: u32,
+    pub double_modifier: DoubleModifier,
 }
 
 impl Default for HotkeyOptions {
@@ -234,6 +343,7 @@ impl Default for HotkeyOptions {
             hotkey: None,
             double_ctrl: false,
             double_ctrl_ms: 350,
+            double_modifier: DoubleModifier::Ctrl,
         }
     }
 }
@@ -464,7 +574,10 @@ fn worker_main(
     if options.double_ctrl {
         HOOK_STATE.with(|cell| {
             *cell.borrow_mut() = Some(HookState {
-                detector: DoubleCtrlDetector::new(options.double_ctrl_ms),
+                detector: DoubleCtrlDetector::for_modifier(
+                    options.double_ctrl_ms,
+                    options.double_modifier,
+                ),
                 notify_hwnd,
                 started: Instant::now(),
             });

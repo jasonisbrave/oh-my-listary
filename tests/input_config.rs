@@ -470,6 +470,46 @@ fn rust_invalid_hotkey_string_is_preserved_without_fallback() {
 }
 
 #[test]
+fn double_modifier_defaults_fallbacks_and_roundtrip() {
+    use oml::hotkey::DoubleModifier;
+
+    let defaults = Config::default();
+    assert_eq!(defaults.double_modifier, "ctrl");
+
+    let missing = Config::from_json_value(&json!({}));
+    assert_eq!(missing.double_modifier, "ctrl");
+
+    let legacy = Config::from_json_value(&json!({ "hotkey": "ctrl+k", "double_ctrl": false }));
+    assert_eq!(legacy.double_modifier, "ctrl", "旧配置无该字段时为 ctrl");
+    assert!(!legacy.double_ctrl);
+
+    let alt = Config::from_json_value(&json!({ "double_modifier": " ALT " }));
+    assert_eq!(alt.double_modifier, "alt");
+    assert_eq!(alt.to_json_value()["double_modifier"], "alt");
+    assert_eq!(Config::from_json_value(&alt.to_json_value()), alt);
+
+    let shift = Config::from_json_value(&json!({ "double_modifier": "shift" }));
+    assert_eq!(shift.double_modifier, "shift");
+
+    for value in [
+        json!("win"),
+        json!("WIN"),
+        json!("meta"),
+        json!(1),
+        json!(true),
+    ] {
+        let config = Config::from_json_value(&json!({ "double_modifier": value }));
+        assert_eq!(config.double_modifier, "ctrl", "非法值 {value} 应回落 ctrl");
+    }
+
+    let (options, error) = oml::app::hotkey_options(&alt);
+    assert_eq!(error, None);
+    assert_eq!(options.double_modifier, DoubleModifier::Alt);
+    let (options, _) = oml::app::hotkey_options(&Config::from_json_value(&json!({})));
+    assert_eq!(options.double_modifier, DoubleModifier::Ctrl);
+}
+
+#[test]
 fn rust_hotkey_options_rules() {
     use oml::app::hotkey_options;
 
