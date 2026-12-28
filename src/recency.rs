@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -131,6 +131,69 @@ pub fn current() -> HashMap<String, RecencyEntry> {
                 .snapshot()
         })
         .unwrap_or_default()
+}
+
+struct LifecycleState {
+    busy: bool,
+    enabled: bool,
+    tracker: Option<RecencyTracker>,
+}
+
+static LIFECYCLE: OnceLock<(Mutex<LifecycleState>, Condvar)> = OnceLock::new();
+
+fn lifecycle() -> &'static (Mutex<LifecycleState>, Condvar) {
+    LIFECYCLE.get_or_init(|| {
+        (
+            Mutex::new(LifecycleState {
+                busy: false,
+                enabled: false,
+                tracker: None,
+            }),
+            Condvar::new(),
+        )
+    })
+}
+
+/// 运行中启用/停用最近使用跟踪器；重复调用幂等。
+///
+/// `true` 时若未运行则启动；`false` 时若运行则停止并最终写回，随后清空内存表快照，
+/// 使 [`current`] 返回空表。启动/停止（含 join）均在锁外执行，并发调用通过条件变量
+/// 串行化，不会阻塞 [`current`]/[`tracker`]。
+pub fn set_enabled(enabled: bool) {
+    let (lock, ready) = lifecycle();
+    let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    while state.busy {
+        state = ready
+            .wait(state)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+    }
+    if state.enabled == enabled {
+        return;
+    }
+    state.busy = true;
+    if enabled {
+        drop(state);
+        let tracker = RecencyTracker::start();
+        let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.tracker = Some(tracker);
+        state.enabled = true;
+        state.busy = false;
+        ready.notify_all();
+    } else {
+        let mut tracker = state.tracker.take();
+        state.enabled = false;
+        if let Some(tracker) = tracker.as_ref() {
+            // 先清空活跃表，确保停止过程中 current() 立即返回空表。
+            clear_active_table(&tracker.table);
+        }
+        drop(state);
+        if let Some(tracker) = tracker.as_mut() {
+            tracker.stop();
+        }
+        let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.busy = false;
+        ready.notify_all();
+    }
 }
 
 /// 前台窗口跟踪器句柄；`Drop` 时会停止线程并最终写回。
@@ -376,6 +439,56 @@ unsafe extern "system" fn foreground_event_proc(
 mod tests {
     use super::*;
     use crate::config::MAX_RECENCY_ENTRIES;
+    use std::env;
+    use std::ffi::OsString;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    static ENABLE_LOCK: Mutex<()> = Mutex::new(());
+    static ENV_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct TempEnv {
+        old: Option<OsString>,
+        root: PathBuf,
+    }
+
+    impl TempEnv {
+        fn new(name: &str) -> Self {
+            let root = env::temp_dir().join(format!(
+                "oml-recency-unit-{}-{}-{name}",
+                std::process::id(),
+                ENV_COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = fs::remove_dir_all(&root);
+            fs::create_dir_all(&root).expect("创建测试临时目录失败");
+            let old = env::var_os("OML_DATA_DIR");
+            // SAFETY: set_enabled 相关测试持有 ENABLE_LOCK 串行执行，Drop 时恢复。
+            unsafe { env::set_var("OML_DATA_DIR", &root) };
+            Self { old, root }
+        }
+    }
+
+    impl Drop for TempEnv {
+        fn drop(&mut self) {
+            // SAFETY: 同 TempEnv::new。
+            unsafe {
+                match &self.old {
+                    Some(value) => env::set_var("OML_DATA_DIR", value),
+                    None => env::remove_var("OML_DATA_DIR"),
+                }
+            }
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    struct DisableOnDrop;
+
+    impl Drop for DisableOnDrop {
+        fn drop(&mut self) {
+            set_enabled(false);
+        }
+    }
 
     fn entry(count: u32, last: u64) -> RecencyEntry {
         RecencyEntry { count, last }
@@ -452,5 +565,65 @@ mod tests {
         // 编译期确认回调可转换为 WINEVENTPROC。
         let _proc: unsafe extern "system" fn(HWINEVENTHOOK, u32, HWND, i32, i32, u32, u32) =
             foreground_event_proc;
+    }
+
+    #[test]
+    fn set_enabled_is_idempotent_and_clears_current() {
+        let _guard = ENABLE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _env = TempEnv::new("idempotent");
+        let _cleanup = DisableOnDrop;
+        set_enabled(false);
+        assert!(tracker().is_none());
+        assert!(current().is_empty());
+
+        set_enabled(true);
+        let first = tracker().expect("启用后应存在跟踪器");
+        set_enabled(true);
+        let second = tracker().expect("重复启用不应停止跟踪器");
+        assert!(Arc::ptr_eq(&first, &second));
+
+        set_enabled(false);
+        assert!(tracker().is_none());
+        assert!(current().is_empty());
+        set_enabled(false);
+        assert!(tracker().is_none());
+        assert!(current().is_empty());
+    }
+
+    #[test]
+    fn current_is_safe_during_set_enabled() {
+        let _guard = ENABLE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _env = TempEnv::new("concurrent");
+        let _cleanup = DisableOnDrop;
+        set_enabled(false);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let readers: Vec<_> = (0..4)
+            .map(|_| {
+                let stop = Arc::clone(&stop);
+                thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        let snapshot = current();
+                        let _ = snapshot.len();
+                    }
+                })
+            })
+            .collect();
+        for _ in 0..4 {
+            set_enabled(true);
+            thread::sleep(Duration::from_millis(5));
+            set_enabled(false);
+            assert!(current().is_empty());
+        }
+        stop.store(true, Ordering::Relaxed);
+        for reader in readers {
+            let _ = reader.join();
+        }
+        assert!(tracker().is_none());
+        assert!(current().is_empty());
     }
 }
