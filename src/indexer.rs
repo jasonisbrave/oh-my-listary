@@ -826,6 +826,29 @@ impl FileIndex {
             .unwrap_or(0)
     }
 
+    /// 设置持久化的「需要扫描」标记（`meta.scan_requested`）：停用或退出时若还有未落盘的
+    /// 变化，服务层置位；下次打开后 [`FileIndex::scan_requested`] 为真，服务层据此发起一次
+    /// 非强制扫描并在完成后清除。索引已关闭时返回 [`IndexError::Closed`]。
+    pub fn set_scan_requested(&self, requested: bool) -> Result<(), IndexError> {
+        let state = self.shared.lock_state();
+        let conn = state.conn.as_ref().ok_or(IndexError::Closed)?;
+        conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('scan_requested', ?1)",
+            params![if requested { "1" } else { "0" }],
+        )
+        .map_err(sqlite_error)?;
+        Ok(())
+    }
+
+    /// 读取持久化的「需要扫描」标记；索引已关闭时返回 `false`。
+    pub fn scan_requested(&self) -> bool {
+        let state = self.shared.lock_state();
+        let Some(conn) = state.conn.as_ref() else {
+            return false;
+        };
+        matches!(read_meta(conn, "scan_requested"), Ok(Some(ref value)) if value == "1")
+    }
+
     /// 重扫单个目录，使其直接子项与磁盘一致，返回重扫后的直接子项数。
     ///
     /// 锁内只写差异（不整批删除再整批插入）：

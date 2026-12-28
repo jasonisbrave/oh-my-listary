@@ -61,6 +61,119 @@ pub struct ServiceStatus {
     pub active: bool,
     pub last_scan_iso: Option<String>,
     pub errors: i64,
+    /// 目录监听已降级（被弃资源达到上限，不再自动重启监听），需重启应用恢复。
+    pub watch_degraded: bool,
+    /// 当前启动失败的监听根目录（有上限，按首次失败时间先后排序）。
+    pub watcher_failed_roots: Vec<String>,
+    /// 最近一次完整扫描（全量 / 重建 / 强制补偿）的结果摘要。
+    pub last_scan: Option<ScanSummary>,
+}
+
+/// 一次完整扫描（全量 / 重建 / 强制补偿）结束时的结果摘要。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScanSummary {
+    /// 完成时间（本地时间，ISO 8601，秒精度）。
+    pub finished_iso: String,
+    /// 是否为用户在设置窗口发起的重建。
+    pub rebuild: bool,
+    /// 是否正常完成（未被取消、未因索引关闭而中止）；有个别目录读不到仍算完成。
+    pub ok: bool,
+    /// 本次扫描记录的错误数（无法读取的目录数等）。
+    pub errors: i64,
+    /// 最近一条错误的简短描述，供设置窗口展示。
+    pub last_error: Option<String>,
+}
+
+/// 扫描结束回调：在扫描线程上调用，不得阻塞。
+pub type ScanFinishedHook = Arc<dyn Fn(ScanSummary) + Send + Sync>;
+
+/// 常驻实例写入数据目录的状态文件名，供 `oml.exe status` 读取实时索引状态。
+pub const STATUS_FILENAME: &str = "index-status.json";
+
+impl ServiceStatus {
+    /// 状态文件路径：`<数据目录>/index-status.json`。
+    pub fn status_file_path(data_dir: &Path) -> PathBuf {
+        data_dir.join(STATUS_FILENAME)
+    }
+
+    /// 序列化为状态文件使用的 JSON（手工拼装，不引入 `serde` 派生）。
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(&serde_json::json!({
+            "entries": self.entries,
+            "dirs": self.dirs,
+            "files": self.files,
+            "scanning": self.scanning,
+            "watching": self.watching,
+            "active": self.active,
+            "last_scan_iso": self.last_scan_iso,
+            "errors": self.errors,
+            "watch_degraded": self.watch_degraded,
+            "watcher_failed_roots": self.watcher_failed_roots,
+            "last_scan": self.last_scan.as_ref().map(|summary| serde_json::json!({
+                "finished_iso": summary.finished_iso,
+                "rebuild": summary.rebuild,
+                "ok": summary.ok,
+                "errors": summary.errors,
+                "last_error": summary.last_error,
+            })),
+        }))
+        .unwrap_or_else(|error| format!("{{\"error\":\"{error}\"}}"))
+    }
+
+    /// 从状态文件内容还原：基础字段缺失、或任一存在的字段类型不符时返回 `None`；
+    /// `watch_degraded`、`watcher_failed_roots`、`last_scan` 缺省时取默认值。
+    pub fn from_json(text: &str) -> Option<ServiceStatus> {
+        let value: serde_json::Value = serde_json::from_str(text).ok()?;
+        let object = value.as_object()?;
+        let mut status = ServiceStatus {
+            entries: object.get("entries")?.as_i64()?,
+            dirs: object.get("dirs")?.as_i64()?,
+            files: object.get("files")?.as_i64()?,
+            scanning: object.get("scanning")?.as_bool()?,
+            watching: object.get("watching")?.as_bool()?,
+            active: object.get("active")?.as_bool()?,
+            last_scan_iso: match object.get("last_scan_iso") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(serde_json::Value::String(text)) => Some(text.clone()),
+                Some(_) => return None,
+            },
+            errors: object.get("errors")?.as_i64()?,
+            watch_degraded: object
+                .get("watch_degraded")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
+            watcher_failed_roots: object
+                .get("watcher_failed_roots")
+                .and_then(serde_json::Value::as_array)
+                .map(|roots| {
+                    roots
+                        .iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default(),
+            last_scan: None,
+        };
+        match object.get("last_scan") {
+            None | Some(serde_json::Value::Null) => {}
+            Some(serde_json::Value::Object(summary)) => {
+                status.last_scan = Some(ScanSummary {
+                    finished_iso: summary.get("finished_iso")?.as_str()?.to_string(),
+                    rebuild: summary.get("rebuild")?.as_bool()?,
+                    ok: summary.get("ok")?.as_bool()?,
+                    errors: summary.get("errors")?.as_i64()?,
+                    last_error: match summary.get("last_error") {
+                        None | Some(serde_json::Value::Null) => None,
+                        Some(serde_json::Value::String(text)) => Some(text.clone()),
+                        Some(_) => return None,
+                    },
+                });
+            }
+            Some(_) => return None,
+        }
+        Some(status)
+    }
 }
 
 /// 当前打开的索引及其解析后的根目录列表。
@@ -126,6 +239,8 @@ struct State {
     active: bool,
     stopping: bool,
     watch_degraded: bool,
+    /// 最近一次完整扫描（全量 / 重建 / 强制补偿）的结果摘要，扫描结束时更新。
+    last_scan: Option<ScanSummary>,
     index: Option<Arc<IndexHandle>>,
     /// 生命周期纪元：每次 `ensure_ready` 进入（含启用、重建触发的准备）以及停用、
     /// 重配、关闭时递增；用于作废排队中、已捕获旧纪元的自动停用任务。
@@ -184,6 +299,8 @@ struct State {
     maintenance_stop: Option<Arc<MaintenanceToken>>,
     /// 测试接缝：停用标记完成之后、真正停止运行时调用，用于把一次停用拉长。
     deactivate_test_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// 完整扫描结束回调（应用层据此通知设置窗口刷新），由 [`IndexService::set_scan_finished_hook`] 设置。
+    scan_finished_hook: Option<ScanFinishedHook>,
 }
 
 struct Inner {
@@ -395,6 +512,7 @@ impl IndexService {
             active: false,
             stopping: false,
             watch_degraded: false,
+            last_scan: None,
             index: None,
             lifecycle_epoch: 0,
             force_full_scan: false,
@@ -426,6 +544,7 @@ impl IndexService {
             maintenance_thread: None,
             maintenance_stop: None,
             deactivate_test_hook: None,
+            scan_finished_hook: None,
         };
         IndexService {
             inner: Arc::new(Inner {
@@ -612,6 +731,13 @@ impl IndexService {
     #[doc(hidden)]
     pub fn set_deactivate_hook_for_test(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
         self.inner.lock_state().deactivate_test_hook = hook;
+    }
+
+    /// 设置完整扫描（全量 / 重建 / 强制补偿）结束回调；传 `None` 取消。
+    ///
+    /// 回调在扫描线程上调用，不得阻塞；停用、重配导致索引关闭时不会回调。
+    pub fn set_scan_finished_hook(&self, hook: Option<ScanFinishedHook>) {
+        self.inner.lock_state().scan_finished_hook = hook;
     }
 
     /// 仅供测试：当前代次合并器里尚未取走的待处理路径数。
@@ -915,17 +1041,26 @@ impl IndexService {
     }
 
     pub fn status(&self) -> ServiceStatus {
-        let (index, watching, active, base_errors) = {
+        let (index, watching, active, base_errors, watch_degraded, last_scan) = {
             let state = self.inner.lock_state();
             let watching = state.watchers.iter().any(|entry| entry.watcher.is_armed());
             let errors = state.watch_errors.saturating_add(state.maintenance_errors);
-            (state.index.clone(), watching, state.active, errors)
+            (
+                state.index.clone(),
+                watching,
+                state.active,
+                errors,
+                state.watch_degraded,
+                state.last_scan.clone(),
+            )
         };
         let Some(handle) = index else {
             return ServiceStatus {
                 active,
                 watching: false,
                 errors: base_errors,
+                watch_degraded,
+                last_scan,
                 ..Default::default()
             };
         };
@@ -939,6 +1074,9 @@ impl IndexService {
             active,
             last_scan_iso: stats.last_scan_iso,
             errors: stats.errors.saturating_add(base_errors),
+            watch_degraded,
+            watcher_failed_roots: Vec::new(),
+            last_scan,
         }
     }
 

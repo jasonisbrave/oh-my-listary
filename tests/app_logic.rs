@@ -16,6 +16,7 @@ fn status(entries: i64, scanning: bool, active: bool) -> ServiceStatus {
         active,
         last_scan_iso: None,
         errors: 0,
+        ..Default::default()
     }
 }
 
