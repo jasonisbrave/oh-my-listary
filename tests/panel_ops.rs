@@ -155,6 +155,17 @@ fn send_sys_key(edit: isize, vk: u16) -> isize {
     .0
 }
 
+/// 面板因命中而隐藏、激活权移走后，线程键盘状态会被系统同步成硬件状态；
+/// 再次用 SetKeyboardState 模拟 Alt 按住（见 `hold_alt`）。
+fn rehold_alt() {
+    let mut state = [0u8; 256];
+    // SAFETY: 读取当前线程 256 字节键盘状态表。
+    let _ = unsafe { GetKeyboardState(&mut state) };
+    state[VK_MENU.0 as usize] = 0x80;
+    // SAFETY: `state` 为 256 字节键盘状态表，与 GetKeyboardState 读取的格式一致。
+    let _ = unsafe { SetKeyboardState(&state) };
+}
+
 fn send_sys_char(edit: isize, ch: char) -> isize {
     send_sys_char_with_lparam(edit, ch, 0)
 }
@@ -581,6 +592,9 @@ fn alt_digit_swallows_syschar_when_entry_exists() {
         before + 1,
         "主键盘 Alt+2 命中并吞掉 SYSKEYDOWN"
     );
+    // 命中后面板已隐藏，激活权移走时系统会把线程键盘状态同步成硬件状态（Alt 并非真的按住），
+    // SetKeyboardState 的模拟随之失效；真实使用中 Alt 此时仍被按住，这里重新按住再发 SYSCHAR。
+    rehold_alt();
     assert_eq!(
         send_sys_char(edit, '2'),
         0,
