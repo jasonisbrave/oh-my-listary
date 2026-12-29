@@ -1,5 +1,6 @@
 //! 面板操作补全回归测试（P1-14）：Alt+数字直选、悬停选中、右键菜单、上下不绕回。
 
+use std::ffi::c_void;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use oml::config::Config;
@@ -12,7 +13,7 @@ use oml::ui::{
 };
 use oml::win::msg;
 use oml::win::window::WindowItem;
-use windows::Win32::Foundation::{HGLOBAL, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HGLOBAL, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard,
 };
@@ -25,15 +26,16 @@ use windows::Win32::UI::Input::Ime::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyboardState, GetLastInputInfo, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, LASTINPUTINFO,
-    SetKeyboardState, VIRTUAL_KEY, VK_DOWN, VK_END, VK_MENU, VK_NUMPAD0, VK_NUMPAD1, VK_NUMPAD2,
-    VK_NUMPAD6, VK_NUMPAD9, VK_RETURN, VK_UP, keybd_event,
+    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, SetKeyboardState, VK_DOWN, VK_MENU, VK_NUMPAD0,
+    VK_NUMPAD1, VK_NUMPAD2, VK_NUMPAD6, VK_NUMPAD9, VK_RETURN, VK_UP, keybd_event, mouse_event,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows, GetClassNameW,
-    GetForegroundWindow, GetWindowThreadProcessId, IsIconic, IsWindowVisible, MSG, PM_REMOVE,
-    PeekMessageW, PostMessageW, SendMessageW, SetForegroundWindow, TranslateMessage,
-    WINDOW_EX_STYLE, WM_CHAR, WM_KEYDOWN, WM_MOUSEMOVE, WM_RBUTTONUP, WM_SYSCHAR, WM_SYSKEYDOWN,
-    WNDCLASSEXW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    GetForegroundWindow, GetMenuItemRect, GetWindowThreadProcessId, HMENU, IsIconic,
+    IsWindowVisible, MN_GETHMENU, MSG, PM_REMOVE, PeekMessageW, PostMessageW, SendMessageW,
+    SetCursorPos, SetForegroundWindow, TranslateMessage, WINDOW_EX_STYLE, WM_CHAR, WM_CLOSE,
+    WM_KEYDOWN, WM_MOUSEMOVE, WM_RBUTTONUP, WM_SYSCHAR, WM_SYSKEYDOWN, WNDCLASSEXW,
+    WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 use windows::core::{BOOL, PCWSTR};
 
@@ -1067,16 +1069,19 @@ fn wait_for_idle_desktop() -> Result<(), String> {
     }
 }
 
-/// 在后台线程等待右键菜单窗口（`#32768`）弹出，再用键盘选中第 `item_index` 项（共 `item_count` 项）。
+/// 在后台线程等待右键菜单窗口（`#32768`）弹出，再用一次真实左键点击选中第 `item_index` 项（共 `item_count` 项）。
 ///
-/// 菜单在真实光标处弹出，系统可能已把光标下的第 0 项置为高亮，也可能没有初始高亮；
-/// 鼠标方式弹出的菜单方向键不循环。因此先按「End」把两种情况都归一到最后一项，
-/// 再按 `item_count - 1 - item_index` 次「上」即稳定落在目标项，最后回车确认。
+/// 不用方向键加回车：菜单在真实光标处弹出，光标正停在第 0 项上；本机实测（Windows 11，5 次一致）
+/// 此时方向键虽然移动高亮，回车执行的仍是光标下的那一项，`TrackPopupMenu` 返回第 0 项的 id。
+/// 点击目标项与用户实际操作一致，也不依赖初始高亮状态。
 fn drive_popup_menu(
     item_index: usize,
     item_count: usize,
 ) -> std::thread::JoinHandle<Result<(), String>> {
     std::thread::spawn(move || {
+        if item_index >= item_count {
+            return Err(format!("菜单下标 {item_index} 超出项数 {item_count}"));
+        }
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let menu = loop {
             if let Some(hwnd) = visible_popup_menu() {
@@ -1087,22 +1092,30 @@ fn drive_popup_menu(
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         };
-        let ups = item_count
-            .checked_sub(1)
-            .and_then(|last| last.checked_sub(item_index))
-            .ok_or_else(|| format!("菜单下标 {item_index} 超出项数 {item_count}"))?;
-        let press = |key: VIRTUAL_KEY| {
-            // SAFETY: 菜单窗口已确认可见且属于本进程；投递的按键由菜单模态循环处理。
-            let _ =
-                unsafe { PostMessageW(Some(menu), WM_KEYDOWN, WPARAM(key.0 as usize), LPARAM(0)) };
-        };
-        press(VK_END);
-        std::thread::sleep(std::time::Duration::from_millis(30));
-        for _ in 0..ups {
-            press(VK_UP);
-            std::thread::sleep(std::time::Duration::from_millis(15));
+        // SAFETY: MN_GETHMENU 只查询弹出菜单窗口的 HMENU；GetMenuItemRect 只读目标项矩形。
+        let mut rect = RECT::default();
+        unsafe {
+            let raw = SendMessageW(menu, MN_GETHMENU, None, None).0;
+            if raw == 0 {
+                return Err("弹出菜单没有 HMENU".to_string());
+            }
+            GetMenuItemRect(
+                None,
+                HMENU(raw as *mut c_void),
+                item_index as u32,
+                &mut rect,
+            )
+            .map_err(|e| format!("读取第 {item_index} 个菜单项矩形失败：{e}"))?;
         }
-        press(VK_RETURN);
+        let x = (rect.left + rect.right) / 2;
+        let y = (rect.top + rect.bottom) / 2;
+        // SAFETY: 把光标移到目标项中心并注入一次真实左键点击；只作用于刚弹出的菜单。
+        unsafe {
+            SetCursorPos(x, y).map_err(|e| format!("移动光标到菜单项失败：{e}"))?;
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0);
+            mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
+        }
         Ok(())
     })
 }
@@ -1317,4 +1330,62 @@ fn right_click_explorer_action_manually_explorer() {
         opened,
         "未检测到新打开的资源管理器窗口，需人工验证：右键文件行并点击「在资源管理器中定位」"
     );
+}
+
+/// 真实右键弹出菜单：文件行 →「在资源管理器中定位」，菜单由自动化点击第 3 项驱动，
+/// 检测到新的 `CabinetWClass` 窗口即通过，结束时关闭新打开的资源管理器窗口。
+///
+/// 需要空闲的真实桌面（原因与复制路径用例相同），最多重试 2 次。
+#[test]
+#[ignore = "需要空闲的真实桌面：会弹出真实右键菜单并打开资源管理器"]
+fn right_click_popup_locate_opens_explorer() {
+    let _guard = test_guard();
+    let file_path =
+        std::env::temp_dir().join(format!("oml-explorer-auto-{}.txt", std::process::id()));
+    std::fs::write(&file_path, b"x").expect("创建临时文件");
+    let parent = file_path
+        .parent()
+        .expect("临时目录有父目录")
+        .to_string_lossy()
+        .to_string();
+    let name = file_path
+        .file_name()
+        .expect("临时文件有文件名")
+        .to_string_lossy()
+        .to_string();
+    let palette = new_palette();
+    palette.debug_set_entries(vec![entry_file(&parent, &name)]);
+    let (x, y) = palette.debug_row_center(0).expect("文件行");
+    let before = explorer_windows();
+    // 文件菜单顺序：打开(0) / 复制路径(1) / 在资源管理器中定位(2)。
+    let mut opened: Vec<isize> = Vec::new();
+    for _ in 0..2 {
+        right_click_and_choose(&palette, x, y, 2, 3);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            pump_messages();
+            opened = explorer_windows()
+                .into_iter()
+                .filter(|hwnd| !before.contains(hwnd))
+                .collect();
+            if !opened.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        if !opened.is_empty() {
+            break;
+        }
+    }
+    assert_eq!(palette.debug_selected(), 0, "右键菜单先选中被右键的那一行");
+    assert!(
+        !opened.is_empty(),
+        "菜单「在资源管理器中定位」应打开新的资源管理器窗口"
+    );
+    palette.destroy();
+    for hwnd in &opened {
+        // SAFETY: 只关闭本用例检测到新打开的资源管理器窗口。
+        let _ = unsafe { PostMessageW(Some(msg::hwnd(*hwnd)), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+    }
+    let _ = std::fs::remove_file(&file_path);
 }
