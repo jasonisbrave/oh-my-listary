@@ -444,7 +444,9 @@ fn file_id_of(path: &str) -> String {
     }
 }
 
-/// 读取目录自身元数据（symlink_metadata + 文件 ID）；失败返回 `None`。
+/// 读取目录自身元数据（只取 symlink_metadata 里已有的 mtime / creation_time）；
+/// `file_id` 由写库阶段在确实需要时再按路径查询，避免每个目录都多一次开句柄系统调用。
+/// 失败返回 `None`。
 fn read_dir_meta(path: &str) -> Option<DirMeta> {
     use std::os::windows::fs::MetadataExt;
     let metadata = fs::symlink_metadata(path).ok()?;
@@ -499,11 +501,13 @@ struct Counts {
     files: i64,
 }
 
-/// 目录自身元数据：mtime / creation_time（FILETIME 原值）与卷内文件 ID。
+/// 目录自身元数据：mtime / creation_time（FILETIME 原值）。卷内文件 ID 不在枚举阶段查询，
+/// 写库时只在新建/替换/改名识别等确实需要时按路径补查。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 struct DirMeta {
     mtime: i64,
     created: i64,
+    /// 枚举阶段未查询时为空，写库时按需补查。
     file_id: String,
 }
 
@@ -1085,7 +1089,7 @@ impl FileIndex {
             if self.shared.is_path_excluded(&directory) || !Path::new(&directory).is_dir() {
                 Collected::default()
             } else {
-                collect_directory(&self.shared, &directory, Some(&stop))
+                collect_directory(&self.shared, &directory, Some(&stop), None, true)
             };
         let mut state = self.shared.lock_state();
         if state.conn.is_none() {
@@ -1217,12 +1221,8 @@ fn apply_rescan_delta_in_tx(
             existing.insert(name_cf, (id, name, is_dir));
         }
     }
-    let (mut old_count, mut old_dirs) = conn.query_row(
-        "SELECT COUNT(*), COALESCE(SUM(CASE WHEN is_dir=1 THEN 1 ELSE 0 END), 0) \
-         FROM entries WHERE dir_id=?1",
-        params![dir_id],
-        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
-    )?;
+    let mut old_count = existing.len() as i64;
+    let mut old_dirs = existing.values().filter(|(_, _, is_dir)| *is_dir).count() as i64;
     let mut changed_children: Vec<String> = Vec::new();
     let check_child =
         |conn: &Connection, row: &EntryRow, changed: &mut Vec<String>| -> rusqlite::Result<()> {
@@ -1239,20 +1239,18 @@ fn apply_rescan_delta_in_tx(
                 if row.is_dir != 0 {
                     check_child(conn, row, &mut changed_children)?;
                 }
-                conn.execute(
+                conn.prepare_cached(
                     "INSERT OR REPLACE INTO entries (dir_id, name, is_dir, bucket, name_cf, scan_id) \
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                    params![dir_id, row.name, row.is_dir, row.bucket, row.name_cf, scan_id],
-                )?;
+                )?
+                .execute(params![dir_id, row.name, row.is_dir, row.bucket, row.name_cf, scan_id])?;
             }
             Some((entry_id, old_name, old_is_dir)) => {
                 let now_dir = row.is_dir != 0;
                 if old_is_dir == now_dir {
                     if old_name != row.name {
-                        conn.execute(
-                            "UPDATE entries SET name=?1 WHERE id=?2",
-                            params![row.name, entry_id],
-                        )?;
+                        conn.prepare_cached("UPDATE entries SET name=?1 WHERE id=?2")?
+                            .execute(params![row.name, entry_id])?;
                     }
                     if now_dir {
                         check_child(conn, row, &mut changed_children)?;
@@ -1266,10 +1264,8 @@ fn apply_rescan_delta_in_tx(
                     } else {
                         check_child(conn, row, &mut changed_children)?;
                     }
-                    conn.execute(
-                        "UPDATE entries SET is_dir=?1, name=?2 WHERE id=?3",
-                        params![row.is_dir, row.name, entry_id],
-                    )?;
+                    conn.prepare_cached("UPDATE entries SET is_dir=?1, name=?2 WHERE id=?3")?
+                        .execute(params![row.is_dir, row.name, entry_id])?;
                 }
             }
         }
@@ -1281,7 +1277,8 @@ fn apply_rescan_delta_in_tx(
             old_count += count;
             old_dirs += dirs;
         }
-        conn.execute("DELETE FROM entries WHERE id=?1", params![entry_id])?;
+        conn.prepare_cached("DELETE FROM entries WHERE id=?1")?
+            .execute(params![entry_id])?;
     }
     Ok((old_count, old_dirs, changed_children))
 }
@@ -1328,6 +1325,9 @@ fn flush_pending_scan_dirs(
         write_counts_meta(&tx, &next_counts)?;
     }
     tx.commit()?;
+    // 扫描期间 wal_autocheckpoint=0：每批提交后做一次 PASSIVE 检查点（不等待读事务，
+    // 不阻塞扫描线程），把 WAL 峰值限制在单批写入量附近。
+    let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
     pending.clear();
     *counts = next_counts;
     if let Some(out) = changed_out {
@@ -1504,7 +1504,7 @@ impl FileIndex {
             if self.shared.is_excluded_path(&path_key(&directory)) {
                 continue;
             }
-            let collected = collect_directory(&self.shared, &directory, Some(&stop));
+            let collected = collect_directory(&self.shared, &directory, Some(&stop), None, true);
             errors_found += collected.errors;
             if collected.cancelled || stop.load(Ordering::SeqCst) {
                 flush_rescan_pending(&self.shared, scan_id, &mut pending, &mut pending_rows)?;
@@ -1563,7 +1563,7 @@ impl FileIndex {
             if pending_rows >= SCAN_FLUSH_ROWS || pending.len() >= SCAN_FLUSH_DIRS {
                 flush_rescan_pending(&self.shared, scan_id, &mut pending, &mut pending_rows)?;
             }
-            stack.extend(collected.subdirs);
+            stack.extend(collected.subdirs.into_iter().map(|(path, _)| path));
         }
         flush_rescan_pending(&self.shared, scan_id, &mut pending, &mut pending_rows)?;
 
@@ -1691,7 +1691,7 @@ impl FileIndex {
                 let collected = if self.shared.is_path_excluded(&directory) {
                     Collected::default()
                 } else {
-                    collect_directory(&self.shared, &directory, Some(stop))
+                    collect_directory(&self.shared, &directory, Some(stop), None, true)
                 };
                 if collected.cancelled || stop.load(Ordering::SeqCst) {
                     return Err(batch_cancelled(path));
@@ -2828,19 +2828,25 @@ fn upsert_self_dir_in_tx(
         )
         .optional()?;
     if let Some((id, mtime, created, file_id)) = existing {
-        if mtime != meta.mtime || created != meta.created || file_id != meta.file_id {
+        if mtime != meta.mtime || created != meta.created {
+            let file_id = if created != meta.created || file_id.is_empty() {
+                resolved_file_id(meta, path)
+            } else {
+                file_id
+            };
             conn.execute(
                 "UPDATE dirs SET mtime=?1, created=?2, file_id=?3 WHERE id=?4",
-                params![meta.mtime, meta.created, meta.file_id, id],
+                params![meta.mtime, meta.created, file_id, id],
             )?;
         }
         return Ok(id);
     }
-    if !meta.file_id.is_empty() {
+    let file_id = resolved_file_id(meta, path);
+    if !file_id.is_empty() {
         let adopted = conn
             .query_row(
                 "SELECT id, path, mtime FROM dirs WHERE file_id=?1 AND created=?2 LIMIT 1",
-                params![meta.file_id, meta.created],
+                params![file_id, meta.created],
                 |row| {
                     Ok((
                         row.get::<_, i64>(0)?,
@@ -2863,15 +2869,7 @@ fn upsert_self_dir_in_tx(
             conn.execute(
                 "UPDATE dirs SET path=?1, parent_id=?2, name=?3, mtime=?4, created=?5, file_id=?6 \
                  WHERE id=?7",
-                params![
-                    path,
-                    parent_id,
-                    name,
-                    meta.mtime,
-                    meta.created,
-                    meta.file_id,
-                    id
-                ],
+                params![path, parent_id, name, meta.mtime, meta.created, file_id, id],
             )?;
             return Ok(id);
         }
@@ -2885,16 +2883,18 @@ fn upsert_self_dir_in_tx(
     conn.execute(
         "INSERT INTO dirs (path, parent_id, name, mtime, created, file_id) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![
-            path,
-            parent_id,
-            name,
-            meta.mtime,
-            meta.created,
-            meta.file_id
-        ],
+        params![path, parent_id, name, meta.mtime, meta.created, file_id],
     )?;
     Ok(conn.last_insert_rowid())
+}
+
+/// 目录元数据里的 file_id 缺失时（全量扫描枚举阶段不查询）按路径补查。
+fn resolved_file_id(meta: &DirMeta, path: &str) -> String {
+    if meta.file_id.is_empty() {
+        file_id_of(path)
+    } else {
+        meta.file_id.clone()
+    }
 }
 
 /// 父目录枚举到一个子目录时登记它的 dirs 行。
@@ -2929,7 +2929,8 @@ fn ensure_child_dir_in_tx(
         )
         .optional()?;
     if let Some((id, old_path, old_mtime, old_created, old_file_id, old_name)) = by_name {
-        let replaced = old_created != meta.created || old_file_id != meta.file_id;
+        let replaced = old_created != meta.created
+            || (!meta.file_id.is_empty() && old_file_id != meta.file_id);
         let effective_mtime = if replaced { PENDING_MTIME } else { old_mtime };
         if old_path != path || old_name != row.name {
             if old_path != path {
@@ -2941,9 +2942,10 @@ fn ensure_child_dir_in_tx(
             )?;
         }
         if replaced {
+            let file_id = resolved_file_id(meta, &path);
             conn.execute(
                 "UPDATE dirs SET mtime=?1, created=?2, file_id=?3 WHERE id=?4",
-                params![PENDING_MTIME, meta.created, meta.file_id, id],
+                params![PENDING_MTIME, meta.created, file_id, id],
             )?;
         }
         return Ok((id, path, effective_mtime));
@@ -2966,7 +2968,8 @@ fn ensure_child_dir_in_tx(
         )
         .optional()?;
     if let Some((id, old_parent, old_mtime, old_created, old_file_id, old_path)) = by_path {
-        let replaced = old_created != meta.created || old_file_id != meta.file_id;
+        let replaced = old_created != meta.created
+            || (!meta.file_id.is_empty() && old_file_id != meta.file_id);
         let effective_mtime = if replaced { PENDING_MTIME } else { old_mtime };
         if old_path != path {
             rename_dir_subtree_paths(conn, &old_path, &path, id)?;
@@ -2976,19 +2979,27 @@ fn ensure_child_dir_in_tx(
             params![path, parent_id, row.name, id],
         )?;
         if replaced || old_parent != Some(parent_id) {
+            let file_id = if replaced {
+                resolved_file_id(meta, &path)
+            } else if meta.file_id.is_empty() {
+                old_file_id
+            } else {
+                meta.file_id.clone()
+            };
             conn.execute(
                 "UPDATE dirs SET mtime=?1, created=?2, file_id=?3 WHERE id=?4",
-                params![effective_mtime, meta.created, meta.file_id, id],
+                params![effective_mtime, meta.created, file_id, id],
             )?;
         }
         return Ok((id, path, effective_mtime));
     }
     // 3) 按 file_id + created 识别同一父目录下的改名
-    if !meta.file_id.is_empty() {
+    let file_id = resolved_file_id(meta, &path);
+    if !file_id.is_empty() {
         let adopted = conn
             .query_row(
                 "SELECT id, path, mtime FROM dirs WHERE file_id=?1 AND created=?2 LIMIT 1",
-                params![meta.file_id, meta.created],
+                params![file_id, meta.created],
                 |r| {
                     Ok((
                         r.get::<_, i64>(0)?,
@@ -3019,7 +3030,7 @@ fn ensure_child_dir_in_tx(
             row.name,
             PENDING_MTIME,
             meta.created,
-            meta.file_id
+            file_id
         ],
     )?;
     Ok((conn.last_insert_rowid(), path, PENDING_MTIME))
@@ -3211,7 +3222,7 @@ fn prepare_tree_op(
             return Err(batch_cancelled(root_path));
         }
         directories_enumerated += 1;
-        let collected = collect_directory(shared, &directory, Some(stop));
+        let collected = collect_directory(shared, &directory, Some(stop), None, true);
         errors_found += collected.errors;
         if collected.cancelled || stop.load(Ordering::SeqCst) {
             return Err(batch_cancelled(root_path));
@@ -3236,7 +3247,7 @@ fn prepare_tree_op(
             root_row: root_for_dir,
             is_root: false,
         });
-        stack.extend(collected.subdirs);
+        stack.extend(collected.subdirs.into_iter().map(|(path, _)| path));
     }
 
     let errors_delta = if !failed_dirs.is_empty() || errors_found > 0 {
@@ -3940,7 +3951,7 @@ fn finish_full_scan(
 
 struct Collected {
     rows: Vec<EntryRow>,
-    subdirs: Vec<String>,
+    subdirs: Vec<(String, DirMeta)>,
     dirs_inc: i64,
     files_inc: i64,
     errors: i64,
@@ -3964,7 +3975,27 @@ impl Default for Collected {
     }
 }
 
-fn collect_directory(shared: &Shared, directory: &str, stop: Option<&AtomicBool>) -> Collected {
+/// 名字比较键：去掉零宽字符后转小写（与 `normalize_text_without_trim(...).to_lowercase()` 等价）。
+fn name_cf_key(name: &str) -> String {
+    if name.chars().any(|c| {
+        matches!(
+            c,
+            '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{2060}' | '\u{FEFF}'
+        )
+    }) {
+        normalize_text_without_trim(name).to_lowercase()
+    } else {
+        name.to_lowercase()
+    }
+}
+
+fn collect_directory(
+    shared: &Shared,
+    directory: &str,
+    stop: Option<&AtomicBool>,
+    observed_meta: Option<DirMeta>,
+    with_file_id: bool,
+) -> Collected {
     run_test_hook(&ENUM_HOOK);
     run_test_hook(&shared.enum_test_hook);
     let mut collected = Collected::default();
@@ -3976,8 +4007,19 @@ fn collect_directory(shared: &Shared, directory: &str, stop: Option<&AtomicBool>
             return collected;
         }
     };
-    collected.self_meta = read_dir_meta(directory);
+    // 父目录枚举时已从目录项缓存里拿到的元数据可以直接作为自身元数据（保守取更早的 mtime，
+    // 内容在枚举期间变化只会让下次扫描再枚举一次）；没有才 stat 一次。
+    collected.self_meta = match observed_meta {
+        Some(meta) => Some(meta),
+        None => read_dir_meta(directory),
+    };
     use std::os::windows::fs::MetadataExt;
+    // 排除路径比较键按父目录算一次，子项直接拼名字，避免每个条目都做一次 expand_path。
+    let directory_key = if shared.exclude_paths.is_empty() {
+        String::new()
+    } else {
+        path_key(directory)
+    };
     for item in iterator {
         if stop.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
             collected.completed = false;
@@ -3993,10 +4035,16 @@ fn collect_directory(shared: &Shared, directory: &str, stop: Option<&AtomicBool>
             }
         };
         let name = entry.file_name().to_string_lossy().into_owned();
-        let name_key = normalize_text_without_trim(&name).to_lowercase();
-        let entry_path = entry.path().to_string_lossy().into_owned();
-        if shared.is_excluded_path(&path_key(&entry_path)) {
-            continue;
+        let name_key = name_cf_key(&name);
+        if !directory_key.is_empty() {
+            let child_key = if directory_key.ends_with('\\') {
+                format!("{directory_key}{name_key}")
+            } else {
+                format!("{directory_key}\\{name_key}")
+            };
+            if shared.is_excluded_path(&child_key) {
+                continue;
+            }
         }
         let file_type = match entry.file_type() {
             Ok(file_type) => file_type,
@@ -4014,27 +4062,38 @@ fn collect_directory(shared: &Shared, directory: &str, stop: Option<&AtomicBool>
                 // 目录名命中排除规则：整棵子树不进。
                 continue;
             }
-            let attributes = match entry.metadata() {
-                Ok(metadata) => metadata.file_attributes(),
+            // 目录元数据统一用 symlink_metadata（与增量扫描 classify_dirs_chunk / read_dir_meta 同源），
+            // 避免 DirEntry::metadata 的目录项缓存时间戳与 stat 不一致导致无变化扫描误判；file_id 仍按需懒查。
+            let entry_path = join_child(directory, &name);
+            let metadata = match fs::symlink_metadata(&entry_path) {
+                Ok(metadata) => metadata,
                 Err(_) => {
                     collected.errors += 1;
                     continue;
                 }
             };
-            if is_reparse_point(attributes) {
+            if is_reparse_point(metadata.file_attributes()) {
                 // junction / 卷挂载点等不进入，避免循环和重复索引。
                 continue;
             }
+            let dir_meta = DirMeta {
+                mtime: metadata.last_write_time() as i64,
+                created: metadata.creation_time() as i64,
+                file_id: if with_file_id {
+                    file_id_of(&entry_path)
+                } else {
+                    String::new()
+                },
+            };
             let bucket = first_char(&name_key);
-            let dir_meta = read_dir_meta(&entry_path).unwrap_or_else(DirMeta::pending);
             collected.rows.push(EntryRow {
                 name,
                 is_dir: 1,
                 bucket,
                 name_cf: name_key,
-                dir_meta,
+                dir_meta: dir_meta.clone(),
             });
-            collected.subdirs.push(entry_path);
+            collected.subdirs.push((entry_path, dir_meta));
             collected.dirs_inc += 1;
         } else if file_type.is_file() {
             let bucket = first_char(&name_key);
@@ -4179,13 +4238,19 @@ fn scan_worker(
 
     if rebuild {
         // rebuild = true：全量枚举所有根目录（原有行为）。
-        let mut stack: Vec<String> = shared.roots.iter().rev().cloned().collect();
+        // 栈里带上父目录枚举时观察到的元数据，子目录自身枚举时不必再 stat/file_id。
+        let mut stack: Vec<(String, Option<DirMeta>)> = shared
+            .roots
+            .iter()
+            .rev()
+            .map(|root| (root.clone(), None))
+            .collect();
         while !stack.is_empty() && !stop.load(Ordering::SeqCst) {
-            let directory = stack.pop().expect("栈非空");
+            let (directory, observed_meta) = stack.pop().expect("栈非空");
             if shared.is_excluded_path(&path_key(&directory)) {
                 continue;
             }
-            let collected = collect_directory(shared, &directory, Some(stop));
+            let collected = collect_directory(shared, &directory, Some(stop), observed_meta, false);
             dirs_count += collected.dirs_inc;
             files_count += collected.files_inc;
             errors += collected.errors;
@@ -4213,7 +4278,12 @@ fn scan_worker(
                     root_row: None,
                     is_root,
                 });
-                stack.extend(collected.subdirs);
+                stack.extend(
+                    collected
+                        .subdirs
+                        .into_iter()
+                        .map(|(path, meta)| (path, Some(meta))),
+                );
                 if pending_rows >= SCAN_FLUSH_ROWS || pending.len() >= SCAN_FLUSH_DIRS {
                     flush_scan_pending(
                         shared,
@@ -4308,7 +4378,7 @@ fn scan_worker(
                 None if !is_root => continue,
                 _ => {}
             }
-            let collected = collect_directory(shared, &directory, Some(stop));
+            let collected = collect_directory(shared, &directory, Some(stop), None, true);
             dirs_count += collected.dirs_inc;
             files_count += collected.files_inc;
             errors += collected.errors;
