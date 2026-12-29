@@ -189,7 +189,7 @@ Python 版之后会归档，这些要不要在 Python 版同步修，留到下�
 - 两版都有：Python 版同样是 WAL 模式加默认检查点。
 - 修复方向：扫描期间 `PRAGMA wal_autocheckpoint = 0`，结束时一次性检查并截断；动手前先量 WAL 在扫描期间的最大体积。
 - 更新（2026-12-28，`ba88265`）：已处理。扫描开始前设 `PRAGMA wal_autocheckpoint = 0`，结束恢复默认值 1000 并执行 `PRAGMA wal_checkpoint(TRUNCATE)`；测试通过实例级接缝 `scanning_wal_autocheckpoint_for_test` 断言。
-- 更新（2026-12-29）：`autocheckpoint = 0` 在整轮扫描期间不检查点，全量重建时 WAL 堆到 4.7 GB，页读取反复走 wal-index 哈希查找，真机全量扫描 405 秒。已保留扫描期间 `autocheckpoint = 0`（避免扫描线程在任意时刻被检查点阻塞），改为每批提交后执行 `PRAGMA wal_checkpoint(PASSIVE)`（不等待读事务）；同时枚举阶段不再为每个目录查询 file_id（改在写库需要时按需查询；目录元数据统一用 symlink_metadata，避免与增量扫描判定不一致），排除路径键按父目录复用。实测同一语料全量扫描 140 秒 → 47 秒（CPU 133 秒 → 41 秒），WAL 峰值 4.7 GB → 86 MB（空库重建）/ 16 MB（已有索引重扫）。
+- 更新（2026-12-29）：`autocheckpoint = 0` 在整轮扫描期间不检查点，全量重建时 WAL 堆到 4.7 GB，页读取反复走 wal-index 哈希查找，真机全量扫描 405 秒。已保留扫描期间 `autocheckpoint = 0`（避免扫描线程在任意时刻被检查点阻塞），改为每批提交后执行 `PRAGMA wal_checkpoint(PASSIVE)`（不等待读事务）；同时枚举阶段不再为每个目录查询 file_id（改在写库需要时按需查询；目录元数据统一用 symlink_metadata，避免与增量扫描判定不一致），排除路径键按父目录复用。实测同一语料、同一库副本的全量重扫（`scripts/full_scan_bench.py`，两次独立测量）140 秒 → 65–68 秒（CPU 133 秒 → 58–61 秒），WAL 峰值 4.7 GB → 16 MB（已有索引重扫）/ 86 MB（空库重建）。空库首次全量重建仍需约 372 秒：耗时主要在 236 万行的插入与索引维护，而不是 WAL，首次建索引约 6 分钟属于已知限制。
 ### 24. 打开索引时做一次全表计数
 - 现象：`FileIndex::open` 在 `src/indexer.rs:674` 调 `refresh_counts_locked`，对 `entries` 做全表 `SELECT COUNT(*), SUM(CASE WHEN is_dir=1 THEN 1 ELSE 0 END)`（`src/indexer.rs:1756`）。真实库（1.8 GB、222 万行）上每次启动约读 0.7 GB，持续一分钟左右。2026-12-26 实测：启动后 108 秒读 725.6 MB，之后每 10 秒 0.0 MB。
 - 影响：每次登录自启多读约 0.7 GB；不影响正确性，也不影响这段时间的搜索。
