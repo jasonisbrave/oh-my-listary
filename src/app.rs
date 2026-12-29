@@ -346,7 +346,7 @@ pub fn index_status_base_text_for(
     let mode = normalize_file_search_mode(mode);
     let active = match status {
         Some(status) => status.active || status.scanning,
-        None => mode != "everything" && (mode == "builtin" || !everything_available),
+        None => mode == "builtin",
     };
     if active {
         "自建索引启用中".to_string()
@@ -354,6 +354,9 @@ pub fn index_status_base_text_for(
         "自建索引已停用（仅使用 Everything）".to_string()
     } else if everything_available {
         "自建索引已停用（Everything 可用）".to_string()
+    } else if status.is_none() && mode == "auto" {
+        // auto 模式下自建索引由启动探测或首次文件查询启用；状态文件不存在说明还没启用。
+        "自建索引未启用（Everything 不可用，文件搜索时自动启用）".to_string()
     } else {
         "自建索引未启用".to_string()
     }

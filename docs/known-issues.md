@@ -232,10 +232,11 @@ Python 版之后会归档，这些要不要在 Python 版同步修，留到下�
 - 判断：第一个 Alt+数字命中后面板已隐藏，真实输入很难在两次消息循环之间排进第二次按键；现有用例（`tests/panel_ops.rs`）按顺序直接发送消息，没有覆盖这种排队顺序。
 - 处理：先实机连按观察是否出现；确实出现再把标记改成有界小队列。
 
-### 32. auto 模式只在启动时探测一次 Everything
-- 现象：`src/app.rs` 的 auto 模式只在启动时 `spawn_everything_probe`（`src/app.rs:815`，定义 `:1316-1321`），之后不再探测。启动时 Everything 在运行 → 自建索引停用；之后 Everything 退出，自建索引不会自动启用，文件查询走超时重试后只能提示「Everything 查询超时（已重试），请确认 Everything 正在运行」（`src/filesearch.rs:726` 的当次回退「只在自建索引已启用时使用，不激活、不改变模式」）。2026-12-29 切换到 Pass 3 构建后在真机上复现：启动后结束 Everything 客户端，4 分钟内索引仍为停用、库为空，直到重启实例才在启动探测里启用并完成全量扫描。
-- 两版都有：Python 版 `oml/main.py:194-233`（tag `python-final`）同样只在 `_start_index_service` 里探测一次。
-- 修复方向：Everything 查询失败（超时重试后仍失败）时在 auto 模式下触发一次探测（带冷却，避免每次按键都探测），不可用则启用自建索引并提示；与启动探测共用 `WM_APP_PROBE_RESULT` 路径。
+### 32. auto 模式下状态文件缺失时的推断文案不准【已修，2026-12-29】
+- 现象：auto 模式下自建索引由两处启用——启动探测（`src/app.rs:815` `spawn_everything_probe` → `WM_APP_PROBE_RESULT` → `service.activate()`）和首次文件查询（`src/filesearch.rs` `execute` 发现 Everything 不可用时走 `Backend::Builtin` 分支并 `service.ensure_ready()`）。启动时 Everything 在运行，之后 Everything 退出，在没有文件查询之前自建索引保持停用、状态文件不存在；此时 `oml.exe status` 与托盘提示按配置推断（`src/app.rs` `index_status_base_text_for` 的 `status == None` 分支）显示「自建索引启用中」，与实际不符。2026-12-29 切换到 Pass 3 构建后在真机上复现：结束 Everything 客户端后 4 分钟内索引仍停用、库为空，`status` 却显示「（缓存状态不可用，以下为推断）自建索引启用中」。
+- 两版都有：Python 版同样只在启动时探测（`oml/main.py:194-233`，tag `python-final`），查询时再按可用性选后端；推断文案是 Rust 版 CLI `status` 读状态文件时新加的（`26ad60c`）。
+- 影响：只影响提示文字；第一次文件查询会立即启用自建索引并开始扫描（结果带「索引扫描中，可能不完整」提示）。
+- 处理：`status == None` 时不再按「Everything 不可用」推断为启用，改为「自建索引未启用（Everything 不可用，文件搜索时自动启用）」；`builtin` 模式仍在启动即启用，推断不变。没有改成主动定时探测——没有查询就不需要索引，惰性启用与 Python 版一致。
 
 ### 33. schema v3 全量扫描慢约 8 倍、WAL 峰值 4.7 GB【修复中】
 - 现象：同一台机器、同一套根目录，真机日志：Pass 2h（v2）全量扫描 51 秒 / 2,213,029 条目；Pass 3（v3，`714c681`）全量扫描 **405 秒** / 2,346,490 条目（条目只多 6%），扫描期间单核跑满、工作集 36 MB，`index.sqlite3-wal` 峰值 4,752,008,032 B、`-shm` 11.8 MB，结束后 WAL 回落到 4.6 MB、主库 1,834 MB → 720 MB。第 23 条的处理（扫描期间 `wal_autocheckpoint = 0`）是首要怀疑对象：几十万帧留在 WAL 里，页读取都要走 wal-index 哈希查找。

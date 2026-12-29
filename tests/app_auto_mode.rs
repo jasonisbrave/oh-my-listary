@@ -100,7 +100,7 @@ fn index_status_text_distinguishes_states() {
     );
     assert_eq!(
         index_status_text_for("auto", true, false, None),
-        "自建索引启用中"
+        "自建索引未启用（Everything 不可用，文件搜索时自动启用）"
     );
     assert_eq!(
         index_status_text_for("auto", true, true, None),
