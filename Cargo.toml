@@ -1,6 +1,6 @@
 [package]
 name = "oml"
-version = "0.2.0-dev"
+version = "0.2.0"
 edition = "2024"
 publish = false
 license = "MIT"
