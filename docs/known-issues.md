@@ -220,7 +220,7 @@ Python 版之后会归档，这些要不要在 Python 版同步修，留到下�
 - 验证：需在已解锁的交互式桌面上运行 `cargo test --test visual_snap -- --ignored --nocapture` / `cargo test --test visual_layout -- --ignored --nocapture`。
 
 ### 30. `#[ignore]` 真机用例清单
-- `tests/recency_hook.rs`：`foreground_hook_records_event`——需要真实桌面会话并在 10 秒内切换前台窗口，人工验证 `SetWinEventHook` 前台跟踪能记录事件并写回。
+- `tests/recency_hook.rs`：`foreground_hook_records_event`——需要真实桌面会话并在 10 秒内切换前台窗口，人工验证 `SetWinEventHook` 前台跟踪能记录事件并写回。【2026-12-29 已实机验证】用户手工运行通过；随后自动化复验（后台运行该用例，3 秒后新开一个 `cmd` 窗口改变前台）`test foreground_hook_records_event ... ok`，1.21 秒收到事件。
 - `tests/panel_ops.rs`：`ime_composition_detected_from_real_input_context_manually`——需要已安装并启用的中文输入法；本机输入法环境不支持 `ImmSetCompositionString` 时用例直接失败并提示需人工验证（启用中文输入法后手工输入拼音，组字期间按 Enter / 方向键，确认面板不动作）。`right_click_popup_copy_path_writes_clicked_row_to_clipboard` 与 `right_click_popup_minimize_iconicizes_clicked_window`——真实弹出右键菜单并断言动作效果（复制路径读回剪贴板、最小化后 `IsIconic` 为真）；`TrackPopupMenu` 要求所有者窗口在前台，锁屏或有人操作桌面时菜单会被系统立即关闭，因此只在空闲的已解锁桌面上运行：`cargo test --test panel_ops right_click_popup -- --ignored --test-threads=1`。`right_click_explorer_action_manually_explorer`——只验证右键菜单出现，需人工点击「在资源管理器中定位」并核对 60 秒内打开了新的资源管理器窗口。
 - `tests/sys_window.rs`：`uwp_tests::uwp_probe`——需要桌面上有打开的 UWP 窗口（设置 / 计算器等），断言 AUMID 含 `!`、宿主进程是 `ApplicationFrameHost.exe`、条目 `exe_name` 是解析后的真实应用名。
 - `tests/visual_snap.rs`：`real_window_snapshots_96_144_192`——真机桌面快照，输出 `target/visual/real_window_<dpi>.bmp`，人工核对 96 / 144 / 192 DPI 绘制。
