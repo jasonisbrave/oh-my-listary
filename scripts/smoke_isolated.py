@@ -30,6 +30,7 @@ KEYEVENTF_KEYUP, KEYEVENTF_UNICODE = 0x0002, 0x0004
 WM_APP, WM_CLOSE = 0x8000, 0x0010
 WM_CONTROL, WM_APP_TRAY = WM_APP + 1, WM_APP + 2
 ACTION_EXIT, ACTION_SETTINGS = 2, 3
+ACTION_TOGGLE = 1
 ACTION_PAUSE, ACTION_RESUME, WM_LBUTTONUP = 4, 5, 0x0202
 SETTINGS_CLASS = "omlSettingsWindow"
 NEW_FILE = "zz_oml_smoke_new.txt"
@@ -425,13 +426,23 @@ class Smoke:
         return buf.value
 
     def step_duplicate(self):
+        """第二个实例与 Python 版一致（`oml/main.py:693-701`）：向已有实例发「切换面板」后以退出码 3 退出。"""
+        if u.IsWindowVisible(self.palette):
+            self.post(ACTION_TOGGLE)
+            wait_for(lambda: not u.IsWindowVisible(self.palette), 2)
         second = subprocess.Popen([self.exe], env=self.env)
         try:
             code = second.wait(timeout=6)
         except subprocess.TimeoutExpired:
             second.kill()
-            return self.record("2 重复实例立即退出", False, "6 秒内未退出")
-        return self.record("2 重复实例立即退出", code == 0, "退出码 %d" % code)
+            return self.record("2 重复实例唤出面板后退出", False, "6 秒内未退出")
+        shown = wait_for(lambda: u.IsWindowVisible(self.palette) or None, 3)
+        if u.IsWindowVisible(self.palette):
+            self.post(ACTION_TOGGLE)
+            wait_for(lambda: not u.IsWindowVisible(self.palette), 2)
+        ok = code == 3 and bool(shown)
+        return self.record("2 重复实例唤出面板后退出", ok,
+                           "" if ok else "退出码 %d，面板显示=%s" % (code, bool(shown)))
 
     def step_hotkey(self):
         press_combo([VK_CONTROL, VK_MENU, VK_SHIFT, VK_F12])
